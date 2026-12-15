@@ -3310,11 +3310,12 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                 // the two unpackers' Z counters (the BH encoder records
                 // `z0` for whichever units are enabled, and the lowering
                 // writes unit 1's face into either field at its two sites).
-                // So the source face is `z0.or(z1)`. The destination slot:
-                // unit 1's `SrcB` is always written to face 0 (the one face
-                // the math re-reads, `llk_unpack_unary_broadcast_operands.h`);
-                // unit 0's walks with the source face, except the transpose
-                // arm, which pins `z0 = 0` (the source face rides in the base
+                // So the source face is `z0.or(z1)`. The destination slot
+                // walks with the source face (the separated unpack/math
+                // streams write every face before the math reads any, unlike
+                // tt-metal's interleaved MOP, whose `Dst_Face_Idx=0` relies
+                // on consumption between faces), except the transpose arm,
+                // which pins `z0 = 0` (the source face rides in the base
                 // offset) and permutes through `z1`.
                 for unit in [0usize, 1] {
                     if (unit == 0 && !u0) || (unit == 1 && !u1) {
@@ -3322,7 +3323,7 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                     }
                     let src = z0.or(z1).unwrap_or(state.faces[unit].0);
                     let dst = if unit == 1 {
-                        0
+                        src
                     } else {
                         match z0 {
                             Some(0) | None => z1.unwrap_or(src),
@@ -3618,6 +3619,27 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
             }
             Op::SemWaitFree { sem } => {
                 out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, block, idle));
+            }
+            Op::Elw { .. } => {
+                // Quasar's ELW body carries `CLR_NONE`; the valids clear once
+                // at the chunk's end (tt-metal's SETRWC end op,
+                // `llk_math_eltwise_binary.h`). The lowering's per-face
+                // clears are Blackhole MOP phasing: emitting them here
+                // clears the Src valids mid-chunk and the next ELW waits on
+                // them forever (measured: broadcast/scale timeout). Keep the
+                // clear only on the chunk's last ELW — the next Setrwc or
+                // semaphore op ends the chunk.
+                let mut op = ops[at].clone();
+                let last = !ops[at + 1..]
+                    .iter()
+                    .take_while(|o| !matches!(o, Op::Setrwc { .. } | Op::SemPost { .. } | Op::SemWaitFree { .. } | Op::SemWait { .. }))
+                    .any(|o| matches!(o, Op::Elw { .. }));
+                if !last {
+                    if let Op::Elw { clear, .. } = &mut op {
+                        *clear = 0;
+                    }
+                }
+                quasar_math_op(&op, 0, &mut section, out)?;
             }
             op => quasar_math_op(&op, 0, &mut section, out)?,
         }
@@ -4369,6 +4391,9 @@ pub fn quasar_programs(m: &Kernel) -> Result<crate::module::QuasarProgram, ttSta
     encode_unpack_quasar(m, &unpack, &mut out.t0)?;
     encode_math_quasar(m, &math, &mut out.t1)?;
     encode_pack_quasar(m, &pack, &mut out.t2)?;
+    // Same level-5 listing Blackhole prints (`compile.rs`): without it a
+    // Quasar encoding question has no artifact to diff against tt-llk.
+    crate::passes::debug::programs(&out);
     let [reader, t0, t1, t2, writer] = out.words()?;
     Ok(crate::module::QuasarProgram { reader, writer, unpack: t0, math: t1, pack: t2 })
 }
