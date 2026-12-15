@@ -4247,7 +4247,7 @@ endloop
 /// Every variant is exact at `0.000000` since that fix; the simulator now
 /// accepts this body too.
 ///
-/// `TT_METAL_SIMULATOR=vendor/libttsim_bh.so cargo test --test e2e l2_band_matches_every_trip -- --exact --nocapture`
+/// `TT_METAL_SIMULATOR=sims/blackhole/libttsim_bh.so cargo test --test e2e l2_band_matches_every_trip -- --exact --nocapture`
 /// `TT_HARDWARE=1 cargo test --test e2e l2_band_matches_every_trip -- --exact --ignored --nocapture`
 #[test]
 #[ignore]
@@ -13449,7 +13449,7 @@ grid 1,1
 /// read into L1 and written out: 4 352 row copies (8 results a trip over 272
 /// trips).
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/sims/blackhole/libttsim_bh.so cargo test --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
 /// `TT_HARDWARE=1 cargo test --test e2e i32_divide_and_remainder_are_exact_at_band_values -- --exact --nocapture`
 const BAND_DIVIDE: &str = "\
 %nx = param i32 0
@@ -13578,7 +13578,7 @@ fn i32_divide_and_remainder_are_exact_at_band_values() {
 /// over 3 and 15 over 4; every item is one page, and the 27 items issue 54
 /// page moves (one in and one out each).
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/sims/blackhole/libttsim_bh.so cargo test --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
 /// `TT_HARDWARE=1 cargo test --test e2e the_band_prologue_covers_every_item_once -- --exact --nocapture`
 ///
 /// `%out` declares exactly the pages this launch's caller allocates: the
@@ -13723,7 +13723,7 @@ fn the_band_prologue_covers_every_item_once() {
 /// The cross-trip body: a page out of the one cb page, then the next trip's page
 /// into that same cb page.
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/sims/blackhole/libttsim_bh.so cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
 /// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
 const CROSS_TRIP_COPY: &str = "\
 grid 1,1
@@ -13761,7 +13761,7 @@ fn cross_trip_pattern(pages: usize) -> Vec<u8> {
 /// rate, against a naive `(1 - 1/1000)^2000` of already only 13.5 %.
 ///
 /// `TT_HARDWARE=1 cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/sims/blackhole/libttsim_bh.so cargo test --test e2e a_cross_trip_page_cb_operation_is_exact -- --exact --ignored --nocapture`
 #[test]
 #[ignore]
 fn a_cross_trip_page_cb_operation_is_exact() {
@@ -13784,7 +13784,7 @@ fn a_cross_trip_page_cb_operation_is_exact() {
 /// at `tile_index(j, ..)`, not at `j * 32`. The reference is `m` separate
 /// `1,32` copies, one per row, each read back as its own page's row 0.
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test e2e a_row_run_moves_the_same_bytes_as_its_rows -- --exact --nocapture`
+/// `TT_METAL_SIMULATOR=$PWD/sims/blackhole/libttsim_bh.so cargo test --test e2e a_row_run_moves_the_same_bytes_as_its_rows -- --exact --nocapture`
 #[test]
 fn a_row_run_moves_the_same_bytes_as_its_rows() {
     const PAGE: usize = 1024;
@@ -14808,7 +14808,7 @@ grid %nx,%ny
 /// three multicasts per worker rectangle. Each row is one warm launch, then 20
 /// timed launches on the same compiled module and buffers.
 ///
-/// `TT_METAL_SIMULATOR=$PWD/vendor/libttsim_bh.so cargo test --test
+/// `TT_METAL_SIMULATOR=$PWD/sims/blackhole/libttsim_bh.so cargo test --test
 /// e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`
 /// `TT_HARDWARE=1 cargo test
 /// --test e2e the_launch_floor_at_each_site_count -- --exact --ignored --nocapture`

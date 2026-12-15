@@ -17,7 +17,7 @@
 //! between them, smallest first, stopping at the first no-ack.
 //!
 //! Simulator:
-//! `TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so
+//! `TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/sims/blackhole/libttsim_bh.so
 //!  cargo test --test gemm_loop_scale -- --nocapture`
 //!
 //! Card (one process, the wrapper, release `.so` only):

@@ -344,7 +344,7 @@ core or the tensix queue before the run.
 
 The simulator source is `~/Dev/cpp/ttsim` (`TTSIM_SRC`), the trace build is the
 `ttsim-trace` branch, and `scripts/ttsim_trace.sh build` writes
-`src/_out/release_bh/libttsim.so` and copies `vendor/soc_descriptor.yaml` beside
+`src/_out/release_bh/libttsim.so` and copies `sims/blackhole/soc_descriptor.yaml` beside
 it. Traces land in `/tmp/opencode/ttsim-<mode>-<test>.txt`, the test output in
 the matching `.out`; every mode prints its own trace file, so no step parses one.
 A run is one process: `debug` and each `watch` are one launch. The clock ledger
@@ -423,7 +423,7 @@ unit-level and have passed while real paths were broken and while a launch
 wedged the card; a green lib suite proves only that the crate compiles. A lib
 result is never a gate, never a datum, and is never reported as evidence for a
 change. Every change runs: the targeted test **and `cargo test --test e2e`** on the newest simulator
-(`TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/vendor/libttsim_bh.so`) and on
+(`TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/sims/blackhole/libttsim_bh.so`) and on
 the card when it is usable. A commit that has not run e2e is reported as ungated.
 If e2e fails from an unrelated change, name the failing test and its element and
 prove it on the parent commit — never omit the run.
