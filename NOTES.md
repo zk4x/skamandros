@@ -14154,3 +14154,99 @@ WaitSrcValid slice plus the main agent's `4ffb225c2`/`eecfcc317`):
   `setadcx_word(unit, 0, TILE_ELEMENTS)`, lower.rs:8770/9145/9219,
   `llk_unpack_AB_matmul_init_`'s `TT_SETADCXX`); that seam is not this
   slice's and was not chased.
+
+### Quasar `SetadcxWord`: STOPPED — Quasar has no per-unit x-counter; the block-MOP path is a Blackhole transcription (2026-12-15)
+
+The `SetadcxWord` slice was ordered as "implement the Quasar arm following
+tt-llk verbatim; if Quasar has no per-unit x-counter word equivalent, STOP
+and report the conflict". The stop condition fired: **Quasar has no
+SETADCXX and no unpacker x-counter at all**, and the path that emits the op
+is a Blackhole counter-driven MOP transcription with no Quasar counterpart.
+No code was edited this turn.
+
+**Refusal site.** `Op::SetadcxWord` reaches `encode_unpack_quasar`'s
+catch-all (encode.rs:3665 → `quasar_unsupported`, encode.rs:3012-3017):
+"no Quasar lowering for SetadcxWord { unit: 0, first: 0, count: 1024 }".
+The Quasar unpacker arms `Op::Setadcx` (encode.rs:3329) and `Op::Setadczw`
+(encode.rs:3349) but has no `SetadcxWord` arm. The op is minted on
+`Core::Unpack` by `matmul_block_mop` (lower.rs:9145, :9219) and
+`matmul_tile_mop` (lower.rs:8770); the block path is called unconditionally
+for block shapes (lower.rs:2640-2642, `let block_mop = true`).
+
+**Blackhole arm.** encode.rs:1099-1111: `Op::SetadcxWord` records the run
+and emits `set_adc_x_unpack(unit, first, first + count - 1)`
+(encode.rs:1810-1818) = `encode::Setadcxx::ZERO.u0(1)/.u1(1).x0_val(first)
+.x1_val(last)` — the standalone `SETADCXX` instruction (op.rs:226-231:
+"`llk_unpack_AB_matmul_init_`'s `TT_SETADCXX`,
+`llk_unpack_AB_matmul.h:270-281`", for a program that sets the counters
+once and then unpacks from a replay).
+
+**tt-llk quasar has no SETADCXX.** `tt_llk_quasar/instructions/assembly.yaml`
+lists 164 instructions and **zero SETADC\* family** (no SETADCXX, SETADCX,
+SETADCZW, SETADCXY). The `p_setadc` struct
+(`tt_llk_quasar/common/inc/ckernel_instr_params.h:93-107`: UNP0/UNP1/PAC,
+SET_X/SET_Y/SET_Z/SET_W, CH_0/CH_1) exists but is marked
+`// RT: Is this outdated?` and no instruction in the set consumes it.
+tt-isa's `isa/quasar.rs` has no setadc encoder.
+
+**Which counters exist on Quasar.** Math/pack counters: `SETRWC`
+(assembly.yaml:1624), `INCRWC` (:1674). The unpacker has **no persistent
+x/y/z counters** — its addressing is per-instruction descriptor/index:
+`UNPACR_DEST_TILE` (:3788)/`_FACE` (:3875)/`_ROW` (:4009) and the `_INC`
+variants, `UNPACR0/1/2_TILE/FACE/ROW(_INC)` (:3026-3709),
+`UNPACR_DEST_STRIDE` (:4474), `UNPACR_TILIZE` (:4549),
+`SET/INC_SRC_TILE_FACE_ROW_IDX` (:4801/:4847),
+`SET/INC_DST_TILE_FACE_ROW_IDX` (:4893/:4939); buffer descriptors
+(`buf_desc_id`, 0-16) carry shape/stride. The tree's own Quasar `Setadcx`
+arm (encode.rs:3329-3348) states it: "A descriptor-decoded unpack covers
+its own x/y/z: one whole tile from element 0 … and it programs no counter
+either: `UNPACR_DEST_FACE` names the face in the instruction's own
+`Dst_Face_Idx`/`Src_Face_Idx` operands".
+
+**What the init sequence needs.** Blackhole's `_llk_unpack_AB_matmul_init_`
+(transcribed at lower.rs:9135-9146) writes `SETADCZW` and both `SETADCXX`s
+once per block, before the first `UNPACR`; the replay MOP's `UNPACR`s read
+the persistent x-run (lower.rs:9138-9142: "An `UNPACR` ahead of the
+`SETADCXX` reads its x run from whatever the counters held, which on a
+fresh unpacker is `ch0_x = ch1_x = 0`: a single datum …"). Quasar's
+equivalent (`_llk_unpack_matmul_load_tile_replay_`,
+`tt_llk_quasar/llk_lib/llk_unpack_matmul.h:117-180`) programs per-
+instruction indices instead: `TTI_SET_DST_TILE_FACE_ROW_IDX` (:137),
+`TT_UNPACR0_FACE` (:141-148) / `TT_UNPACR0/1_TILE_INC(dst_tile_inc,
+src_tile_inc, buf_desc_id, set_dvalid)` (:162-176),
+`TTI_INC_SRC_TILE_FACE_ROW_IDX` (:152). There is no counter to initialize.
+
+**The structural conflict.** `matmul_block_mop` (lower.rs:9073) is a
+Blackhole counter-driven MOP transcription (`_llk_unpack_AB_matmul_`,
+`llk_unpack_AB_matmul.h`), called unconditionally for block shapes. On
+Quasar the refusal at `setadcx_word` is the first of several: the next ops
+in the path — `Op::UnpacrWord` (lower.rs:9164; BH-only, encode.rs:1224) and
+`Op::Mop` (lower.rs:9165; BH-only, encode.rs:909 via `encode_ctrl`, which
+the Quasar unpacker never calls — its callers are :1077/:1906/:2403, all
+Blackhole) — are equally unsupported, and Quasar's replay mechanism is
+`TT_OP_REPLAY` inside a programmed template, not a `Mop` instruction. The
+tile path already carries the required target split (`matmul_tile`,
+lower.rs:9275-9282: `Target::Blackhole` → `matmul_tile_mop`,
+`Target::Quasar` → `matmul_tile_quasar`, the descriptor-driven path whose
+unpacks carry no `setadcx_word`, lower.rs:9022-9026); the block path does
+not. The fix is a target split of `matmul_block_mop` in lower.rs —
+routing Quasar block shapes to a descriptor-driven Quasar block path — a
+`src/passes/lower.rs` change, outside this slice's edit scope.
+
+**Why no encoder arm was written.** (a) tt-llk quasar has no `SETADCXX` to
+transcribe verbatim — there is nothing to follow. (b) A record-only arm
+(mirroring the existing `Op::Setadcx` arm, which emits nothing) would move
+the refusal to `UnpacrWord`/`Mop`, not complete the path: the block-MOP
+sequence cannot run on Quasar's descriptor-driven unpacker. (c) A
+counter-driven replay MOP without a counter would read the wrong tiles —
+a silent wrong-value path, forbidden. Per AGENTS.md the conflict is named
+here rather than dodged with a special-case arm.
+
+**Datums** (qsr sim serial, `SKAM_DEBUG=1`, fresh this turn; no code
+changed, so no census/spot-check was run — the tree is at the committed
+WaitSrcValid slice plus the main agent's `4ffb225c2`/`eecfcc317`):
+- `the_recorded_fused_body_is_accepted_e2e`: fail, "no Quasar lowering for
+  SetadcxWord { unit: 0, first: 0, count: 1024 }" (e2e.rs:14607, 0.69 s,
+  compile-time refusal).
+- The two transpose tests remain at their own seam (`Trnspsrcb`, recorded
+  in the previous entry) and were not run this turn.

@@ -2637,7 +2637,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // are relative to the tile's base, so the accumulator's tiles
                 // have to be consecutive `DstId` slots (they are, for a block:
                 // the MOP tile body addresses `base + relative row`).
-                let block_mop = true; // tt-metal's block shape; tile path retained for 1x1 statements
+                // tt-metal's block shape on Blackhole; Quasar has no
+                // counter-driven block MOP (no SETADCXX in its ISA — its
+                // unpacks are descriptor-driven), so Quasar block shapes
+                // take the tile path (`matmul_tile_quasar`).
+                let block_mop = match m.target {
+                    crate::kernel::Target::Blackhole => true,
+                    crate::kernel::Target::Quasar => false,
+                };
                 if block_mop {
                     matmul_block_mop(
                         &mut m,
@@ -8114,12 +8121,37 @@ fn interleaved_address(
                 }
             };
             let page_id = pool.take()?;
-            ops.push(Op::i_arith(IOp::Div, page_id, index, units));
             let inside = pool.take()?;
+            // Whole-page units (the common case: one unit is one page) skip
+            // the divide/screen entirely: page_id is the index, the inside
+            // byte is 0. The branch is patched once the slow path is emitted.
+            // The multiply below uses its own temp for `unit_bytes`: writing
+            // it into `units` clobbered a planned copy's S11 ratio register,
+            // corrupting every later request of the same plan.
+            let ub = pool.take()?;
+            ops.push(Op::li(ub, unit_bytes));
+            let one = pool.take()?;
+            ops.push(Op::li(one, 1));
+            let slow = ops.len();
+            ops.push(Op::Bne { a: units, b: one, imm: 0 });
+            pool.give(one);
+            ops.push(Op::i_arith(IOp::Add, page_id, index, reg::ZERO));
+            ops.push(Op::li(inside, 0));
+            let done = ops.len();
+            ops.push(Op::Bne { a: reg::ZERO, b: reg::ZERO, imm: 0 });
+            let slow_at = ops.len();
+            if let Op::Bne { imm, .. } = &mut ops[slow] {
+                *imm = ((slow_at - slow) * 4) as i32;
+            }
+            ops.push(Op::i_arith(IOp::Div, page_id, index, units));
             ops.push(Op::i_arith(IOp::Mul, inside, page_id, units));
             ops.push(Op::i_arith(IOp::Sub, inside, index, inside));
-            ops.push(Op::li(units, unit_bytes));
-            ops.push(Op::i_arith(IOp::Mul, inside, inside, units));
+            ops.push(Op::i_arith(IOp::Mul, inside, inside, ub));
+            let end_at = ops.len();
+            if let Op::Bne { imm, .. } = &mut ops[done] {
+                *imm = ((end_at - done) * 4) as i32;
+            }
+            pool.give(ub);
             // A planned `units` register belongs to the plan, not the pool.
             if plan.is_none() {
                 pool.give(units);
