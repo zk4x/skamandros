@@ -4055,7 +4055,16 @@ impl Device {
     /// same status word the Blackhole firmware publishes. The budget is
     /// simulated cycles on the simulator and wall clock on silicon, as
     /// [`Device::await_launch`] describes.
-    pub fn quasar_await(&mut self, generation: u32, dump: Option<(u32, usize)>) -> Result<(), ttStatus> {
+    ///
+    /// `dump` names what the timeout report reads before it latches: the CB
+    /// interface table's base and entry count, the argument block's base
+    /// (whose `ARG_IFACE` word is the iface pointer every role loads), and
+    /// cb4's base for the wr-at-base comparison.
+    pub fn quasar_await(
+        &mut self,
+        generation: u32,
+        dump: Option<(u32, usize, u32, Option<u32>)>,
+    ) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
         let limit = std::time::Duration::from_nanos(budget()).max(SILICON_MIN_WAIT);
@@ -4082,23 +4091,54 @@ impl Device {
                 // would refuse themselves: the mailbox state and, when the
                 // caller names the launch's CB interface table, every buffer's
                 // rd/wr pointers and page counters — which buffer a spinning
-                // hart is waiting on, without a guest probe.
+                // hart is waiting on, without a guest probe — the argument
+                // block's iface word, cb4's wr against the cb's own base, and
+                // cb4's words in the pristine table.
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
                 let heartbeat = self.read32(quasar_mailbox::HEARTBEAT).unwrap_or(0);
                 let ready = self.read32(u64::from(crate::runtime::QUASAR_READY_AT)).unwrap_or(0);
                 let mut cbs = String::new();
-                if let Some((iface, count)) = dump {
+                let mut probe = String::new();
+                if let Some((iface, count, program_area, cb4_base)) = dump {
                     for cb in 0..count {
                         let base = u64::from(iface) + 32 * cb as u64;
                         let rd = self.read32(base + 16).unwrap_or(0);
                         let wr = self.read32(base + 20).unwrap_or(0);
                         let counters = self.read32(base + 24).unwrap_or(0);
                         cbs.push_str(&format!(" cb{cb}: rd={rd:#x} wr={wr:#x} acked={} received={}", counters & 0xffff, counters >> 16));
+                        // `cb::interface` initialises both pointers to the
+                        // cb's base, so a wr still at the base means no
+                        // `push_back` ever advanced this ring.
+                        if cb == 4 {
+                            if let Some(cb_base) = cb4_base {
+                                cbs.push_str(&format!(" (base={cb_base:#x} wr_at_base={})", wr == cb_base));
+                            }
+                        }
                     }
+                    // The iface pointer the roles load with `lw a6,
+                    // a0+ARG_IFACE*4` (encode.rs), read from the live
+                    // argument block: it must be the table's base.
+                    let args_iface = self.read32(u64::from(program_area) + (crate::wire::ARG_IFACE as u64) * 4).unwrap_or(0);
+                    probe.push_str(&format!(
+                        " args[{program_area:#x}+44]={args_iface:#x} iface={iface:#x} match={}",
+                        args_iface == iface
+                    ));
+                    // cb4's eight words in the pristine table the allocator
+                    // reserves after the live one (`runtime::iface_pristine`):
+                    // on Quasar nothing installs from it, so these are the
+                    // untouched L1 contents.
+                    let pristine = u64::from(iface)
+                        + u64::from(crate::riscv::cb::COUNT) * u64::from(crate::riscv::cb::STRIDE)
+                        + 4 * u64::from(crate::riscv::cb::STRIDE);
+                    let mut words = Vec::new();
+                    for word in 0..8 {
+                        words.push(format!("{:#x}", self.read32(pristine + 4 * word).unwrap_or(0)));
+                    }
+                    probe.push_str(&format!(" pristine cb4: [{}]", words.join(", ")));
                 }
                 self.wedged = true;
                 eprintln!(
-                    "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}: the word is static at {ack:#010x} (heartbeat {heartbeat:#x}, ready {ready:#x}).{cbs} The card is not read again",
+                    "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}: the word is static at {ack:#010x} (heartbeat {heartbeat:#x}, ready {ready:#x}).{cbs}{probe} The card is not read again",
                     self.tile.x(),
                     self.tile.y(),
                     quasar_mailbox::ACK

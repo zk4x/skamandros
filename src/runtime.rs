@@ -368,7 +368,15 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
     let mut result = Ok(());
     for (tile, generation) in started {
         device.select(tile);
-        let done = device.quasar_await(generation, Some((module.iface, module.cbs.len())));
+        let done = device.quasar_await(
+            generation,
+            Some((
+                module.iface,
+                module.cbs.len(),
+                module.program_area,
+                module.cbs.get(4).map(|cb| cb.base),
+            )),
+        );
         for hart in 0..8u8 {
             let _ = device.quasar_set_reset(Core::Dm(hart), true);
         }
