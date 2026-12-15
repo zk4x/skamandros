@@ -12702,3 +12702,11 @@ A exp=0: odd pages 0. So corruption scales only nonzero-exponent A datums
 by a huge factor at read (exp=0 datums flush to 0 at unpack and stay 0).
 Sim bank/format protocol verified clean via trace (SrcB bank constant per
 row, fmt 6 both banks, all 8192 MVMULs).
+
+bf8 mantissa-scale datum (2026-12-15): A mantissa 0x01 (even pages 128.0,
+exp 0x86 correct) — odd pages still exp 0xff. Corrupted datum is inf-valued
+for any nonzero A datum (exp=0 groups flush to 0 and stay 0; mantissa=0 -> 0;
+mantissa/64 -> still inf). Consistent with read-time exponent ~255 applied
+to stored bf8 datums on odd tiles, or exp-section misread returning 0xFF.
+REG2 zero-seed (tt-metal image protocol) committed 4ad9c5885: no card change.
+ttsim HYP framework committed (f3768b2, 4b8cc11).
