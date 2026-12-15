@@ -12567,3 +12567,14 @@ before encode_int (BH SETC16 aborted the sim: tensix_cfg_rd32 reg=28).
 Remaining Quasar compute hang: scale/broadcast programs time out (a hart spins;
 CB counters show unpack popped cb2 and posted sem0, then stalls in the Src face
 unpacks). Copy-only and buffer round-trip programs pass on the Quasar sim.
+
+Quasar Src-unpack stall datum (2026-12-15): scale/broadcast programs spin forever.
+Guest-progress probes (reverted): unpack hart reaches CbPop#46 after chunk-1 Src faces;
+its stallwait(SYNC,[UNPACK0,UNPACK1]) retires but coprocessor_done_quasar
+(store/load PC_BUF_BASE+4, tt-metal's tensix_sync) never completes — a queued Src
+UNPACR never retires on the Quasar sim. cb2's earlier pop (after the DstId unpack)
+completes fine, so DstId UNPACR retires and Src UNPACR does not. The dst_face=src
+face-slot variant (`z1=0` walking z0) was tried and still stalls at the same drain.
+Open: compare our face-form Src UNPACR encoding (dst/src face idx, tile-offset incs,
+set_dat_valid routing, set_dst_tile resets) against tt_llk_quasar's
+llk_unpack_binary_operands.h / llk_unpack_unary_broadcast_operands.h MOP templates.
