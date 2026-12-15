@@ -12525,3 +12525,14 @@ field + `Src`/`SrcId`, `Device::run_program`, dead `Device::quasar_launch`/
 --tests` clean; sim spot test green. The remaining ~4,700 must come from
 pass restructuring (shared access-plan in lowering, backend-generic
 encoder skeletons, unified sync_cbs/reg_sync handshake derivation).
+
+### Shrink step 2: SFPU lane helpers extracted (2026-12-15)
+
+Per owner direction (inline, clean up, extract common abstractions last;
+no feature removal, Quasar stays first-class): the seven SFPU `*_body`
+functions in `lower.rs` now share `lane_horner`, `const_bin`, and
+`encc_setcc`, and cast-lane loops use `extend`. Yield is small (−16 code
+lines in `lower.rs`): the lane sequences themselves are distinct ops and
+stay. Datum: coverage suite 20/20 on the simulator. The device.rs poll-loop
+unification was considered and dropped by the owner (the four waits differ
+enough that the saving did not justify it).

@@ -5246,6 +5246,37 @@ fn scalar_const(k: &Kernel, v: crate::kernel::OpId) -> Option<u32> {
     }
 }
 
+/// One Horner chain: `acc = init`, then per coefficient `acc = acc * x + c`,
+/// with the product in `prod` and each coefficient loaded into `coeff`.
+fn lane_horner(
+    role: &mut Vec<Op>,
+    acc: LRegId,
+    x: LRegId,
+    prod: LRegId,
+    coeff: LRegId,
+    init: u32,
+    coeffs: impl IntoIterator<Item = u32>,
+) {
+    role.push(Op::lane_const(acc, init));
+    for c in coeffs {
+        role.push(Op::binary_sfp(BinarySfpOp::Mul, acc, x, prod));
+        role.push(Op::lane_const(coeff, c));
+        role.push(Op::binary_sfp(BinarySfpOp::Add, prod, coeff, acc));
+    }
+}
+
+/// `d = a op const(bits)`, the constant loaded into `tmp` first.
+fn const_bin(role: &mut Vec<Op>, op: BinarySfpOp, a: LRegId, bits: u32, tmp: LRegId, d: LRegId) {
+    role.push(Op::lane_const(tmp, bits));
+    role.push(Op::binary_sfp(op, a, tmp, d));
+}
+
+/// `SFPENCC` mask-on, then `SFPSETCC test` on `lane` (the exp2 body's guard pairs).
+fn encc_setcc(role: &mut Vec<Op>, test: u32, lane: LRegId) {
+    role.push(Op::sfp_encc(3, 0, 10));
+    role.push(Op::sfp_setcc(test, lane));
+}
+
 /// `2^x` for one tile of `DstId` rows, in lane registers.
 ///
 /// tt-metal's `ckernel_sfpu_exp2.h` with zyx's polynomial: `x = n + f` by the
@@ -5285,10 +5316,8 @@ fn exp2_body(role: &mut Vec<Op>, src: DstId, out: DstId, rows: &[u32], la: LRegI
         // exponent is below the smallest normal. The exponent lane itself is an
         // integer, so the test is made on the integer part as a float.
         role.push(Op::lane_const(LRegId(6), 0));
-        role.push(Op::lane_const(LRegId(7), 126.0f32.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, LRegId(4), LRegId(7), LRegId(7)));
-        role.push(Op::sfp_encc(3, 0, MASK_ON));
-        role.push(Op::sfp_setcc(SETCC_LT0, LRegId(7)));
+        const_bin(role, BinarySfpOp::Add, LRegId(4), 126.0f32.to_bits(), LRegId(7), LRegId(7));
+        encc_setcc(role, SETCC_LT0, LRegId(7));
         role.push(Op::lane_const(LRegId(6), NEG_ONE));
         role.push(Op::sfp_encc(2, 0, MASK_ON));
         // The overflow predicate shares that lane: `nf - 128 >= 0` marks the
@@ -5298,21 +5327,21 @@ fn exp2_body(role: &mut Vec<Op>, src: DstId, out: DstId, rows: &[u32], la: LRegI
         // `_sfpu_exp2_fp32_accurate_` leaves those lanes at its `r * inf`
         // seed; without the guard `Setexp` wraps the 8-bit exponent field, so
         // `2^246` comes back `2^-10` and `silu(-170)` returns `-170`, not `-0`.
-        role.push(Op::lane_const(LRegId(7), (-128.0f32).to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, LRegId(4), LRegId(7), LRegId(7)));
-        role.push(Op::sfp_encc(3, 0, MASK_ON));
-        role.push(Op::sfp_setcc(SETCC_GTE0, LRegId(7)));
+        const_bin(role, BinarySfpOp::Add, LRegId(4), (-128.0f32).to_bits(), LRegId(7), LRegId(7));
+        encc_setcc(role, SETCC_GTE0, LRegId(7));
         role.push(Op::lane_const(LRegId(6), 1.0f32.to_bits()));
         role.push(Op::sfp_encc(2, 0, MASK_ON));
         // s = f ln 2, then the Horner chain into lane 4.
-        role.push(Op::lane_const(LRegId(7), std::f32::consts::LN_2.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(5), LRegId(7), LRegId(3)));
-        role.push(Op::lane_const(LRegId(4), (1.0f32 / 5040.0).to_bits()));
-        for c in [1.0f32 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
-            role.push(Op::lane_const(LRegId(7), c.to_bits()));
-            role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(4), LRegId(3), LRegId(5)));
-            role.push(Op::binary_sfp(BinarySfpOp::Add, LRegId(5), LRegId(7), LRegId(4)));
-        }
+        const_bin(role, BinarySfpOp::Mul, LRegId(5), std::f32::consts::LN_2.to_bits(), LRegId(7), LRegId(3));
+        lane_horner(
+            role,
+            LRegId(4),
+            LRegId(3),
+            LRegId(5),
+            LRegId(7),
+            (1.0f32 / 5040.0).to_bits(),
+            [1.0f32 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0].into_iter().map(|c| c.to_bits()),
+        );
         // The result's exponent is the polynomial's plus n.
         role.push(Op::sfp_exexp(1, LRegId(4), LRegId(3)));
         role.push(Op::binary_sfp(BinarySfpOp::IAdd, LRegId(3), la, LRegId(5)));
@@ -5321,18 +5350,15 @@ fn exp2_body(role: &mut Vec<Op>, src: DstId, out: DstId, rows: &[u32], la: LRegI
         // exp tests its clamped exponent the same way ("if k == 0, exp(x) = 0
         // (fixes -inf case)"); without it `Setexp` wraps the exponent, and a
         // masked score of `-1000` comes back around `1e34` instead of zero.
-        role.push(Op::sfp_encc(3, 0, MASK_ON));
-        role.push(Op::sfp_setcc(SETCC_NE0, LRegId(6)));
+        encc_setcc(role, SETCC_NE0, LRegId(6));
         role.push(Op::lane_const(LRegId(5), 0));
         role.push(Op::sfp_encc(2, 0, MASK_ON));
         // Clear the `-1` so the remaining nonzero marker is the overflow's
         // `+1`, then give those lanes `+inf`, the value tt-metal's `r * inf`
         // seed leaves where its `nearby(e < 255)` guard skips the `Setexp`.
-        role.push(Op::sfp_encc(3, 0, MASK_ON));
-        role.push(Op::sfp_setcc(SETCC_LT0, LRegId(6)));
+        encc_setcc(role, SETCC_LT0, LRegId(6));
         role.push(Op::lane_const(LRegId(6), 0));
-        role.push(Op::sfp_encc(3, 0, MASK_ON));
-        role.push(Op::sfp_setcc(SETCC_NE0, LRegId(6)));
+        encc_setcc(role, SETCC_NE0, LRegId(6));
         role.push(Op::lane_const(LRegId(5), 0x7f80_0000));
         role.push(Op::sfp_encc(2, 0, MASK_ON));
         role.push(Op::sfpstore(LRegId(5), out, row, dtype));
@@ -5390,21 +5416,17 @@ fn rsqrt_body(
         role.push(Op::unary_sfp(UnarySfpOp::Neg, LRegId(3), LRegId(5)));
         role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(5), LRegId(4), LRegId(4)));
         // `y = y (P1 + c (P2 + c))`.
-        role.push(Op::lane_const(LRegId(6), P2.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, LRegId(6), LRegId(4), LRegId(6)));
+        const_bin(role, BinarySfpOp::Add, LRegId(4), P2.to_bits(), LRegId(6), LRegId(6));
         role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(6), LRegId(4), LRegId(6)));
-        role.push(Op::lane_const(LRegId(7), P1.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, LRegId(6), LRegId(7), LRegId(6)));
+        const_bin(role, BinarySfpOp::Add, LRegId(6), P1.to_bits(), LRegId(7), LRegId(6));
         role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(3), LRegId(6), LRegId(3)));
         // `xy = x y`, `one_minus_xyy = 1 + (-y) xy`.
         role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(2), LRegId(3), LRegId(4)));
         role.push(Op::unary_sfp(UnarySfpOp::Neg, LRegId(3), LRegId(5)));
-        role.push(Op::lane_const(LRegId(6), 1.0f32.to_bits()));
         role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(5), LRegId(4), LRegId(5)));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, LRegId(5), LRegId(6), LRegId(5)));
+        const_bin(role, BinarySfpOp::Add, LRegId(5), 1.0f32.to_bits(), LRegId(6), LRegId(5));
         // `y = one_minus_xyy (y/2) + y`.
-        role.push(Op::lane_const(LRegId(6), 0.5f32.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(3), LRegId(6), LRegId(6)));
+        const_bin(role, BinarySfpOp::Mul, LRegId(3), 0.5f32.to_bits(), LRegId(6), LRegId(6));
         role.push(Op::binary_sfp(BinarySfpOp::Mul, LRegId(5), LRegId(6), LRegId(5)));
         role.push(Op::binary_sfp(BinarySfpOp::Add, LRegId(5), LRegId(3), LRegId(3)));
         // The guard: `bits(x) != 0 && bits(x) != +inf`. The integer difference
@@ -5416,16 +5438,12 @@ fn rsqrt_body(
         // expressing it.
         role.push(Op::lane_const(LRegId(4), INF_BITS));
         role.push(Op::binary_sfp(BinarySfpOp::ISub, LRegId(4), LRegId(2), LRegId(5)));
-        for op in cast_lanes(DType::I32, DType::F32, LRegId(5), LRegId(6), LRegId(0))? {
-            role.push(op);
-        }
+        role.extend(cast_lanes(DType::I32, DType::F32, LRegId(5), LRegId(6), LRegId(0))?);
         role.push(Op::lane_const(LRegId(7), 0.0f32.to_bits()));
         sfp_gt(role, LRegId(6), LRegId(7), LRegId(6));
         sfp_lt(role, LRegId(6), LRegId(7), LRegId(7));
         role.push(Op::binary_sfp(BinarySfpOp::BitOr, LRegId(6), LRegId(7), LRegId(6)));
-        for op in cast_lanes(DType::I32, DType::F32, LRegId(2), LRegId(7), LRegId(0))? {
-            role.push(op);
-        }
+        role.extend(cast_lanes(DType::I32, DType::F32, LRegId(2), LRegId(7), LRegId(0))?);
         role.push(Op::lane_const(LRegId(4), 0.0f32.to_bits()));
         sfp_gt(role, LRegId(7), LRegId(4), LRegId(7));
         sfp_lt(role, LRegId(7), LRegId(4), LRegId(4));
@@ -5472,38 +5490,25 @@ fn reciprocal_body(
         role.push(Op::sfpload(la, src, row, dtype));
         // `setman(-1.0, y)`: the sign and exponent of `-1.0` with the input's
         // mantissa, which is negative and scaled to `[1, 2)`.
-        role.push(Op::lane_const(tmp, MANT));
-        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, la, tmp, neg));
-        role.push(Op::lane_const(tmp, NEG_ONE));
-        role.push(Op::binary_sfp(BinarySfpOp::BitOr, neg, tmp, neg));
+        const_bin(role, BinarySfpOp::BitAnd, la, MANT, tmp, neg);
+        const_bin(role, BinarySfpOp::BitOr, neg, NEG_ONE, tmp, neg);
         // `scale = ~bits(y)` with the mantissa cleared, halved.
         role.push(Op::unary_sfp(UnarySfpOp::BitNot, la, scale));
-        role.push(Op::lane_const(tmp, EMASK));
-        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, scale, tmp, scale));
-        role.push(Op::lane_const(tmp, 0.5f32.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, scale, tmp, scale));
+        const_bin(role, BinarySfpOp::BitAnd, scale, EMASK, tmp, scale);
+        const_bin(role, BinarySfpOp::Mul, scale, 0.5f32.to_bits(), tmp, scale);
         // The quadratic estimate, `k2 + (k1 + k0 neg) neg`.
-        role.push(Op::lane_const(tmp, K0.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, tmp, neg, t));
-        role.push(Op::lane_const(tmp, K1.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, t, est));
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, est, neg, t));
-        role.push(Op::lane_const(tmp, K2.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, t, est));
+        lane_horner(role, est, neg, t, tmp, K0.to_bits(), [K1.to_bits(), K2.to_bits()]);
         // `t = 1 + neg est; est += est t`, one step per element width.
         for _ in 0..steps.max(1) {
             role.push(Op::binary_sfp(BinarySfpOp::Mul, neg, est, t));
-            role.push(Op::lane_const(tmp, 1.0f32.to_bits()));
-            role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, t, t));
+            const_bin(role, BinarySfpOp::Add, t, 1.0f32.to_bits(), tmp, t);
             role.push(Op::binary_sfp(BinarySfpOp::Mul, est, t, t));
             role.push(Op::binary_sfp(BinarySfpOp::Add, est, t, est));
         }
         role.push(Op::binary_sfp(BinarySfpOp::Mul, est, scale, est));
         // `copysgn(est, y)`.
-        role.push(Op::lane_const(tmp, ABS));
-        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, est, tmp, est));
-        role.push(Op::lane_const(tmp, SIGN));
-        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, la, tmp, t));
+        const_bin(role, BinarySfpOp::BitAnd, est, ABS, tmp, est);
+        const_bin(role, BinarySfpOp::BitAnd, la, SIGN, tmp, t);
         role.push(Op::binary_sfp(BinarySfpOp::BitOr, est, t, est));
         role.push(Op::sfpstore(est, out, row, dtype));
     }
@@ -5532,26 +5537,16 @@ fn log2_body(role: &mut Vec<Op>, src: DstId, out: DstId, rows: &[u32], la: LRegI
         role.push(Op::sfpload(la, src, row, dtype));
         // `e = (bits(x) - bits(0.75)) & 0xff80_0000` is `k << 23`, and
         // `m = bits(x) - e` is the mantissa as a float in `[0.75, 1.5)`.
-        role.push(Op::lane_const(cc, C75));
-        role.push(Op::binary_sfp(BinarySfpOp::ISub, la, cc, e));
-        role.push(Op::lane_const(cc, EMASK));
-        role.push(Op::binary_sfp(BinarySfpOp::BitAnd, e, cc, e));
+        const_bin(role, BinarySfpOp::ISub, la, C75, cc, e);
+        const_bin(role, BinarySfpOp::BitAnd, e, EMASK, cc, e);
         role.push(Op::binary_sfp(BinarySfpOp::ISub, la, e, m));
-        role.push(Op::lane_const(cc, 1.0f32.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Sub, m, cc, m));
+        const_bin(role, BinarySfpOp::Sub, m, 1.0f32.to_bits(), cc, m);
         role.push(Op::binary_sfp(BinarySfpOp::Mul, m, m, s));
-        role.push(Op::lane_const(r, 0xbd49_6000));
-        for c in COEFFS {
-            role.push(Op::binary_sfp(BinarySfpOp::Mul, r, m, p));
-            role.push(Op::LaneConst { lreg: cc, bits: c });
-            role.push(Op::binary_sfp(BinarySfpOp::Add, p, cc, r));
-        }
+        lane_horner(role, r, m, p, cc, 0xbd49_6000, COEFFS);
         role.push(Op::binary_sfp(BinarySfpOp::Mul, r, s, r));
         role.push(Op::binary_sfp(BinarySfpOp::Add, r, m, r));
         // `e * 2^-23` is exactly `k`.
-        for op in cast_lanes(crate::dtype::DType::I32, crate::dtype::DType::F32, e, cc, p).unwrap_or_default() {
-            role.push(op);
-        }
+        role.extend(cast_lanes(crate::dtype::DType::I32, crate::dtype::DType::F32, e, cc, p).unwrap_or_default());
         role.push(Op::lane_const(p, TWO_M23));
         role.push(Op::binary_sfp(BinarySfpOp::Mul, cc, p, cc));
         role.push(Op::lane_const(p, std::f32::consts::LOG2_E.to_bits()));
@@ -5586,44 +5581,38 @@ fn sin_cos_body(
     for &row in rows {
         role.push(Op::sfpload(la, src, row, dtype));
         // `t = x 2/pi + magic`, `nf = t - magic`: `nf` is the rounded count.
-        role.push(Op::lane_const(tmp, std::f32::consts::FRAC_2_PI.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, la, tmp, nf));
-        role.push(Op::lane_const(tmp, MAGIC.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, nf, tmp, nf));
+        const_bin(role, BinarySfpOp::Mul, la, std::f32::consts::FRAC_2_PI.to_bits(), tmp, nf);
+        const_bin(role, BinarySfpOp::Add, nf, MAGIC.to_bits(), tmp, nf);
         role.push(Op::binary_sfp(BinarySfpOp::Sub, nf, tmp, nf));
         // `n = (i32)nf`, kept for the quadrant.
-        for op in cast_lanes(crate::dtype::DType::F32, crate::dtype::DType::I32, nf, n, rest)? {
-            role.push(op);
-        }
+        role.extend(cast_lanes(crate::dtype::DType::F32, crate::dtype::DType::I32, nf, n, rest)?);
         // `r = x - nf hi - nf lo`, the two-limb `pi/2` so `|r| <= pi/4`.
-        role.push(Op::lane_const(tmp, pio2_hi.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, nf, tmp, rest));
+        const_bin(role, BinarySfpOp::Mul, nf, pio2_hi.to_bits(), tmp, rest);
         role.push(Op::binary_sfp(BinarySfpOp::Sub, la, rest, r));
-        role.push(Op::lane_const(tmp, pio2_lo.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, nf, tmp, rest));
+        const_bin(role, BinarySfpOp::Mul, nf, pio2_lo.to_bits(), tmp, rest);
         role.push(Op::binary_sfp(BinarySfpOp::Sub, r, rest, r));
         role.push(Op::binary_sfp(BinarySfpOp::Mul, r, r, s));
         // `sin_core` (`rest`), then `sin_r = r sin_core` back into `rest`.
-        role.push(Op::lane_const(rest, SIN[4].to_bits()));
-        for coeff in SIN[..4].iter().rev() {
-            role.push(Op::binary_sfp(BinarySfpOp::Mul, rest, s, tmp));
-            role.push(Op::lane_const(nf, coeff.to_bits()));
-            role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, nf, rest));
-        }
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, rest, s, tmp));
-        role.push(Op::lane_const(nf, 1.0f32.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, tmp, nf, rest));
+        lane_horner(
+            role,
+            rest,
+            s,
+            tmp,
+            nf,
+            SIN[4].to_bits(),
+            SIN[..4].iter().rev().map(|c| c.to_bits()).chain(std::iter::once(1.0f32.to_bits())),
+        );
         role.push(Op::binary_sfp(BinarySfpOp::Mul, r, rest, rest));
         // `cos_core` (`tmp`, with `la` as its scratch): `n` is still live here.
-        role.push(Op::lane_const(tmp, COS[4].to_bits()));
-        for coeff in COS[..4].iter().rev() {
-            role.push(Op::binary_sfp(BinarySfpOp::Mul, tmp, s, la));
-            role.push(Op::lane_const(nf, coeff.to_bits()));
-            role.push(Op::binary_sfp(BinarySfpOp::Add, la, nf, tmp));
-        }
-        role.push(Op::binary_sfp(BinarySfpOp::Mul, tmp, s, la));
-        role.push(Op::lane_const(nf, 1.0f32.to_bits()));
-        role.push(Op::binary_sfp(BinarySfpOp::Add, la, nf, tmp));
+        lane_horner(
+            role,
+            tmp,
+            s,
+            la,
+            nf,
+            COS[4].to_bits(),
+            COS[..4].iter().rev().map(|c| c.to_bits()).chain(std::iter::once(1.0f32.to_bits())),
+        );
         // The quadrant: `q = n & 3` in `r`, `low = q & 1` in `n`, `odd` in `nf`.
         role.push(Op::LaneConst { lreg: nf, bits: 3 });
         role.push(Op::binary_sfp(BinarySfpOp::BitAnd, n, nf, r));
@@ -6141,7 +6130,9 @@ fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
                 // A bound analysis that recurses for ever is a defect, not a
                 // bound: stop and leave the index unverified.
                 if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
-                    eprintln!("libskamandros: bound analysis recursed past 256 levels at {value}; the page index is left unverified");
+                    eprintln!(
+                        "libskamandros: bound analysis recursed past 256 levels at {value}; the page index is left unverified"
+                    );
                 }
                 return None;
             }
