@@ -12721,3 +12721,12 @@ SemPollBelow+SemGet (tt-metal per-call credit); gate tests pass sim+card.
 Routing block shapes through tile path (block_mop=false) on SIM gives wrong
 values (pages1-7 exactly 2x, page0 1.75x) — fallback double-counts block
 accumulators; routing reverted, block path restored. Fallback bug recorded.
+
+bf8 experiments exhausted (2026-12-15), all card-negative unless noted:
+ROW_MOP form, per-tile SETRWC resets (counters/phase), unpacker drains
+before math/unpack MOPs, disable-implied formats, REG2 zero-seed, AM2
+SrcBCR=0, SrcBClear=0, 2x2 shape (count=1 still corrupts j=1).
+Tile-path routing for block shapes double-counts on SIM (fallback bug,
+routing reverted). Mechanism narrowed to: per-tile read-time SrcB datum
+corruption, x2^124 exponent scale tracking A exp byte, garbage mantissas,
+valid bank, zero when A datum zero. Card suite state: see run below.
