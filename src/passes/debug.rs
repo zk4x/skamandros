@@ -582,6 +582,394 @@ pub(crate) fn programs(w: &crate::passes::encode::Words) {
     }
 }
 
+
+/// Shadow state for the encoded listing: enough of the machine (GPR constants,
+/// Config/thread words, semaphore deltas, unpack/matrix banks, DEST_TARGET,
+/// unpack contexts, MOP template words) to say what each instruction *does*
+/// without decoding the next one by hand. Unknown entries stay `None` and are
+/// printed as `?`; the tracker only follows straight-line constant writes, so
+/// a load or a computed address ends the chain it cannot see through.
+struct Shadow {
+    gpr: [Option<i64>; 32],
+    dma_half: [Option<u16>; 64],
+    cfg: std::collections::BTreeMap<u32, u32>,
+    thr: std::collections::BTreeMap<u32, u16>,
+    mop_tmpl: [Option<u32>; 9],
+    sem_delta: std::collections::BTreeMap<u32, i64>,
+    unp_bank: [u8; 2],
+    mat_bank: [u8; 2],
+}
+
+impl Default for Shadow {
+    fn default() -> Self {
+        Self {
+            gpr: [Some(0), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],
+            dma_half: [None; 64],
+            cfg: Default::default(),
+            thr: Default::default(),
+            mop_tmpl: [None; 9],
+            sem_delta: Default::default(),
+            unp_bank: [0; 2],
+            mat_bank: [0; 2],
+        }
+    }
+}
+
+const CFG_BASE: u64 = 0xFFEF_0000;
+const MOP_CFG_BASE: u64 = 0xFFB8_0000;
+const SEM_ACCESS_BASE: u64 = 0xFFE8_0020;
+
+fn tensix_field(instruction: &tt_isa::isa::Instruction, name: &str) -> u32 {
+    instruction
+        .def()
+        .fields()
+        .iter()
+        .find(|f| f.name() == name)
+        .map_or(0, |f| f.extract(instruction.word()))
+}
+
+fn cfg_name(idx: u32) -> String {
+    match idx {
+        76 => "SEC0_BASE".into(),
+        77 => "SEC0_BASE_CTX1".into(),
+        92 => "SEC0_OFF".into(),
+        93 => "SEC0_OFF_CTX1".into(),
+        124 => "SEC1_BASE".into(),
+        125 => "SEC1_BASE_CTX1".into(),
+        140 => "SEC1_OFF".into(),
+        141 => "SEC1_OFF_CTX1".into(),
+        64..=67 => format!("SEC0_DESC{}", idx - 64),
+        112..=115 => format!("SEC1_DESC{}", idx - 112),
+        _ => format!("cfg{idx}"),
+    }
+}
+
+fn thr_name(addr: u32) -> String {
+    match addr {
+        1 => "DEST_TARGET".into(),
+        2 => "DISABLE_IMPLIED_A".into(),
+        3 => "DISABLE_IMPLIED_B".into(),
+        5 => "SRCA_SET".into(),
+        12..=19 => format!("ADDRMOD_AB_SEC{}", addr - 12),
+        20..=27 => format!("ADDRMOD_BIAS_SEC{}", addr - 20),
+        28..=35 => format!("ADDRMOD_DST_SEC{}", addr - 28),
+        41 => "CTX_OFFSET".into(),
+        _ => format!("thr{addr}"),
+    }
+}
+
+fn stallwait_names(block: u32, cond: u32) -> String {
+    const BLOCKS: [&str; 9] = ["ANY", "SYNC", "PACK", "UNPACK", "MOVER", "SCALAR", "MATRIX", "CONFIG", "SFPU"];
+    const CONDS: [&str; 13] = [
+        "SCALAR_OUT", "UNP0_BUSY", "UNP1_BUSY", "PACK_BUSY", "MATRIX_BUSY", "", "", "", "", "MOVER_OUT", "TRISC_CFG", "SFPU_BUSY",
+        "CONFIG_BUSY",
+    ];
+    let b: Vec<&str> = (0..9).filter(|i| block & (1 << i) != 0).map(|i| BLOCKS[i]).collect();
+    let c: Vec<&str> = (0..13usize).filter(|i| cond & (1 << i) != 0 && !CONDS[*i].is_empty()).map(|i| CONDS[i]).collect();
+    format!("wait[{}|{}]", b.join(","), c.join(","))
+}
+
+impl Shadow {
+    /// The unpack context an Ovrd UNPACR reads: CTX_OFFSET's ctx1 offset
+    /// (bits 8-11) nonzero selects context 1, else context 0.
+    fn ctx(&self) -> u32 {
+        match self.thr.get(&41) {
+            Some(v) if v >> 8 & 0xf != 0 => 1,
+            _ => 0,
+        }
+    }
+
+    fn cfg_word(&self, idx: u32) -> String {
+        match self.cfg.get(&idx) {
+            Some(v) => format!("{v:#x}"),
+            None => "?".into(),
+        }
+    }
+
+    /// Advance the shadow by one RISC-V word; returns an annotation when the
+    /// word writes Config, a semaphore access word, or the MOP template window.
+    fn riscv_word(&mut self, word: u32, _at: usize) -> String {
+        let opcode = word & 0x7f;
+        let rd = ((word >> 7) & 31) as usize;
+        let funct3 = (word >> 12) & 7;
+        let rs1 = ((word >> 15) & 31) as usize;
+        let rs2 = ((word >> 20) & 31) as usize;
+        let funct7 = word >> 25;
+        let i_imm = sext(word >> 20, 12) as i64;
+        let s_imm = sext(((word >> 25) << 5) | ((word >> 7) & 31), 12) as i64;
+        let known = |regs: &[Option<i64>; 32], r: usize| regs[r];
+        match opcode {
+            0x37 => {
+                self.gpr[rd] = Some(i64::from((word & 0xffff_f000) as i32));
+                String::new()
+            }
+            0x13 => {
+                let a = known(&self.gpr, rs1);
+                self.gpr[rd] = match (funct3, a) {
+                    (0, Some(v)) => Some(v.wrapping_add(i_imm)),
+                    (4, Some(v)) => Some(v ^ i_imm),
+                    (6, Some(v)) => Some(v | i_imm),
+                    (7, Some(v)) => Some(v & i_imm),
+                    (1, Some(v)) => Some(v.wrapping_shl((word >> 20) & 31)),
+                    (5, Some(v)) => {
+                        if funct7 == 0x20 {
+                            Some(v.wrapping_shr((word >> 20) & 31))
+                        } else {
+                            Some(((v as u64) >> ((word >> 20) & 31)) as i64)
+                        }
+                    }
+                    _ => None,
+                };
+                if rd == 0 {
+                    self.gpr[0] = Some(0);
+                }
+                String::new()
+            }
+            0x33 => {
+                let (a, b) = (known(&self.gpr, rs1), known(&self.gpr, rs2));
+                self.gpr[rd] = match (funct3, funct7, a, b) {
+                    (0, 0, Some(x), Some(y)) => Some(x.wrapping_add(y)),
+                    (0, 0x20, Some(x), Some(y)) => Some(x.wrapping_sub(y)),
+                    (4, 0, Some(x), Some(y)) => Some(x ^ y),
+                    (6, 0, Some(x), Some(y)) => Some(x | y),
+                    (7, 0, Some(x), Some(y)) => Some(x & y),
+                    (1, 0, Some(x), Some(y)) => Some(x.wrapping_shl((y & 31) as u32)),
+                    (5, 0, Some(x), Some(y)) => Some(((x as u64) >> (y & 31)) as i64),
+                    (5, 0x20, Some(x), Some(y)) => Some(x.wrapping_shr((y & 31) as u32)),
+                    _ => None,
+                };
+                if rd == 0 {
+                    self.gpr[0] = Some(0);
+                }
+                String::new()
+            }
+            0x03 => {
+                self.gpr[rd] = None;
+                String::new()
+            }
+            0x23 => {
+                let Some(base) = known(&self.gpr, rs1) else {
+                    return String::new();
+                };
+                let val_opt = known(&self.gpr, rs2);
+                let val = val_opt.unwrap_or(0);
+                let addr = u64::from((base as u32).wrapping_add(s_imm as u32));
+                if (MOP_CFG_BASE..MOP_CFG_BASE + 36).contains(&addr) && funct3 == 2 {
+                    let idx = ((addr - MOP_CFG_BASE) / 4) as usize;
+                    self.mop_tmpl[idx] = Some(val as u32);
+                    return format!("mop_cfg[{idx}]={val:#x}");
+                }
+                if (CFG_BASE..CFG_BASE + 0x40000).contains(&addr) && funct3 == 2 {
+                    let idx = ((addr - CFG_BASE) / 4) as u32;
+                    self.cfg.insert(idx, val as u32);
+                    return match val_opt {
+                        Some(_) => format!("{}={:#x}", cfg_name(idx), val as u32),
+                        None => format!("{} <- ?", cfg_name(idx)),
+                    };
+                }
+                if (SEM_ACCESS_BASE..SEM_ACCESS_BASE + 256).contains(&addr) && funct3 == 2 {
+                    let sem = ((addr - SEM_ACCESS_BASE) / 4) as u32;
+                    let delta = if val & 1 == 0 { 1 } else { -1 };
+                    *self.sem_delta.entry(sem).or_insert(0) += delta;
+                    return format!("sem{} {} (delta {:+})", sem, if delta > 0 { "post" } else { "get" }, self.sem_delta[&sem]);
+                }
+                String::new()
+            }
+            0x67 | 0x6f => {
+                self.gpr[rd] = None;
+                String::new()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Annotate one Tensix instruction from the shadow state, then advance it.
+    fn tensix(&mut self, instruction: &tt_isa::isa::Instruction) -> String {
+        let word = instruction.word();
+        let name = instruction.def().mnemonic();
+        let f = |n: &str| tensix_field(instruction, n);
+        match name {
+            "SETDMAREG" => {
+                let half = f("ResultHalfReg") as usize;
+                if half < 64 {
+                    self.dma_half[half] = Some(f("NewValue") as u16);
+                }
+                String::new()
+            }
+            "WRCFG" => {
+                let idx = f("CfgIndex");
+                let gpr = f("InputReg") as usize;
+                let value = match (self.dma_half.get(gpr * 2).copied().flatten(), self.dma_half.get(gpr * 2 + 1).copied().flatten()) {
+                    (Some(lo), Some(hi)) => Some(u32::from(lo) | u32::from(hi) << 16),
+                    (Some(lo), None) => Some(u32::from(lo)),
+                    _ => None,
+                };
+                if let Some(v) = value {
+                    self.cfg.insert(idx, v);
+                }
+                match idx {
+                    76..=77 | 92..=93 | 124..=125 | 140..=141 | 64..=67 | 112..=115 => {
+                        format!("{}={}", cfg_name(idx), value.map_or("?".into(), |v| format!("{v:#x}")))
+                    }
+                    _ => String::new(),
+                }
+            }
+            "SETC16" => {
+                let addr = f("CfgIndex");
+                let value = f("NewValue") as u16;
+                self.thr.insert(addr, value);
+                match addr {
+                    1 => format!("DEST_TARGET={} (DstId reg {})", value, value / 64),
+                    41 => format!("CTX_OFFSET={value:#x} -> ctx {}", self.ctx()),
+                    2 => format!("DISABLE_IMPLIED_A={value}"),
+                    3 => format!("DISABLE_IMPLIED_B={value}"),
+                    5 => format!("SRCA_SET={value:#x}"),
+                    12..=19 => {
+                        let s = addr - 12;
+                        format!(
+                            "ADDRMOD_AB_SEC{s} ai={} ac={} acr={} bi={} bc={} bcr={}",
+                            value & 0x3f,
+                            value >> 7 & 1,
+                            value >> 6 & 1,
+                            value >> 8 & 0x3f,
+                            value >> 15 & 1,
+                            value >> 14 & 1
+                        )
+                    }
+                    28..=35 => {
+                        let s = addr - 28;
+                        format!(
+                            "ADDRMOD_DST_SEC{s} di={} dclr={} dcr={} fid_i={} fid_c={}",
+                            value & 0x3ff,
+                            value >> 11 & 1,
+                            value >> 10 & 1,
+                            value >> 13 & 3,
+                            value >> 15 & 1
+                        )
+                    }
+                    _ => String::new(),
+                }
+            }
+            "UNPACR" => {
+                let unit = f("WhichUnpacker") as usize;
+                let ctx = if f("MultiContextMode") != 0 { self.ctx() } else { f("ContextNumber") };
+                let (base_idx, off_idx) = match (unit, ctx) {
+                    (0, 0) => (76, 92),
+                    (0, _) => (77, 93),
+                    (_, 0) => (124, 140),
+                    _ => (125, 141),
+                };
+                let byte = match (self.cfg.get(&base_idx), self.cfg.get(&off_idx)) {
+                    (Some(b), Some(o)) => format!("{:#x}", ((b.wrapping_add(o & 0xffff).wrapping_add(1)) << 4)),
+                    (Some(b), None) => format!("{:#x}+off?", (b.wrapping_add(1)) << 4),
+                    _ => "?".into(),
+                };
+                let bank = self.unp_bank[unit.min(1)];
+                let dst = if f("FlipSrc") != 0 || unit == 1 { "SrcB" } else { "SrcA" };
+                let note = format!(
+                    "unp{unit}->{dst} bank{bank} ctx{ctx} base={byte} (cfg{base_idx}={}) dvalid++",
+                    self.cfg_word(base_idx)
+                );
+                if unit < 2 {
+                    self.unp_bank[unit] ^= 1;
+                }
+                let _ = word;
+                note
+            }
+            "MOP" => {
+                let tmpl = f("Template");
+                let count = f("Count1");
+                let mask = f("MaskLo") | (f("MaskHi") << 16);
+                if tmpl == 0 {
+                    format!("expand {} iters mask={mask:#x} (bit=ctx1 half)", count + 1)
+                } else {
+                    let inner = self.mop_tmpl[1].map_or("?".into(), |v| v.to_string());
+                    let outer = self.mop_tmpl[0].map_or("?".into(), |v| v.to_string());
+                    format!("expand outer={outer} inner={inner} replay")
+                }
+            }
+            "MVMUL" => {
+                let am = f("AddrMod") as usize;
+                let ab = self.thr.get(&(12 + am as u32)).copied().unwrap_or(0);
+                let dw = self.thr.get(&(28 + am as u32)).copied().unwrap_or(0);
+                let fa = f("FlipSrcA");
+                let fb = f("FlipSrcB");
+                let note = format!(
+                    "am{am}[ai{} ac{} acr{} bi{} bc{} bcr{} di{} dc{} dcr{} fi{} fc{}] abank{} bbank{} flipA={fa} flipB={fb}",
+                    ab & 0x3f,
+                    ab >> 7 & 1,
+                    ab >> 6 & 1,
+                    ab >> 8 & 0x3f,
+                    ab >> 15 & 1,
+                    ab >> 14 & 1,
+                    dw & 0x3ff,
+                    dw >> 11 & 1,
+                    dw >> 10 & 1,
+                    dw >> 13 & 3,
+                    dw >> 15 & 1,
+                    self.mat_bank[0],
+                    self.mat_bank[1],
+                );
+                if fa != 0 {
+                    self.mat_bank[0] ^= 1;
+                }
+                if fb != 0 {
+                    self.mat_bank[1] ^= 1;
+                }
+                note
+            }
+            "SETRWC" => {
+                let fa = f("FlipSrcA");
+                let fb = f("FlipSrcB");
+                let note = format!(
+                    "rwc reset A={} B={} D={} fid={} flipA={fa} flipB={fb}",
+                    f("SrcAVal"),
+                    f("SrcBVal"),
+                    f("DstVal"),
+                    f("Fidelity")
+                );
+                if fa != 0 {
+                    self.mat_bank[0] ^= 1;
+                }
+                if fb != 0 {
+                    self.mat_bank[1] ^= 1;
+                }
+                note
+            }
+            "REPLAY" => {
+                let (idx, count, exec, load) = (f("Index"), f("Count"), f("Exec"), f("Load"));
+                if load != 0 {
+                    format!("record {count} words at replay[{idx}] (exec={exec})")
+                } else {
+                    format!("run replay[{idx}..{}] x1", idx + count)
+                }
+            }
+            "SEMGET" | "SEMPOST" => {
+                let mask = f("SemaphoreMask");
+                let mut notes = Vec::new();
+                for sem in 0..8 {
+                    if mask & (1 << sem) != 0 {
+                        let d = if name == "SEMPOST" { 1 } else { -1 };
+                        *self.sem_delta.entry(sem).or_insert(0) += d;
+                        notes.push(format!("sem{} {:+}", sem, self.sem_delta[&sem]));
+                    }
+                }
+                notes.join(" ")
+            }
+            "SEMWAIT" => {
+                let mask = f("SemaphoreMask");
+                let sems: Vec<String> = (0..8).filter(|s| mask & (1 << s) != 0).map(|s| format!("sem{s}")).collect();
+                format!("wait {}", sems.join(","))
+            }
+            "STALLWAIT" => stallwait_names(f("BlockMask"), f("ConditionMask")),
+            "SETADCXX" | "SETADCZW" | "SETADCXY" | "SETADC" => "adc counters".into(),
+            "ZEROACC" => "zero Dst section".into(),
+            "ZEROSRC" => "zero Src banks".into(),
+            _ => String::new(),
+        }
+    }
+}
+
 impl fmt::Display for Stream {
     /// One line per word: the Tensix instructions and the RISC-V around them,
     /// in the order the core executes them.
@@ -589,12 +977,17 @@ impl fmt::Display for Stream {
         if self.elems.is_empty() {
             return Ok(());
         }
+        let mut shadow = Shadow::default();
         for (at, elem) in self.rendered().iter().enumerate() {
             write!(f, "{at:4}: ")?;
             if let Elem::Riscv(word) = elem {
                 write!(f, "{word:#010x} ")?;
             }
             let source = self.source(at);
+            let annotation = match elem {
+                Elem::Tensix(instruction) => shadow.tensix(instruction),
+                Elem::Riscv(word) => shadow.riscv_word(*word, at),
+            };
             match elem {
                 Elem::Tensix(instruction) => {
                     let def = instruction.def();
@@ -613,6 +1006,9 @@ impl fmt::Display for Stream {
                 if let Some(text) = self.op_text.get(op as usize) {
                     write!(f, " {text}")?;
                 }
+            }
+            if !annotation.is_empty() {
+                write!(f, "  | {annotation}")?;
             }
             writeln!(f)?;
         }
