@@ -714,25 +714,13 @@ fn loop_spans(m: &Kernel) -> Result<Vec<(usize, usize)>, ttStatus> {
 /// The slab is rebuilt so that its ids *are* the physical registers; `alloc` is
 /// the only step that makes a `DstId` id mean a hardware register.
 fn alloc_dsts(m: &mut Kernel) -> Result<(), ttStatus> {
-    // The packer-drained extension below can push a tight body past the eight
-    // `DstId` slots. It only *adds* safety for the cross-role unpack replay (C9);
-    // a body it does not fit keeps the previous plan, so try it first and fall
-    // back to plain liveness when it does not fit. Bodies with room (the fused
-    // `gdn_fused` one) take the extension.
-    match alloc_dsts_inner(m, true) {
-        Err(ttStatus::TT_ERROR_DST_SLOTS_EXHAUSTED) => {
-            if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
-                eprintln!("alloc: packer-drained extension exhausted `DstId`; falling back");
-            }
-            alloc_dsts_inner(m, false)
-        }
-        other => other,
-    }
+    alloc_dsts_inner(m)
 }
 
-fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), ttStatus> {
+fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
     let recorded = m.replay_mask()?;
     let (mut segments, refs) = dst_segments(m, &recorded);
+    let ids: Vec<OpId> = m.ops().map(|(id, _)| id).collect();
     // A value that stays live across a loop's back edge is live on every trip,
     // not just the one body the linear order can see: the back edge re-executes
     // the read after the body's later writes have taken any register whose range
@@ -748,94 +736,15 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
             }
         }
     }
-    // A `DstId` slot the packer drains is reused only after the packer has
-    // released it (tt-metal `tile_regs_release`, skamandros: "a slot
-    // is reused only across sections, and only after the packer's release").
-    // The linear liveness scan cannot see that release: it ends the slot at the
-    // packer's `SetPackOffset` read, which is correct only if the packer has
-    // already run by the time the next writer starts. Inside one loop body the
-    // roles overlap, so the unpacker can reach the slot while the packer is
-    // still draining it -- C9: `page 3` of the fused `gdn_fused` `c` loop
-    // returned `page 0`'s value because `r = 3`'s `y` unpack (`Setdst`) took
-    // the slot `r = 0`'s `yn` still occupied. Keep such a slot alive to the end
-    // of its body so that later unpack never takes it; the section semaphores
-    // then pace the cross-body reuse. Only a slot a later unpack would take
-    // needs this, so the `DstId` budget of a body that never does is untouched.
-    for (start, end) in &spans {
-        if !extend_packer_drained {
-            break;
-        }
-        for seg in segments.values_mut() {
-            let reg = seg.reg;
-            if !(*start <= seg.first && seg.first <= *end)
-                || !matches!(m.entry_at(seg.last), Some((Core::Pack, Op::SetPackOffset { .. })))
-            {
-                continue;
-            }
-            // The next *writer* of this slot, whatever role it is. The packer
-            // overlaps the next trip's unpacker (the C9 case), but it also
-            // overlaps the *same* trip's math: a body whose four `yn` values
-            // all take one slot has `yn0` overwritten by `yn1`'s SFPU write
-            // before the packer has read `yn0`, because the section lock lets
-            // four sections in flight (o-17: the ring's page 0 came
-            // back as the last item's value). Extending past a later unpack
-            // alone missed the later math write.
-            let later_write = (0..m.len()).take((*end).min(m.len())).skip(seg.last + 1).find(|&at| {
-                let (role, op) = m.at_index(at);
-                match op {
-                    Op::Setdst { .. } => role == Core::Unpack,
-                    Op::Sfpstore { reg: r, .. } | Op::SetDstTarget { reg: r } if !recorded[at] => *r == reg,
-                    Op::Mvmul { reg: r, .. } if !recorded[at] => *r == reg,
-                    _ => false,
-                }
-            });
-            if let Some(at) = later_write {
-                seg.last = seg.last.max(at);
-            }
-        }
-    }
-    // Two unpack writes inside one body must not take the same slot: the
-    // unpacker runs ahead of math, and the linear order (role-grouped) puts
-    // both writes before the math reads, so it cannot see the hazard. Extend
-    // each unpack-written range to the next unpack write in the same body, so
-    // consecutive ones overlap and allocation gives them different slots
-    // (o-19: the ring's per-item `y` loads all took `dst1` and a later
-    // one overwrote an earlier one before math read it). A body that cannot fit
-    // the extra slots falls back to the previous plan.
-    for (start, end) in &spans {
-        if !extend_packer_drained {
-            break;
-        }
-        let unpacks: Vec<usize> = (*start..=*end)
-            .filter(|&at| {
-                let (role, op) = m.at_index(at);
-                role == Core::Unpack && matches!(op, Op::Setdst { .. })
-            })
-            .collect();
-        let mut next_unpack: BTreeMap<usize, usize> = BTreeMap::new();
-        for pair in unpacks.windows(2) {
-            next_unpack.insert(pair[0], pair[1]);
-        }
-        for seg in segments.values_mut() {
-            if !(*start <= seg.first && seg.first <= *end) {
-                continue;
-            }
-            if !matches!(m.entry_at(seg.first), Some((Core::Unpack, Op::Setdst { .. }))) {
-                continue;
-            }
-            if let Some(next) = next_unpack.get(&seg.first) {
-                seg.last = seg.last.max(*next);
-            }
-        }
-    }
     // One `DstId`, one register across the back edge: the version a body's first
     // read sees at the top of a trip and the version the body writes below it
     // are one physical register, so the next trip's read returns what the
-    // previous trip left. The extension above is only the read half of that
-    // rule -- it keeps the outer version's slot busy to the loop's end. Without
-    // the write half the inner version is handed a second slot and the body's
-    // top read keeps returning the pre-loop value for every trip (a flash
-    // softmax's running denominator does exactly that).
+    // previous trip left. The loop extension above is the read half of that
+    // rule -- it keeps the outer version's slot busy to the loop's end. The
+    // write half below gives the inner version the same register; without it
+    // the inner version is handed a second slot and the body's top read keeps
+    // returning the pre-loop value for every trip (a flash softmax's running
+    // denominator does exactly that).
     let mut carried: BTreeMap<usize, usize> = BTreeMap::new();
     for (start, end) in &spans {
         // The version live at the span's first op, per register.
@@ -900,7 +809,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     let mut ends: Vec<Option<usize>> = vec![None; slots];
     let mut slot_shape: Vec<Option<[u32; 2]>> = vec![None; slots];
     let all = order.clone();
-    let role_at = |at: usize| m.entry_at(at).map(|(core, _)| core);
+    let role_at = |at: usize| m.core_of(ids[at]);
     let shape_of = |id: DstId| m.dsts.get(id).map(|info| info.shape);
     for (segment, seg) in order {
         let Segment { reg: id, first, last } = seg;
@@ -954,7 +863,7 @@ fn alloc_dsts_inner(m: &mut Kernel, extend_packer_drained: bool) -> Result<(), t
     // recent write opened: `refs` records exactly that.
     let infos_src: BTreeMap<DstId, Dst> = m.dsts.iter().map(|(id, info)| (id, *info)).collect();
     for (at, slot_refs) in refs.iter().enumerate() {
-        let (_, op) = m.at_index_mut(at);
+        let op = m.at_mut(ids[at]);
         let mut rename: BTreeMap<DstId, DstId> = BTreeMap::new();
         for r in slot_refs {
             let to =
@@ -1198,8 +1107,9 @@ fn alloc_lregs(m: &mut Kernel) -> Result<(), ttStatus> {
         rename.insert(id, LRegId::from(slot as u16));
     }
 
-    for at in 0..m.len() {
-        let (_, op) = m.at_index_mut(at);
+    let ids: Vec<crate::kernel::OpId> = m.ops().map(|(id, _)| id).collect();
+    for id in ids {
+        let op = m.at_mut(id);
         rewrite_lregs(op, &rename);
     }
     let mut dtys: Vec<Option<DType>> = vec![None; slots];

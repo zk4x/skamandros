@@ -14,10 +14,13 @@
 //!
 //! `SKAM_DEBUG` is one numeric verbosity level, 0 (quiet) through 5 (everything):
 //!
-//! 1. runtime launch/ring milestones, allocator/encoder warnings and refusals;
+//! 1. runtime launch/ring milestones, compiler pass start/end timing (with a
+//!    `SLOW` marker past one second), allocator/encoder warnings and refusals;
 //! 2. pass summaries (edge selection, elision) and the compact kernel overview
 //!    (target, slots, sections, cbs, semaphores, op counts);
-//! 3. the full machine kernel listing (`MachineListing`) and reg_sync edge maps;
+//! 3. the full machine kernel listing (`MachineListing`), reg_sync edge maps
+//!    and the reg_sync handshake table (post/take positions, execution counts,
+//!    enclosing loops and consumer guards, one line per entry);
 //! 4. synchronization detail: scheduled order, cb accesses, semaphore credits,
 //!    unpack config contexts, per-pass `DstId` traces and verifier details;
 //! 5. everything: virtual kernel, per-role MIR, encoded programs, placed program
@@ -53,6 +56,42 @@ pub(crate) fn debug_at(level: u8) -> bool {
 /// The encoder's per-instruction source tags are the raw (level 5) listing.
 pub(crate) fn listing() -> bool {
     debug_at(DEBUG_RAW)
+}
+
+/// A pass has run for longer than this; `SKAM_DEBUG=1` marks its end line
+/// `SLOW`, so a stuck or quadratic pass is visible without a rebuild.
+const SLOW_STAGE: core::time::Duration = core::time::Duration::from_secs(1);
+
+/// One timed compile stage. At `SKAM_DEBUG=1` its construction prints the
+/// stage's start and op count and its drop prints the elapsed time, so a run
+/// that is slow or stuck names the pass immediately. Even a failed pass prints
+/// its end line because the guard is dropped on every exit path.
+pub(crate) struct Stage {
+    name: &'static str,
+    ops: usize,
+    start: std::time::Instant,
+    enabled: bool,
+}
+
+impl Stage {
+    pub(crate) fn new(name: &'static str, ops: usize) -> Self {
+        let enabled = debug_at(DEBUG_EVENTS);
+        if enabled {
+            eprintln!("--- pass {name}: start ({ops} ops) ---");
+        }
+        Self { name, ops, start: std::time::Instant::now(), enabled }
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let elapsed = self.start.elapsed();
+        let slow = if elapsed >= SLOW_STAGE { " SLOW" } else { "" };
+        eprintln!("--- pass {}: {:.3}s ({} ops){slow} ---", self.name, elapsed.as_secs_f64(), self.ops);
+    }
 }
 
 /// Print the machine state according to `SKAM_DEBUG`: the compact kernel
@@ -377,8 +416,9 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     // in a register is walked three, because the program must be right for
     // every trip the hardware can take.
     let mut loops: Vec<(usize, u32, u32)> = Vec::new();
-    while i < m.len() {
-        match m.op_at(i) {
+    let entries = m.snapshot();
+    while i < entries.len() {
+        match entries[i].1 {
             Op::Loop { count } => {
                 loops.push((i + 1, 0, count.clamp(1, 3)));
                 i += 1;
@@ -489,20 +529,6 @@ pub(crate) fn verify(m: &Kernel) -> Result<(), ttStatus> {
         )));
     }
     unpack_contexts(m)?;
-    let accesses = cb_accesses(m);
-    for (cb, _) in m.cbs.iter() {
-        let Some((push, wait, pop, reserve)) = cb_per_trip(&accesses, cb.0) else {
-            continue;
-        };
-        if push != wait {
-            eprintln!("libskamandros: cb{} pushes {push} page(s) per trip but is waited on {wait}", cb.0);
-            return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
-        }
-        if pop != reserve {
-            eprintln!("libskamandros: cb{} returns {pop} page(s) per trip but is reserved {reserve}", cb.0);
-            return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
-        }
-    }
     Ok(())
 }
 

@@ -2254,13 +2254,13 @@ impl Kernel {
                     }
                 }
                 Op::Store { src, buffer, offset, shape, .. } => {
-                    // A `tf32` value is a `Src` operand: it exists only as the
-                    // unpacker's view of an `f32` page. The packer has no such
-                    // format, so a store of one is never a datapath value.
-                    if self.dtype(src) == DType::Tf32 {
-                        eprintln!("libskamandros: store {id} writes tf32 value {src}");
-                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
-                    }
+                    // A `tf32` value is an `f32` element in `DstId` (the
+                    // truncation happens only when the unpacker reads a `Src`
+                    // page), so for the packer and a parameter page it is the
+                    // `f32` storage format: storing one is the f32 pack.
+                    let as_storage = |dtype: DType| if dtype == DType::Tf32 { DType::F32 } else { dtype };
+                    let src_storage = as_storage(self.dtype(src));
+                    let buffer_storage = as_storage(self.dtype(buffer));
                     // The packer reads `DstId` and writes `f32`/`bf16`; a `bf8`
                     // destination is the one packed page it can also write,
                     // from an accumulator, with the shared-exponent section its
@@ -2315,7 +2315,7 @@ impl Kernel {
                             eprintln!("libskamandros: store {id} {buffer} {:?}", self.shape(buffer));
                             return Err(ttStatus::TT_ERROR_STORE_PARAM_NOT_TILE);
                         }
-                        if self.dtype(src) != self.dtype(buffer) {
+                        if src_storage != buffer_storage {
                             eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                             return Err(ttStatus::TT_ERROR_STORE_PARAM_CAST);
                         }
@@ -2337,10 +2337,10 @@ impl Kernel {
                     // also converts a 16- or 32-bit `DstId` to `Bfp8_b`, whose
                     // page carries the packer's shared-exponent section.
                     let converts = matches!(
-                        (self.dtype(src), self.dtype(buffer)),
+                        (src_storage, buffer_storage),
                         (DType::F32, DType::Bf16) | (DType::Bf16, DType::Bf8) | (DType::F32, DType::Bf8)
                     );
-                    if self.dtype(src) != self.dtype(buffer) && !converts {
+                    if src_storage != buffer_storage && !converts {
                         eprintln!("libskamandros: store {id} {src} {buffer} dtypes differ");
                         return Err(ttStatus::TT_ERROR_STORE_BUFFER_CAST);
                     }

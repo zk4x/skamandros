@@ -17,11 +17,12 @@ use crate::kernel::{IOp, Kernel, Op};
 /// single-cycle shift or bitwise-and instead of the core's ~20-cycle divide.
 impl Kernel {
     pub fn strength_reduce(&mut self) {
-        for i in 1..self.len() {
-            let Op::Li { reg, value } = self.op_at(i - 1) else {
+        let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
+        for i in 1..ids.len() {
+            let Op::Li { reg, value } = *self.at(ids[i - 1]) else {
                 continue;
             };
-            let Op::IArith { op, d, a, b } = self.op_at(i) else {
+            let Op::IArith { op, d, a, b } = *self.at(ids[i]) else {
                 continue;
             };
             if b != reg {
@@ -36,10 +37,8 @@ impl Kernel {
             if !value.is_power_of_two() {
                 continue;
             }
-            let core = self.core_at(i);
-            self.set_op_at(i - 1, Op::li(reg, new_value));
-            self.set_op_at(i, Op::i_arith(new_op, d, a, b));
-            let _ = core;
+            *self.at_mut(ids[i - 1]) = Op::li(reg, new_value);
+            *self.at_mut(ids[i]) = Op::i_arith(new_op, d, a, b);
         }
     }
 }
