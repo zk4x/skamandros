@@ -12624,3 +12624,18 @@ Remaining failures, all silicon-only (BH sim exact):
 Common shape: second tile/trip wrong on silicon after a context/bank handover
 (TEN-2868 territory). Sim streams verified bit-identical to card streams
 except the descriptor tail, so the defect is timing/state, not encoding.
+
+Card suite after fence fix (2026-12-15): 141/145 serial. Loop-head context
+switch fence (STALLWAIT(STALL_UNPACK, TRISC_CFG) after the switch threadword)
+fixed a_loop_body_whose_last_op_is_a_store_lands_it on card. Same fence at
+linear switches did NOT fix bf8 (odd pages unchanged) — reverted TensixSync
+experiment in unpack_bases_together (no effect). Remaining 4: bf8 two-by-four,
+both block-accumulator tests, mcast band values — all block-MOP silicon seams:
+streams bit-identical sim/card except descriptor-tail config writes; MOP
+masks alternate correctly; streamed UNPACR word identical to tt-metal
+(0x428000c1). Trace debugger improved (ttsim-trace branch 3edf452): SETC16
+cfg watch (was blind), queued-UNPACR cfg-race audit, cross-pipe thin-ice
+audit, ctxoff in provenance. bf8 trace shows first ctx1 base write landing
+same clock as its UNPACR (thin-ice 0-4 clocks, fence present) — silicon
+config landing past STALLWAIT(TRISC_CFG) or MOP replay WRCFG bump landing
+vs next replay UNPACR remains open.
