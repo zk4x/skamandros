@@ -12427,3 +12427,9 @@ verbatim across a suite. It is now gated on `DEBUG_EVENTS` (`SKAM_DEBUG=1`),
 like the other diagnostics; the per-index detail remains under
 `SKAM_LOG_FOLD`. Datum: `a_block_matmuls_bf8_two_by_four` prints it 0 times
 quiet, 1 time at `SKAM_DEBUG=1`, both runs green.
+
+The tt-metal first-write stall line in `wait_for_written_buffers`
+(`device.rs`) is the same class — an informational wait, not an error — and
+is gated the same way. Error-return reasons (`fail_reason`) stay
+unconditional: `error_reasons` requires them. Datum: `launch_hot` prints
+the stall line 0 times quiet, 19 times at `SKAM_DEBUG=1`, both runs green.

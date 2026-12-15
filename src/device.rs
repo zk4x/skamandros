@@ -2956,9 +2956,11 @@ impl Device {
             };
             let older = self.outstanding_writes[index].module;
             let pending = self.outstanding_writes[index].pending.clone();
-            eprintln!(
-                "libskamandros: launch of module {module:#x} writes DRAM buffer {address:#x}, which the unfinished launch of module {older:#x} also writes; waiting for it (tt-metal's first-write stall, impl/buffers/dispatch.cpp:83-84)"
-            );
+            if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
+                eprintln!(
+                    "libskamandros: launch of module {module:#x} writes DRAM buffer {address:#x}, which the unfinished launch of module {older:#x} also writes; waiting for it (tt-metal's first-write stall, impl/buffers/dispatch.cpp:83-84)"
+                );
+            }
             pending.await_all(self)?;
             index += 1;
         }
