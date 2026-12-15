@@ -13334,3 +13334,91 @@ run.
 Remaining census refusals by name, unchanged: element run narrower than
 a tile x3, whole-tile transposing unpack x3, converting pack x2,
 TensixSync x1 — plus the two above, now refused at their next seams.
+
+### Quasar `ZeroaccSpecific` arm: the mcast band's named seam (2026-12-15)
+
+Closes the census's `ZeroaccSpecific { reg: DstId(0), row: 0 }` refusal —
+the seam `a_tt_metal_mcast_kernel_matmuls_a_band` reached after the
+IfNonZero slice (entry 13322's datum).
+
+**Seam.** The acc-fill sweep (lower.rs:1674-1677) emits one
+`Op::ZeroaccSpecific { reg, row }` per 16-row face of each DstId register
+(`rows_of(Tile) = DST_ROWS = 64`, row ∈ {0,16,32,48}), 16-bit fills only
+(lower.rs:1655), after programming `ADDR_MOD_DST_SEC1_DestIncr/DestCR/
+DestClear = 0` (lower.rs:1666-1673). `quasar_math_op` had no arm; the
+`quasar_unsupported` wildcard refused the first program that carried one.
+
+**Verification against tt-llk quasar (the task's step 2).** The mode table
+carries the 16-row form under the same number Blackhole uses:
+`p_zeroacc::CLR_SPECIFIC = 0x0, CLR_16 = 0x1, CLR_HALF = 0x2,
+CLR_ALL = 0x3, CLR_STRIPED_Z_FACE = 0x4`
+(`tt_llk_quasar/common/inc/ckernel_instr_params.h:293-300`; BH's twin
+`CLR_16 = 0b001`, `tt_llk_blackhole/common/inc/ckernel_instr_params.h:325-333`).
+`TT_OP_ZEROACC`'s five operands pack identically to Blackhole's
+(`tt_llk_quasar/common/inc/ckernel_ops.h:1403-1404` against
+`tt_llk_blackhole/common/inc/ckernel_ops.h:1054-1055`:
+`clear_mode@19 / use_32_bit_mode@18 / clear_zero_flags@17 / addr_mode@14 /
+where@0`; the tt-isa def matches, `src/isa/quasar.rs` `ZEROACC`,
+`assembly.yaml#ZEROACC:727-767`). The specific-row call sites: Quasar's
+pack side clears only HALF/ALL (`llk_pack_common.h:164-171,302-310` —
+"ZEROACC with CLR_ALL or CLR_HALF ignores addr_mod"), and its one specific
+clear is the reduce scratch's mode 0 (`llk_math_reduce.h:392`,
+`where = scratch_dst_addr` = a dest register address, ADDR_MOD_0). Quasar's
+tt-llk has **no CLR_16 call site** — recorded, not a conflict: the mode is
+the hardware's (same number, same instruction, `ex_resource: INSTISSUE`,
+`assembly.yaml:729`, so no stall follows — the `ZeroaccAll` arm's datum),
+and the qsr simulator models it: `tensix_zeroacc` in
+`sims/quasar/libttsim_qsr.so` carries the `clear 16 rows: dst=%d` check
+(measured 2026-12-15, strings; the BH model's twin is
+`/home/x/Dev/cpp/ttsim/src/tensix.cpp:1414-1424` — sixteen rows at
+`where * 16`, `where` absolute). It carries no one-row string — mode 0 is
+not modeled in qsr, which is why the arm uses mode 1, not the reduce's
+mode 0. The addr-modifier chain is the BH arm's derivation verbatim:
+Quasar's `ADDR_MOD_1 = 1` (`tt_llk_quasar/common/inc/ckernel_addrmod.h:160`)
+selects `addr_mod_dest_reg_addr[1]` = `ADDR_MOD_DST_SEC1`
+(`ckernel_addrmod.h:249-257`; word 329 + 8·thread, `cfg_defines.h:5024`,
+`set()` at `:268`), and the lowering's no-increment entry lands in that
+math-thread slot (BH word 29 → `quasar_thread_word` → 337 = 329 + 8·1);
+incr/clear/cr all zero, so the apply moves nothing and the rows stay
+absolute. `where = reg * 4 + row / 16` (`DstId::ROWS = 64`, four 16-row
+units per register; the diagram's 16-bit mode-1 form clears rows
+`where * 16 .. +15`, `ZEROACC.md:46-68`). The width bit is the program's
+`DstId` width (`EN_32BIT_DEST`, `llk_pack_common.h:305`) threaded like the
+sibling arm's; the lowering emits the op only for 16-bit fills, so it is 0
+on every reachable path.
+
+**Implementation.** `Op::ZeroaccSpecific { reg, row }` arm in
+`quasar_math_op` after `ZeroaccAll` (encode.rs:4111-4152):
+`Instruction::with_operands(&defs::ZEROACC, &[1, !dst_is_16_bit, 0, 1,
+reg * 4 + row / 16])`, no stall. `ZeroaccHalf` keeps its named refusal —
+this slice's evidence does not cover it: the half is the hardware's
+dest-section parity, which the lowering does not track (lower.rs:1635-1646,
+the measured double-accumulation datum), and Quasar's pack-side CLR_HALF
+addresses the bank by `clear_dest_bank_id` (`llk_pack_common.h:171`),
+which the lowering does not program.
+
+**Datum** (qsr sim `$PWD/sims/quasar/libttsim_qsr.so`, serial,
+`SKAM_DEBUG=1` for the refusal names):
+
+| Test | Before | After |
+|---|---|---|
+| `a_tt_metal_mcast_kernel_matmuls_a_band` | `no Quasar lowering for ZeroaccSpecific { reg: DstId(0), row: 0 }`, TT_ERROR_UNSUPPORTED left 4 (e2e.rs:2335) | past ZeroaccSpecific; next named seam `no Quasar lowering for an L1-accumulating pack` (encode.rs:4318-4321, `Op::SetPackConfig { l1_acc: true }` — the packer's `+=` L1 accumulate), TT_ERROR_UNSUPPORTED left 4 (e2e.rs:2335) |
+
+The refusal moved because `quasar_programs` encodes math before pack
+(unpack → math → pack): the math stream carrying the mode-1 `ZEROACC`
+encoded clean, and the program refused one stream later. Not chased — the
+L1-accumulating pack is the census's next named pack seam (census rule).
+The arm's qsr value behaviour is unverified until a run launches it: this
+test refuses at compile in the packer before any launch, and no other qsr
+program carries a `ZeroaccSpecific` op (one that did refused at compile
+here, so a program without the op is unaffected by the new arm — no
+regression is possible on the passing 116).
+
+BH spot-check: `a_block_matmul_is_the_same_product` on the bh sim passes
+(1/1) — the arm is in the Quasar-only path. `cargo check` + `cargo fmt
+--check` clean. No card run.
+
+Remaining census refusals by name: element run narrower than a tile x3,
+whole-tile transposing unpack x3, converting pack x2, TensixSync x1, plus
+`a_block_matmuls_bf8_two_by_four` at its Bf8 register-format seam and the
+mcast band now at the L1-accumulating pack.

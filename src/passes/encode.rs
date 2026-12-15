@@ -4108,6 +4108,48 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             // `assembly.yaml:729`) and `zeroacc()` issues none.
             out.push(Instruction::with_operands(&tt_isa::isa::quasar::defs::ZEROACC, &[3, u32::from(!dst_is_16_bit), 0, 0, 0]).map_err(quasar_unusable)?);
         }
+        Op::ZeroaccSpecific { reg, row } => {
+            // The per-row sibling of `ZeroaccAll` above: clear the 16-row
+            // face at `row` of `DstId` register `reg`. Quasar's mode table
+            // carries the same 16-row mode under the same number:
+            // `p_zeroacc::CLR_16 = 0x1`
+            // (`tt_llk_quasar/common/inc/ckernel_instr_params.h:293-300`),
+            // and `TT_OP_ZEROACC`'s five operands pack identically to
+            // Blackhole's (`tt_llk_quasar/common/inc/ckernel_ops.h:1403-1404`
+            // against `tt_llk_blackhole/common/inc/ckernel_ops.h:1054-1055`;
+            // `clear_mode@19 / use_32_bit_mode@18 / clear_zero_flags@17 /
+            // addr_mode@14 / where@0`, `assembly.yaml#ZEROACC`). Mode 1's
+            // functional model is the diagram's 16-bit form — sixteen rows
+            // at `where * 16` (`ZEROACC.md`'s `ZEROACC_MODE_16_ROWS`) — so
+            // `where = reg * 4 + row / 16`: `DstId::ROWS` is 64, four
+            // 16-row units per register, the derivation Blackhole's arm
+            // (`encode_math_op`'s `ZeroaccSpecific`) makes. Quasar's tt-llk
+            // has no CLR_16 call site of its own — the pack side clears only
+            // HALF/ALL (`llk_pack_common.h:164-171`) and its one specific
+            // clear is the reduce scratch's mode 0 (`llk_math_reduce.h:392`)
+            // — the mode is the hardware's, and the qsr simulator models it
+            // (`tensix_zeroacc`'s `clear 16 rows: dst=%d` check, measured
+            // 2026-12-15; it carries no one-row form).
+            // `addr_mode` is the modifier the lowering programs
+            // no-increment before the sweep: Quasar's `ADDR_MOD_1 = 1`
+            // (`tt_llk_quasar/common/inc/ckernel_addrmod.h:160`) selects
+            // `addr_mod_dest_reg_addr[1]` = `ADDR_MOD_DST_SEC1`
+            // (`ckernel_addrmod.h:249-257`, word 329 + 8 * thread,
+            // `cfg_defines.h:5024`), the math thread's slot is the one
+            // `quasar_thread_word` maps Blackhole word 29 to, and with
+            // DestIncr/DestCR/DestClear all zero (`lower.rs:1666-1673`) the
+            // apply moves nothing — the rows stay absolute.
+            // `clear_zero_flags` is 0 at every tt-llk call site; the width
+            // bit is the program's `DstId` width (`EN_32BIT_DEST`,
+            // `llk_pack_common.h:305`), and the lowering emits this op only
+            // for 16-bit fills (`lower.rs:1655`), so the bit is 0 on every
+            // path that reaches it. No stall follows — `ex_resource:
+            // INSTISSUE` (`assembly.yaml:729`), as for `ZeroaccAll` above.
+            out.push(
+                Instruction::with_operands(&tt_isa::isa::quasar::defs::ZEROACC, &[1, u32::from(!dst_is_16_bit), 0, 1, u32::from(reg) * 4 + row / 16])
+                    .map_err(quasar_unusable)?,
+            );
+        }
         Op::AluAccCtrl { fp32, zero_flag_src } => {
             // `_configure_alu_formats_` (`llk_math_common.h:81-116`) writes the
             // whole ALU block at once, the zero flags included; Quasar's word 3
