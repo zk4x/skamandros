@@ -12480,3 +12480,16 @@ switch. ttsim executes each `UNPACR` atomically and cannot model the
 overtake; on silicon the unpacker consumes context asynchronously. Datum:
 sim e2e 145 passed / 0 failed. Card verification pending the one run for
 this change.
+
+Card datum for that change (one run, same command): **unchanged** — pages
+1/3/5/7 wrong, exponent `0xff` (mantissas `0xc0`/`0x40`, varying between
+runs). The loop-head reset overtake is therefore not the (whole) seam.
+Remaining ranked hypotheses: (4) MOP base-step/mask interaction on the
+walked path — the recorded half's `RDCFG→ADDDMAREG→WRCFG` advance or the
+static mask derivation landing on the wrong half for odd columns;
+(3) ctx‑1 cfg twin contents on silicon for this program (encoder programs
+SEC0 twins; no card-side cfg dump exists); (2) credit accounting differing
+from tt-metal's per-call count (poll 2 + post + get per pair vs per call).
+Next step is host-side: dump the emitted cfg words and recorded MOP body
+for the two-by-four program and diff ctx0/ctx1 halves and against the
+ttnn fixture words, before any further card run.
