@@ -1795,11 +1795,26 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             // the Tensix GPR file instead of the address being
                             // rebuilt (tt-metal's `ADDDMAREG` walk). The stride
                             // lives in its own GPR, one page in 16-byte units.
-                            m.push(Core::Pack, Op::li(reg::T2, page_bytes / 16));
-                            m.push(Core::Pack, Op::set_dma_reg(reg::T2, PACK_STRIDE_GPR, false));
+                            // Blackhole-only: Quasar's packer walks the L1 tile
+                            // itself with the `PACR0_TILE_INC` its `PackRows`
+                            // emits (`_llk_pack_matmul_mop_config_`,
+                            // `llk_pack_matmul.h`), so it stages no stride.
+                            match m.target {
+                                Target::Quasar => {}
+                                Target::Blackhole => {
+                                    m.push(Core::Pack, Op::li(reg::T2, page_bytes / 16));
+                                    m.push(Core::Pack, Op::set_dma_reg(reg::T2, PACK_STRIDE_GPR, false));
+                                }
+                            }
                         }
                     } else {
-                        push_pack_base_next(&mut m)?;
+                        match m.target {
+                            // The per-tile walk is the `PackRows`
+                            // `PACR0_TILE_INC` emitted below; no base to
+                            // advance on Quasar.
+                            Target::Quasar => {}
+                            Target::Blackhole => push_pack_base_next(&mut m)?,
+                        }
                     }
                     m.push(Core::Pack, Op::PackRows { rows, last: true });
                 }
@@ -3847,6 +3862,9 @@ const PACK_STRIDE_GPR: u8 = 25;
 
 /// Advance the packer's base one page (`T0`, 16-byte units, already staged by
 /// the previous [`push_pack_base`]) and rewrite the L1 destination.
+///
+/// Blackhole-only: the caller gates it on `Target::Blackhole`; Quasar's
+/// `PackRows` walk (`PACR0_TILE_INC`) advances the L1 tile itself.
 ///
 /// `set_dst_write_addr`/`set_packer_strides` leave the destination in the DMA
 /// register between tiles, and tt-metal's compiled pack stream walks it per

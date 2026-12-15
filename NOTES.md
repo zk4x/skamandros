@@ -13088,3 +13088,53 @@ passing f32-acc two-by-two. Next suspects: 16-bit-dst-specific DEST_TARGET
 / DestIncr semantics silicon-vs-sim, and the packer's read of dst1 rows
 vs math's late writes. The tile-end drain and the `SKAM_NO_CTXALT` knob
 stay in tree as controls.
+
+Quasar multi-tile pack walk gated, and the gate tests' true named gap
+(2026-12-15, uncommitted):
+
+Entry 12998 above attributed the gate tests' refusal to the packer's
+`SetDmaReg { value: 7, target: 25 }` — the multi-tile block-pack walk's
+`ADDDMAREG`/`WRCFG` GPR stride, "emitted target-ungated". The gating was
+indeed missing and is now closed: the per-tile block-store loop emitted
+the Blackhole-only packer ops ungated — the stride staging
+`li(T2, page_bytes/16)` + `set_dma_reg(T2, PACK_STRIDE_GPR=25)` at `t = 0`
+and `push_pack_base_next` (`add_dma_reg`/`stallwait(CONFIG)`/`wrcfg`) at
+`t >= 1`. Both are now gated by a full `match m.target` per the
+arch-dispatch rule; the Quasar arm emits nothing there — its packer walks
+the L1 tile itself with the `PACR0_TILE_INC` `encode_pack_quasar`'s
+`Op::PackRows` arm already emits (tt-llk `_llk_pack_matmul_mop_config_`,
+`llk_pack_matmul.h`). `push_pack_base_next` is now Blackhole-only (its
+doc comment says so); it has this one caller (grep).
+
+But on the committed tree the `SetDmaReg` refusal was unreachable:
+`quasar_programs` encodes math before pack (`encode_math_quasar` precedes
+`encode_pack_quasar`), and the Quasar `ZEROACC` math arm entry 12998
+described as done exists in no commit — `git log --all -S 'defs::ZEROACC'`
+matches only that entry's NOTES text, and
+`git show 1df0c886e:src/passes/encode.rs` carries 0 occurrences. The arm
+was uncommitted work lost from the worktree, the same fate as the
+loop-head fix that entry restored (the fix was committed in 1df0c886e;
+the arm was not).
+
+Datums (qsr sim `sims/quasar/libttsim_qsr.so`, `--test-threads=1`): the
+two gate tests (`a_block_accumulator_matmuls_two_by_two`,
+`a_block_accumulator_crosses_a_k_loop`) — before: 0 passed / 2 failed;
+after: 0 passed / 2 failed. On this tree the refusal is the same before
+and after: `no Quasar lowering for ZeroaccAll { reg: DstId(0) }` in
+`quasar_math_op` (named under `SKAM_DEBUG=1`). The math arm refuses
+before the pack stream is encoded, so the gating is not yet run-verifiable
+through the gate tests, and entry 12998's L1-tile-counter question (whether
+`PACR0_TILE_INC` addresses the block's contiguous pages from the
+write-pointer base) stays open. The arm to restore first is specified in
+full there: `Instruction::with_operands(&defs::ZEROACC, &[3, use32, 0, 0, 0])`
+in `quasar_math_op` after `Incrwc`, with `dst_is_16_bit` threaded through
+all six `encode_math_quasar` call sites.
+
+BH spot-check: `a_block_matmul_is_the_same_product` passes on bh sim after
+the change (1/1). It also passes on qsr (1/1), but its pack walk is
+loop-based — the `SKAM_DEBUG=5` listing shows one
+`SetPackOffset`/`QuasarPackBase`/`PACR0_TILE_INC` triple inside the grid
+loop body — so it is a no-regression check, not the unrolled multi-tile
+path. Per entry 12998 every multi-tile pack program in the suite is a
+`ZeroaccAll` program; the named next gap is the lost `ZEROACC` arm, after
+which the gate tests exercise exactly the walk now gated.
