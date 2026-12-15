@@ -6519,7 +6519,7 @@ fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
             _ => {}
         }
     }
-    if unfolded > 0 {
+    if unfolded > 0 && crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
         eprintln!("libskamandros: {unfolded} parameter page index(es) did not fold; they are left to the runtime address");
     }
     Ok(())

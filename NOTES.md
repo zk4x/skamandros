@@ -12419,3 +12419,11 @@ recorded gap. It is run explicitly with `--ignored` to measure the word
 gap. With it ignored,
 `TT_METAL_SIMULATOR=~/Dev/cpp/ttsim/src/_out/release_bh/libttsim.so cargo test`
 exits 0 (21 test binaries ok).
+
+### The unfolded-index warning is a SKAM_DEBUG=1 diagnostic (2026-12-15, owner)
+
+`check_param_pages` printed its unfolded count on every compile, repeating
+verbatim across a suite. It is now gated on `DEBUG_EVENTS` (`SKAM_DEBUG=1`),
+like the other diagnostics; the per-index detail remains under
+`SKAM_LOG_FOLD`. Datum: `a_block_matmuls_bf8_two_by_four` prints it 0 times
+quiet, 1 time at `SKAM_DEBUG=1`, both runs green.
