@@ -7340,9 +7340,9 @@ fn a_bfp8_ffn_gate_projection_is_inside_the_tensor_budget() {
     }
 
     let program = mcast_bmm_tiled(1, 1, 8, 1, 1, 1, 1)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * COLS))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", ROWS * COLS))
-        .replace("%pc = param bf16 245760", &format!("%pc = param f32 {}", M * ROWS))
+        .replace("%pa = param bf16 983040", &format!("%pa = param bf16 {}", M * COLS))
+        .replace("%pw = param bf16 2359296", &format!("%pw = param bf16 {}", ROWS * COLS))
+        .replace("%pc = param bf16 983040", &format!("%pc = param f32 {}", M * ROWS))
         // A 32-bit accumulator: the product's error is then the page's, not
         // the 16-bit accumulator's rounding over 160 k blocks.
         .replace("%acc = acc bf16", "%acc = acc f32")
@@ -7425,9 +7425,9 @@ fn a_bfp8_prefill_projection_runs_beside_bf16() {
     let w_bfp8 = bfp8_weight_pages_streaming(N, KT, weight);
 
     let program = mcast_bmm_tiled(4, 4, 8, 2, 2, 1, 17)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", M * N));
+        .replace("%pa = param bf16 983040", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 2359296", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param bf16 983040", &format!("%pc = param bf16 {}", M * N));
     let bfp8_program = program
         .replace(&format!("%pw = param bf16 {}", N * K), &format!("%pw = param bfp8 {}", N * K))
         .replace("%bb = buffer bf16", "%bb = buffer bfp8");
@@ -7886,9 +7886,9 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     let expected = 32.0 * ((kt - kb as usize) as f32 + 32.0 * kb as f32);
 
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh, nobw)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
+        .replace("%pa = param bf16 983040", &format!("%pa = param bf16 {}", m * k))
+        .replace("%pw = param bf16 2359296", &format!("%pw = param bf16 {}", n * k))
+        .replace("%pc = param bf16 983040", &format!("%pc = param bf16 {}", m * n));
     let scalars = [NX, NY, kt as u64, (n / 32) as u64];
     let out = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1).0;
     let got: Vec<f32> =
@@ -7929,9 +7929,9 @@ fn the_benchmark_program_compiles_and_fits() {
     const N: usize = 24576;
     const K: usize = 24576;
     let program = mcast_bmm_tiled(8, 8, 8, 2, 4, 8, 8)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", M * K))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", N * K))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", M * N));
+        .replace("%pa = param bf16 983040", &format!("%pa = param bf16 {}", M * K))
+        .replace("%pw = param bf16 2359296", &format!("%pw = param bf16 {}", N * K))
+        .replace("%pc = param bf16 983040", &format!("%pc = param bf16 {}", M * N));
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
     let unload: Symbol<ModuleUnload> = unsafe { lib.get(b"ttModuleUnload\0") }.expect("ttModuleUnload");
@@ -8013,9 +8013,9 @@ fn the_benchmark_shape_runs_on_the_card() {
     }
 
     let program = mcast_bmm_tiled(ob, ob, kb, sbh, sbw, nobh as u32, nobw as u32)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
+        .replace("%pa = param bf16 983040", &format!("%pa = param bf16 {}", m * k))
+        .replace("%pw = param bf16 2359296", &format!("%pw = param bf16 {}", n * k))
+        .replace("%pc = param bf16 983040", &format!("%pc = param bf16 {}", m * n));
     let scalars = [12u64, 10u64, kt as u64, (n / 32) as u64];
     let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, 1);
 
@@ -8168,9 +8168,9 @@ fn the_benchmark_row_runs_at_its_own_tiling() {
         // larger than a shrunken grid's A, B or output. Name this grid's real
         // bytes before the dtype rewrite so the capacity check passes at any
         // `SKAM_NX`/`SKAM_NY`.
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf8 {}", m * k))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf8 {}", n * k))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf8 {}", m * n))
+        .replace("%pa = param bf16 983040", &format!("%pa = param bf8 {}", m * k))
+        .replace("%pw = param bf16 2359296", &format!("%pw = param bf8 {}", n * k))
+        .replace("%pc = param bf16 983040", &format!("%pc = param bf8 {}", m * n))
         .replace("%pa = param bf16", "%pa = param bf8")
         .replace("%pw = param bf16", "%pw = param bf8")
         .replace("%pc = param bf16", "%pc = param bf8")
@@ -8272,9 +8272,9 @@ fn metalium_rs_h1_product_runs_on_the_card() {
     }
 
     let program = mcast_bmm_tiled(obh, obw, kb, sbh, sbw, nobh as u32, nobw as u32)
-        .replace("%pa = param bf16 16384", &format!("%pa = param bf16 {}", m * k))
-        .replace("%pw = param bf16 245760", &format!("%pw = param bf16 {}", n * k))
-        .replace("%pc = param bf16 245760", &format!("%pc = param bf16 {}", m * n));
+        .replace("%pa = param bf16 983040", &format!("%pa = param bf16 {}", m * k))
+        .replace("%pw = param bf16 2359296", &format!("%pw = param bf16 {}", n * k))
+        .replace("%pc = param bf16 983040", &format!("%pc = param bf16 {}", m * n));
     let scalars = [nx as u64, ny as u64, kt as u64, (n / 32) as u64];
     let (out, elapsed) = run_kernel_launches(&program, &scalars, &[&a, &b], &[2048, 2048], m * n * 2, launches);
 

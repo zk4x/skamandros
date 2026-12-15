@@ -12433,3 +12433,24 @@ The tt-metal first-write stall line in `wait_for_written_buffers`
 is gated the same way. Error-return reasons (`fail_reason`) stay
 unconditional: `error_reasons` requires them. Datum: `launch_hot` prints
 the stall line 0 times quiet, 19 times at `SKAM_DEBUG=1`, both runs green.
+
+### Diagnostics audit: the remaining unconditional prints are error reasons (2026-12-15)
+
+Sweep of every `libskamandros:` print in `src/`: all but two are refusal
+reasons immediately before an `Err` return (or abort), which stay
+unconditional per `error_reasons`; the rest were already gated
+(`log_program` by `SKAM_LOG_PROGRAM`, Quasar-unsupported by `SKAM_DEBUG`,
+fold traces by `SKAM_LOG_FOLD`). The one remaining success-path warning —
+bound analysis recursing past 256 levels in `check_param_pages`
+(`lower.rs`) — is now gated on `SKAM_DEBUG=1` like the unfolded count.
+
+### Stale replace chains in the mcast_bmm tests fixed (2026-12-15)
+
+Every `mcast_bmm_tiled` caller in `tests/e2e.rs` still replaced the old
+param sizes (`bf16 16384`/`245760`); the program's are now
+`983040`/`2359296`/`983040`, so all seven chains were no-ops (masked by
+`#[ignore]`/`simulator_gap`/compile-only tests). All seven now name the
+current sizes. The four dead `%am/%al/%bm/%bl` load replacements in
+`ttnn_binary.rs` (loads removed from the IR in `5a416ad11`) are deleted.
+Datum: e2e 145 passed / 0 failed on the simulator; the ignored ttnn
+comparison still diverges at unpack word 21 (505 vs 65), unchanged.

@@ -6139,8 +6139,10 @@ fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
         fn bounds_at(&self, value: OpId, depth: usize) -> Option<Iv> {
             if depth > 256 {
                 // A bound analysis that recurses for ever is a defect, not a
-                // bound: stop and leave the index unverified, loudly.
-                eprintln!("libskamandros: bound analysis recursed past 256 levels at {value}; the page index is left unverified");
+                // bound: stop and leave the index unverified.
+                if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
+                    eprintln!("libskamandros: bound analysis recursed past 256 levels at {value}; the page index is left unverified");
+                }
                 return None;
             }
             let raw = self.raw(value, depth)?;
