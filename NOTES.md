@@ -12650,3 +12650,22 @@ from the quasar CbPush arm changed nothing (still timeout). qwen4 sfpload
 analysis (ses_d871): no Dst-valid gate exists on Quasar; the pre-fix hang was
 mid-chunk ELW clear_dvalid (fixed 4e3794aa2); remaining stall is past that.
 Quasar sim is binary-only (no trace build), so localization stops here.
+
+bf8/accumulator card diagnostics (2026-12-15, experiments reverted, test restored):
+- Distinct B exponents per column: even pages exact on card (page2 exp 0x90
+  correct), odd pages exp 0xff regardless of B tile. Not a stale-tile read.
+- Binary-weighted B mantissas per k-tile: sim all pages 3840 (all k contribute);
+  card odd pages inf. Not missing k contributions.
+- B mantissas zeroed: odd pages still inf. A mantissas zeroed: all zero.
+  => garbage operand is the A-side SrcB bank read by odd-j math tiles on
+  silicon (inf/nan-producing), not B, not Dst-missing, not wrong-row A
+  (row-distinct A exponents: odd still inf, even pages show correct row value).
+- a_block_accumulator_matmuls_two_by_two (bf16 HiFi2) first bad element (16,0)
+  = page2 (row1 tile0) 1.8e22; pages 0,1 pass. bf8 fails odd-j both rows.
+- Tried, no effect on bf8: STALLWAIT(MATRIX,CONFIG_BUSY) after set_dst_target;
+  STALLWAIT(CONFIG, MATRIX_BUSY|SFPU_BUSY) before set_dst_target.
+- Debugger improved (ttsim-trace 626f901): MOP ingest lines (seq, type, count,
+  zmask, DEST_TARGET at ingest), MOP-parent tag on expanded ops, dsttgt sampled
+  per MVMUL retire, DEST_TARGET thin-ice audit. In sim every MOP's MVMULs sample
+  one consistent DEST_TARGET; audit fires at issue time (RISC-V runs ahead,
+  SETC16 issued while up to 208 MVMULs in flight) but sim FIFO order is clean.
