@@ -1787,34 +1787,20 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 for t in 0..bm * bn {
                     let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
                     m.push(Core::Pack, Op::set_pack_offset(regs[usize::from(t as u16)], 0));
-                    if t == 0 {
-                        push_pack_base(&mut m, cb, po, pe)?;
-                        if bm * bn > 1 {
-                            // The next tile's page is one page past this one:
-                            // the staged destination (`BASE_GPR`) advances in
-                            // the Tensix GPR file instead of the address being
-                            // rebuilt (tt-metal's `ADDDMAREG` walk). The stride
-                            // lives in its own GPR, one page in 16-byte units.
-                            // Blackhole-only: Quasar's packer walks the L1 tile
-                            // itself with the `PACR0_TILE_INC` its `PackRows`
-                            // emits (`_llk_pack_matmul_mop_config_`,
-                            // `llk_pack_matmul.h`), so it stages no stride.
-                            match m.target {
-                                Target::Quasar => {}
-                                Target::Blackhole => {
-                                    m.push(Core::Pack, Op::li(reg::T2, page_bytes / 16));
-                                    m.push(Core::Pack, Op::set_dma_reg(reg::T2, PACK_STRIDE_GPR, false));
-                                }
+                    // Every tile rewrites its destination absolutely, as
+                    // tt-metal's `_llk_pack_` does (`program_packer_destination`
+                    // per tile, `llk_pack.h:600`). The GPR `ADDDMAREG` walk
+                    // raced the packer's destination latch on silicon
+                    // (measured: odd tiles stale on the card, exact in sim,
+                    // 2026-12-15). Quasar advances nothing here: its
+                    // `PackRows` walk (`PACR0_TILE_INC`) moves the L1 tile.
+                    match m.target {
+                        Target::Quasar => {
+                            if t == 0 {
+                                push_pack_base(&mut m, cb, po, pe)?;
                             }
                         }
-                    } else {
-                        match m.target {
-                            // The per-tile walk is the `PackRows`
-                            // `PACR0_TILE_INC` emitted below; no base to
-                            // advance on Quasar.
-                            Target::Quasar => {}
-                            Target::Blackhole => push_pack_base_next(&mut m)?,
-                        }
+                        Target::Blackhole => push_pack_base(&mut m, cb, po, pe)?,
                     }
                     m.push(Core::Pack, Op::PackRows { rows, last: true });
                 }
@@ -3855,37 +3841,10 @@ pub(crate) fn push_pack_base(m: &mut Kernel, cb: CbId, offset: u32, extra: Optio
     }
 }
 
-/// The Tensix GPR the packer's per-tile page stride is staged in (one page in
-/// 16-byte units). GPR *n* is halves `2n`/`2n + 1`; 24 is the base's, so 25 is
-/// free.
-const PACK_STRIDE_GPR: u8 = 25;
-
-/// Advance the packer's base one page (`T0`, 16-byte units, already staged by
-/// the previous [`push_pack_base`]) and rewrite the L1 destination.
-///
-/// Blackhole-only: the caller gates it on `Target::Blackhole`; Quasar's
-/// `PackRows` walk (`PACR0_TILE_INC`) advances the L1 tile itself.
-///
-/// `set_dst_write_addr`/`set_packer_strides` leave the destination in the DMA
-/// register between tiles, and tt-metal's compiled pack stream walks it per
-/// tile with `TTI_ADDDMAREG` instead of rebuilding the base
-/// (`cpack_common.h`'s staged form). The packer must be idle before its
-/// destination register is rewritten: `WaitPacker` is the same stall the
-/// staged write takes.
-fn push_pack_base_next(m: &mut Kernel) -> Result<(), ttStatus> {
-    use tt_isa::arch::blackhole::backend::{block, cond};
-    use tt_isa::cfg::blackhole::thcon;
-    // tt-metal's per-tile walk is `ADDDMAREG`, then the config-bus stall, then
-    // `WRCFG` (`llk_pack_common.h`/`cpack_common.h`): the packer consumes its
-    // destination word in order, so the config-bus stall is what orders the
-    // rewrite against the previous tile's pack, and the per-tile packer-idle
-    // wait the staged path takes is not repeated here.
-    m.push(Core::Pack, Op::add_dma_reg(crate::passes::encode::BASE_GPR as u8, crate::passes::encode::BASE_GPR as u8, PACK_STRIDE_GPR));
-    m.push(Core::Pack, Op::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING));
-    m.push(Core::Pack, Op::wrcfg(crate::passes::encode::BASE_GPR as u8, thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32()));
-    m.push(Core::Pack, Op::Nop);
-    Ok(())
-}
+/// (The GPR `ADDDMAREG` page walk that used to advance the packer's base
+/// between tiles is gone: every tile rewrites its destination absolutely,
+/// tt-metal's `program_packer_destination` per tile. The walk raced the
+/// packer's destination latch on silicon.)
 
 fn page_offset(
     m: &mut Kernel,

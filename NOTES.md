@@ -13138,3 +13138,76 @@ loop body — so it is a no-regression check, not the unrolled multi-tile
 path. Per entry 12998 every multi-tile pack program in the suite is a
 `ZeroaccAll` program; the named next gap is the lost `ZEROACC` arm, after
 which the gate tests exercise exactly the walk now gated.
+
+The lost Quasar `ZEROACC` arm restored; both gate tests pass and the
+`PACR0_TILE_INC` walk question is answerable on sim (2026-12-15):
+
+Entry 12998's arm is restored exactly as recorded: `quasar_math_op`
+(`encode.rs`) gains `dst_is_16_bit` (threaded through all six of its call
+sites, all in `encode_math_quasar`, which reads `m.dst_is_16_bit`), and a
+`Op::ZeroaccAll { .. }` arm after `Incrwc` (Blackhole's placement in
+`encode_math_op`) emits
+`Instruction::with_operands(&defs::ZEROACC, &[3, use32, 0, 0, 0])` with
+`use32 = !dst_is_16_bit`. `ZeroaccHalf`/`ZeroaccSpecific` keep the named
+refusal (the wildcard `quasar_unsupported`). Verified before writing:
+`defs::ZEROACC` in tt-isa `src/isa/quasar.rs:259-274` (the compiled
+registry `tt-isa-0.3.0` carries the identical def) with operands
+`clear_mode@19 / use_32_bit_mode@18 / clear_zero_flags@17 / addr_mode@14
+/ where@0`, the same five operands in the same order as `TT_OP_ZEROACC`
+(`tt_llk_quasar/common/inc/ckernel_ops.h:1403-1404`, identical field
+packing to `tt_llk_blackhole/common/inc/ckernel_ops.h:1054-1055`); mode 3
+is `p_zeroacc::CLR_ALL` (`ckernel_instr_params.h:298`, `assembly.yaml`
+011 "Clear all of dest"). No stall: `ex_resource: INSTISSUE`
+(`assembly.yaml:729`). One citation detail recorded here, not a conflict:
+entry 12998 attributes the `EN_32BIT_DEST` form to `zeroacc()`
+(`ckernel.h:916-921`), but that function passes literal `0` (kernel-start
+clear); the `EN_32BIT_DEST` width-bit form is the pack-side call sites
+(`llk_lib/llk_pack_common.h:167,305`), which is the datum the entry's
+"use32 = the program's dest width" spec rests on. Operand count/order
+agree everywhere.
+
+Datums (qsr sim `sims/quasar/libttsim_qsr.so`, bh sim
+`sims/blackhole/libttsim_bh.so`, `--test-threads=1`):
+- The two gate tests (`a_block_accumulator_matmuls_two_by_two`,
+  `a_block_accumulator_crosses_a_k_loop`): before 0 passed / 2 failed,
+  refusal `no Quasar lowering for ZeroaccAll { reg: DstId(0) }`; after
+  **2 passed / 0 failed** (0.07 s). The packer does not refuse: the
+  just-landed per-tile block-store gating holds, and both tests are
+  multi-tile (>=4 tile) `ZeroaccAll` programs.
+- BH spot-check `a_block_matmul_is_the_same_product` passes on bh sim
+  (1/1); the arm is in the Quasar-only path.
+- The `PACR0_TILE_INC` walk question (entry 12998's "whether the L1 tile
+  counter addresses the block's contiguous pages from the write-pointer
+  base") is now answerable on sim: yes — the two gate tests run the
+  unrolled multi-tile pack through `encode_pack_quasar`'s
+  `PACR0_TILE_INC` walk and their values match end to end. Card remains
+  unverified (no card run in this slice).
+
+### mcast band passes on card: pack destination rewrite + B layout (2026-12-15)
+
+Two bugs, both hidden by all-ones data and sim's in-order execution:
+
+1. **Pack destination walk race (the card zero).** The block-store pack
+   advanced its L1 destination between tiles with `ADDDMAREG`+`WRCFG`
+   (`push_pack_base_next`). On silicon the packer could sample the stale
+   destination for odd tiles — measured as stale dst1/dst3 slots (value
+   1.0/0.0) on deterministic core sets, exact in sim. Fix: every tile
+   rewrites its destination absolutely (`push_pack_base` per tile),
+   tt-metal's `program_packer_destination` per `_llk_pack_` call. The
+   walk and `PACK_STRIDE_GPR` are deleted.
+2. **B cb page layout mismatch (tagged-data sim datum).** The mcast
+   program's reader wrote B pages strided by `obw`
+   (`inner*obw + w`, tt-metal's `in1_index`) while the compute load
+   `[bk, aw]` gathers subblock-contiguous pages. With B tagged by column
+   tile, sim output permuted [1,2,1,2] per core (exact arithmetic match:
+   4480 = 32*(1+3+1+3+1+3+32+96)); all-ones data hid it. Reader page is
+   now `sj*sbw*kb + inner*sbw + w_local` in `tt_metal_mcast_bmm.ir`;
+   tagged sim then gives `(tc+1)*2240` exactly.
+
+Verification (post-reset board): mcast standalone ok; full card suite
+145/145 serial and parallel; full BH sim 145/145. One full-serial card
+run wedged mid-suite at generation 370 (`a_store_then_load_pair_roundtrips`,
+dispatcher PANIC_READ) and passed standalone and on rerun after reset —
+accumulated board state, not the pack change (sim full suite green
+before and after). Rejected on the way: ctxalt on/off, pull arrival,
+DEST_TARGET epilogue resets, tile-end drains, depth/kblock variants.
