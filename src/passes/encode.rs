@@ -557,30 +557,36 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     // The copy's read plan (`RequestPlan`): page size and units per page in
     // `s10`/`s11`, held across the copy's requests.
     out.keep_callee(&[reg::S10, reg::S11]);
-    if m.target == Target::Blackhole {
-        // Both movers keep a software count in `s5`: the reader its reads
-        // (`noc_reads_num_issued`), the writer the acknowledgements its writes
-        // expect (`noc_nonposted_writes_acked`).
-        out.keep_callee(&[reg::S5]);
+    match m.target {
+        Target::Blackhole => {
+            // Both movers keep a software count in `s5`: the reader its reads
+            // (`noc_reads_num_issued`), the writer the acknowledgements its writes
+            // expect (`noc_nonposted_writes_acked`).
+            out.keep_callee(&[reg::S5]);
+        }
+        Target::Quasar => {}
     }
     let niu = if outbound { Niu::Noc1 } else { Niu::Noc0 };
     out.asm(|a| {
-        if m.target == Target::Blackhole {
-            // `t5` is the initiator's register block, `t3` this tile's own NoC
-            // word; a Quasar mover has neither, so it only reads its cb table.
-            a.li(reg::T5, niu.base() as u32);
-            a.word(rv::lw(reg::T3, reg::A0, crate::passes::mover::ARG_TILE as i32 * 4));
-            // `s5` starts where this NIU's own completion counter stands: for
-            // the reader `RD_RESP_RECEIVED` (tt-metal's
-            // `noc_reads_num_issued`), for the writer `WR_ACK_RECEIVED`
-            // (`noc_nonposted_writes_acked`), both seeded by
-            // `noc_local_state_init`.
-            let seeded = if outbound {
-                tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED
-            } else {
-                tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED
-            };
-            a.word(rv::lw(reg::S5, reg::T5, seeded as i32));
+        match m.target {
+            Target::Blackhole => {
+                // `t5` is the initiator's register block, `t3` this tile's own NoC
+                // word; a Quasar mover has neither, so it only reads its cb table.
+                a.li(reg::T5, niu.base() as u32);
+                a.word(rv::lw(reg::T3, reg::A0, crate::passes::mover::ARG_TILE as i32 * 4));
+                // `s5` starts where this NIU's own completion counter stands: for
+                // the reader `RD_RESP_RECEIVED` (tt-metal's
+                // `noc_reads_num_issued`), for the writer `WR_ACK_RECEIVED`
+                // (`noc_nonposted_writes_acked`), both seeded by
+                // `noc_local_state_init`.
+                let seeded = if outbound {
+                    tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED
+                } else {
+                    tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED
+                };
+                a.word(rv::lw(reg::S5, reg::T5, seeded as i32));
+            }
+            Target::Quasar => {}
         }
         a.word(rv::lw(reg::A6, reg::A0, crate::passes::mover::ARG_IFACE as i32 * 4));
         Ok(())

@@ -760,14 +760,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
     // With no device open there is no count to realize a device layout with,
     // so the block keeps the general page walk instead of guessing a maximum.
     // Quasar keeps the page walk too.
-    let banks = if target == Target::Blackhole {
-        u32::try_from(crate::runtime::dram_channels().len()).ok().filter(|banks| *banks > 0)
-    } else {
-        None
-    };
-    let (rewritten, strips) = match banks {
-        Some(banks) => strip_blocks(k, banks)?,
-        None => (None, Strips::default()),
+    let (rewritten, strips) = match target {
+        Target::Blackhole => {
+            match u32::try_from(crate::runtime::dram_channels().len()).ok().filter(|banks| *banks > 0) {
+                Some(banks) => strip_blocks(k, banks)?,
+                None => (None, Strips::default()),
+            }
+        }
+        Target::Quasar => (None, Strips::default()),
     };
     let k = rewritten.as_ref().unwrap_or(k);
     let strips = &strips;
@@ -2690,7 +2690,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 // bodies emit the recorded sequences directly (see
                 // `matmul_tile_mop`), so the Blackhole configurators — pure
                 // `Replay` recording against BH template words — never run.
-                if !programmed && m.target == Target::Blackhole {
+                match m.target {
+                    Target::Blackhole => {
+                        if !programmed {
                     // The two templates are programmed once, at the head of
                     // the program, and never inside a loop again: `MopCfg` is
                     // write-only state the expander samples during an
@@ -2709,6 +2711,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     let rest = m.take_ops();
                     m.splice_at(0, cfg);
                     m.push_many(rest);
+                        }
+                    }
+                    Target::Quasar => {}
                 }
                 let page_bytes_a = cb_page_bytes(&m, cb_a)?;
                 let page_bytes_b = cb_page_bytes(&m, cb_b)?;
@@ -3032,7 +3037,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         // denormals stay enabled in `Src` so the low halves
                         // survive the moves. The sequence never touches `SrcA`,
                         // so there is no format switch here either.
-                        if target == Target::Quasar {
+                        match target {
+                            Target::Quasar => {
                             // tt-metal's `_llk_math_reduce_row_max_mop_config_`
                             // (`llk_math_reduce.h:183-190`): the fold's row goes
                             // into `SrcB` rows 32..47 transposed — Quasar has no
@@ -3052,7 +3058,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             for chunk in 0..2u32 {
                                 m.push(Core::Math, Op::movb2d(false, 32 + 8 * chunk, 0, true, false, base, dst_off + 8 * chunk));
                             }
-                        } else if wide {
+                            }
+                            Target::Blackhole => {
+                                if wide {
                             m.push(Core::Math, Op::alu_acc_ctrl(true, true));
                             // The high pass, measured correct on the card: the
                             // fold's row goes to `SrcB` rows 16..31, is
@@ -3098,6 +3106,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             // `DstId` by eight rows.
                             for _ in 0..2 {
                                 m.push(Core::Math, Op::elw(ElwOp::Add, Bcast::None, 2, 0, 3, false, base, dst_off));
+                            }
+                                }
                             }
                         }
                         // `SETRWC(CLR_AB, 0, 0, 0, 0, SET_BD)`: hand both banks
@@ -3181,10 +3191,21 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         // (`_llk_math_reduce_init_`: "MAX always runs LoFi"),
                         // so its fold is one pool per face; a `sum` folds the
                         // `math_fidelity_schedule` phases above.
-                        let phases: &[u32] = if max || (target == Target::Quasar && dt_x != crate::dtype::DType::F32) {
-                            &[0]
-                        } else {
-                            &[3, 3, 3, 0]
+                        let phases: &[u32] = match target {
+                            Target::Blackhole => {
+                                if max {
+                                    &[0]
+                                } else {
+                                    &[3, 3, 3, 0]
+                                }
+                            }
+                            Target::Quasar => {
+                                if max || dt_x != crate::dtype::DType::F32 {
+                                    &[0]
+                                } else {
+                                    &[3, 3, 3, 0]
+                                }
+                            }
                         };
                         for &addr_mod in phases {
                             m.push(
@@ -3878,16 +3899,20 @@ fn unpack_config_cached(m: &mut Kernel, cache: &mut [Option<Op>; 2], cfg: Op) {
 /// Quasar's buffer-descriptor form.
 pub(crate) fn push_unpack_base(m: &mut Kernel, cb: CbId, unit: u8, offset: u32, extra: Option<u8>) -> Result<(), ttStatus> {
     use tt_isa::cfg::blackhole::thcon;
-    if m.target == Target::Quasar {
-        m.push(Core::Unpack, Op::quasar_unpack_base(cb, unit, offset, extra));
-        return Ok(());
+    match m.target {
+        Target::Quasar => {
+            m.push(Core::Unpack, Op::quasar_unpack_base(cb, unit, offset, extra));
+            Ok(())
+        }
+        Target::Blackhole => {
+            let cfg = match unit {
+                0 => thcon::THCON_SEC0_REG3_Base_address.addr32(),
+                1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
+                _ => return Err(ttStatus::TT_ERROR_UNPACR),
+            };
+            emit_cb_base(m, Core::Unpack, cb, cfg, offset, extra, Some(unit), true)
+        }
     }
-    let cfg = match unit {
-        0 => thcon::THCON_SEC0_REG3_Base_address.addr32(),
-        1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
-        _ => return Err(ttStatus::TT_ERROR_UNPACR),
-    };
-    emit_cb_base(m, Core::Unpack, cb, cfg, offset, extra, Some(unit), true)
 }
 
 /// As [`push_unpack_base`], with the drain already emitted by the caller (a
@@ -3917,19 +3942,21 @@ fn unpack_bases_together(
     if cache[1] == Some(a) && cache[0] == Some(b) {
         return Ok(());
     }
-    if m.target != Target::Blackhole {
-        // Quasar names the page in a buffer descriptor; there is no base word
-        // to pair.
-        if cache[1] != Some(a) {
-            push_unpack_base(m, a.0, 1, a.1, a.2)?;
-            cache[1] = Some(a);
+    match m.target {
+        Target::Quasar => {
+            // Quasar names the page in a buffer descriptor; there is no base word
+            // to pair.
+            if cache[1] != Some(a) {
+                push_unpack_base(m, a.0, 1, a.1, a.2)?;
+                cache[1] = Some(a);
+            }
+            if cache[0] != Some(b) {
+                push_unpack_base(m, b.0, 0, b.1, b.2)?;
+                cache[0] = Some(b);
+            }
+            Ok(())
         }
-        if cache[0] != Some(b) {
-            push_unpack_base(m, b.0, 0, b.1, b.2)?;
-            cache[0] = Some(b);
-        }
-        return Ok(());
-    }
+        Target::Blackhole => {
     // No per-tile drain: the pair goes into the context the previous tile is
     // not unpacking from, which is tt-metal's `wait_for_next_context(2)` with
     // two contexts in flight (`llk_unpack_AB_matmul.h:389-427`).
@@ -3956,17 +3983,21 @@ fn unpack_bases_together(
     cache[1] = Some(a);
     cache[0] = Some(b);
     Ok(())
+        }
+    }
 }
 
 /// Point the packer at a cb page: the Blackhole instruction sequence, or
 /// Quasar's buffer-descriptor form.
 pub(crate) fn push_pack_base(m: &mut Kernel, cb: CbId, offset: u32, extra: Option<u8>) -> Result<(), ttStatus> {
     use tt_isa::cfg::blackhole::thcon;
-    if m.target == Target::Quasar {
-        m.push(Core::Pack, Op::QuasarPackBase { cb, offset, extra });
-        return Ok(());
+    match m.target {
+        Target::Quasar => {
+            m.push(Core::Pack, Op::QuasarPackBase { cb, offset, extra });
+            Ok(())
+        }
+        Target::Blackhole => emit_cb_base(m, Core::Pack, cb, thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(), offset, extra, None, true),
     }
-    emit_cb_base(m, Core::Pack, cb, thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(), offset, extra, None, true)
 }
 
 /// The Tensix GPR the packer's per-tile page stride is staged in (one page in
@@ -4254,14 +4285,25 @@ fn fpu_broadcast(
     // covers SrcA`). Blackhole's `Src` has no per-format phase count — every
     // pass slices the same registers — so it keeps the requested `HiFi4`.
     let wide = |dt: crate::dtype::DType| matches!(dt, crate::dtype::DType::F32);
-    let phases: u32 = if !matches!(op, BOp::Mul) {
-        1
-    } else if target != Target::Quasar || (wide(dt_a) && wide(dt_b)) {
-        4
-    } else if wide(dt_a) || wide(dt_b) {
-        2
-    } else {
-        1
+    let phases: u32 = match target {
+        Target::Blackhole => {
+            if !matches!(op, BOp::Mul) {
+                1
+            } else {
+                4
+            }
+        }
+        Target::Quasar => {
+            if !matches!(op, BOp::Mul) {
+                1
+            } else if wide(dt_a) && wide(dt_b) {
+                4
+            } else if wide(dt_a) || wide(dt_b) {
+                2
+            } else {
+                1
+            }
+        }
     };
     // The counters start at 0 and `ADDR_MOD_0` steps `SrcA` and `DstId` eight
     // rows per instruction, and `SrcB` too unless the broadcast holds it still.
@@ -4272,7 +4314,8 @@ fn fpu_broadcast(
     // clears the banks between them. The Quasar arm is tt-metal's
     // `llk_unpack_binary_broadcast_operands.h` / `llk_math_eltwise_binary_broadcast.h`
     // pair, op for op.
-    if target == Target::Quasar {
+    match target {
+        Target::Quasar => {
         // `_llk_math_eltwise_binary_broadcast_addrmod_`
         // (`llk_math_eltwise_binary_broadcast.h:129-166`), slot for slot:
         //
@@ -4541,7 +4584,8 @@ fn fpu_broadcast(
                 }
             }
         }
-    } else {
+        }
+        Target::Blackhole => {
         m.push(
             Core::Math,
             thread_word(&[
@@ -4723,6 +4767,7 @@ fn fpu_broadcast(
             // unpacker refills each face from the bank's start, so the counters stay
             // at 0 and the `SFPU` afterwards addresses `DstId` relative to 0.
             m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
+        }
         }
     }
     // The counters are back to 0 for the `SFPU`, which addresses `DstId` relative
@@ -8589,9 +8634,11 @@ fn emit_request(
     cb_page_reg: Option<u8>,
     plan: Option<&RequestPlan>,
 ) -> Result<(), ttStatus> {
-    if target == Target::Quasar {
-        return emit_request_quasar(ops, pool, inbound, cb, block, bytes, page, within, cb_offset, cb_page, cb_page_reg);
-    }
+    match target {
+        Target::Quasar => {
+            return emit_request_quasar(ops, pool, inbound, cb, block, bytes, page, within, cb_offset, cb_page, cb_page_reg);
+        }
+        Target::Blackhole => {
     use tt_isa::arch::blackhole::noc::niu::{CMD_RD, CMD_WR, RESP_MARKED, STATIC_VC_1, initiator};
     if bytes == 0 || bytes > tt_isa::arch::blackhole::noc::niu::MAX_REQUEST_BYTES {
         eprintln!(
@@ -8692,6 +8739,8 @@ fn emit_request(
     pool.give(page);
     add_imm(ops, reg::T5, -bias);
     Ok(())
+        }
+    }
 }
 
 /// One NoC request as a Quasar mover's program: the same address in each

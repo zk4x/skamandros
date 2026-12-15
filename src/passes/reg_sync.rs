@@ -1301,8 +1301,13 @@ impl Kernel {
             // Datum: `a_pack_written_rmw_ring_returns_each_page` page 0 came back
             // as page 3's raw value (the unpack item3's write landed inside the
             // pack engine's read of dst5, math item3's result landed after it).
-            if edge.producer == Core::Pack && self.target == crate::kernel::Target::Blackhole {
-                post.insert(0, Op::WaitPacker);
+            match self.target {
+                crate::kernel::Target::Blackhole => {
+                    if edge.producer == Core::Pack {
+                        post.insert(0, Op::WaitPacker);
+                    }
+                }
+                crate::kernel::Target::Quasar => {}
             }
             for op in post.into_iter().rev() {
                 inserts.push((at, (edge.producer, op)));

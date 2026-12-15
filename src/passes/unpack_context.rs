@@ -31,9 +31,9 @@ impl Kernel {
     pub fn unpack_context(&mut self) {
         use tt_isa::arch::blackhole::backend::{block, cond};
         use tt_isa::cfg::blackhole::thcon;
-        if self.target != Target::Blackhole {
-            return;
-        }
+        match self.target {
+            Target::Quasar => {}
+            Target::Blackhole => {
         let bases = [
             thcon::THCON_SEC0_REG3_Base_address.addr32(),
             thcon::THCON_SEC1_REG3_Base_address.addr32(),
@@ -267,5 +267,7 @@ impl Kernel {
             }
         }
         self.set_ops(out);
+            }
+        }
     }
 }

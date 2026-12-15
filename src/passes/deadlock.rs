@@ -925,9 +925,9 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
     use tt_isa::arch::blackhole::noc::niu::initiator;
     // The Quasar movers complete through the overlay's RoCC counter
     // (`RoccPoll`); the NIU barriers belong to Blackhole's movers.
-    if m.target != crate::kernel::Target::Blackhole {
-        return Ok(());
-    }
+    match m.target {
+        crate::kernel::Target::Quasar => Ok(()),
+        crate::kernel::Target::Blackhole => {
     for core in [Core::Reader, Core::Writer] {
         // A count advanced by `Increment s5` and not matched by an issue is a
         // target the NIU will never acknowledge: the spin cannot finish.
@@ -963,4 +963,6 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
         }
     }
     Ok(())
+        }
+    }
 }
