@@ -330,6 +330,8 @@ fn mcast(src: u32, dst: u32, len: u32, rect: u32, me_hi: u32) {
         write_volatile(nreg(RET_ADDR_MID), 0);
         write_volatile(nreg(RET_ADDR_HI), rect);
         write_volatile(nreg(PACKET_TAG), (TXN_IMAGES_MCAST.index() as u32) << 10);
+        // `noc.c:238-241`: exclude mask zeroed before every multicast.
+        write_volatile(nreg(BRCST_EXCLUDE), 0);
         write_volatile(nreg(CTRL), CTRL_WORD);
         write_volatile(nreg(AT_LEN_BE), len);
         write_volatile(nreg(AT_DATA), 0);

@@ -12994,3 +12994,64 @@ after this (145/145). The earlier "persistent board state" theory was
 wrong in kind: the poison was our own previous launches' parked
 addr-mods (SEC0 incr=8 from matmul) walking the sweep's absolute rows —
 the hw_configure SEC6/SEC7 invariants plus this clear fix it properly.
+
+Quasar ZEROACC arm, the lost loop-head fix restored, and the gate tests'
+remaining blocker (2026-12-15, uncommitted):
+
+The Quasar `ZEROACC` encoding exists in tt-llk and is the Blackhole
+instruction's twin: `TT_OP_ZEROACC` is op 0x10 with the same field layout
+(`tt_llk_quasar/common/inc/ckernel_ops.h:1403-1405` against
+`tt_llk_blackhole/common/inc/ckernel_ops.h:1054-1055`), and the whole-dest
+clear is `TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, addr_mod, 0)` —
+tt-metal's `zeroacc()` (`tt_llk_quasar/common/inc/ckernel.h:916-921`); mode 3
+is `p_zeroacc::CLR_ALL` (`ckernel_instr_params.h:300`), `assembly.yaml#ZEROACC`'s
+011 mode, "Clear all of dest". `use_32_bit_mode` is the program's dest width —
+every tt-llk call site passes `EN_32BIT_DEST` (`llk_pack_common.h:305-310`);
+`clear_zero_flags` is 0 at every call site; `addr_mode` is a placeholder —
+only clear mode 000 reads the counters (`assembly.yaml#ZEROACC`; the pack side
+documents the same for CLR_ALL/CLR_HALF, `llk_pack_common.h:303-305`). No
+stall follows tt-llk's: Quasar's `ZEROACC` issues on the math core itself
+(`ex_resource: INSTISSUE`, `assembly.yaml#ZEROACC`), not on a unit the SFPU or
+sync could run past the way Blackhole's Matrix Unit form does, and `zeroacc()`
+issues none. tt-isa already carries the def (`tt-isa/src/isa/quasar.rs:259-274`);
+the arm (`encode.rs`, `quasar_math_op`, after `Incrwc` — Blackhole's placement)
+builds it with `Instruction::with_operands(&defs::ZEROACC, &[3, use32, 0, 0, 0])`.
+`quasar_math_op` gains the `dst_is_16_bit` the width bit needs (all six call
+sites are `encode_math_quasar`'s; Blackhole's `encode_math_op` carries the same
+parameter). `ZeroaccHalf`/`ZeroaccSpecific` keep their named refusal — the
+lowering emits neither on this path.
+
+The task's premise was stale: the two tests (`a_block_accumulator_matmuls_two_by_two`,
+`a_block_accumulator_crosses_a_k_loop`) did not fail at `ZeroaccAll` on this
+tree — they failed earlier, at the unpacker's "an unpack that is not one tile
+into `DstId`" refusal. The cause is entry 12931's loop-head bug: the fix
+("clear only the write-suppression caches (`reg0`, `bd`) at the loop head, keep
+the routing state") was recorded here but never committed and was lost —
+`encode_unpack_quasar`'s `Op::Loop` arm still wiped the whole state, misrouting
+the body's hoisted-`Src` unpacks into the `DstId` arm. Restored as recorded
+(Blackhole's unpacker forget is the transcription: `encode_unpack` clears
+`state.cfg` and `override_set`, both write caches; the routing state is *read*
+by the `Unpacr` arm, and the lowering hoists the `UnpackConfig`/`Setdst`).
+
+Datums (qsr sim `sims/quasar/libttsim_qsr.so`, bh sim
+`sims/blackhole/libttsim_bh.so`, `--test-threads=1`):
+- Full qsr e2e: 110 passed / 35 failed before, **114 passed / 31 failed**
+  after — the delta is exactly the four tests entry 12961 records the fix
+  repairing (`a_k_loop_probe_table`, `a_matmul_accumulates_over_a_k_loop`,
+  `an_interleaved_tensor_is_read_page_by_page`, `a_one_page_carry_is_allowed_e2e`);
+  no new failures. The pre run is a HEAD worktree (the edits were uncommitted).
+- BH spot-check `a_block_matmul_is_the_same_product` passes on bh (both edits
+  are in Quasar-only paths).
+- The two gate tests still fail, one gap further: the ZEROACC arm encodes (the
+  math core passes; the refusal is now the packer's `SetDmaReg { value: 7,
+  target: 25 }` — `lower.rs:1799`'s multi-tile block-pack walk, the
+  `ADDDMAREG`/`WRCFG` GPR stride, emitted target-ungated). Every `ZeroaccAll`
+  program needs a >=half Dst region = >=4 tiles = a multi-tile pack, so the
+  arm's qsr value behaviour is unverified until that gap is closed. The
+  packer's per-tile walk is entry 12874's "separate work"; tt-llk quasar's
+  mechanism is `_llk_pack_matmul_mop_config_`'s `PACR0_TILE_INC` L1-tile walk
+  (`llk_pack_matmul.h:47-65`), which skamandros's `PackRows` arm already emits
+  — the missing piece is the lower's target gating, and whether the L1 tile
+  counter addresses the block's contiguous pages from the write-pointer base
+  is a question only a run can answer.
+

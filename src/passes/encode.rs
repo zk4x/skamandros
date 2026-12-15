@@ -3259,7 +3259,13 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
         }
         match op.clone() {
             Op::Loop { count } => {
-                state = QuasarUnpackState::default();
+                // Forget only the write-suppression caches at the loop head
+                // (BH's `encode_unpack` forget is the same shape): `reg0`/`bd`
+                // must be rewritten inside the body, but the routing state
+                // (`to_src`, faces, dst tile) set ahead of the loop must
+                // survive — wiping it sent Src unpacks down the DstId arm.
+                state.reg0 = [None, None];
+                state.bd = [None, None];
                 open_loop(out, &mut loops, count)?;
             }
             Op::EndLoop => close_loop(out, &mut loops)?,
