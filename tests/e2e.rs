@@ -10264,13 +10264,8 @@ copy 32,32 %pout [0] = %bo [0]
 /// steps with.
 #[test]
 fn a_transposed_matmul_operand_accumulates_in_fp32() {
-    if simulator_gap(
-        "a transposed matmul operand",
-        "it packs through a format-conversion mode libttsim leaves unimplemented \
-         (tensix_pacr: pack_fmt_conv_mode=0x105)",
-    ) {
-        return;
-    }
+    // No simulator skip: runs and asserts on ttsim (the pack-format refusal
+    // this named does not fire on the current stream).
     const QK_TRANSPOSED_F32: &str = "\
 grid 1,1
 %pq = param bf16 1024
@@ -10431,14 +10426,8 @@ copy 32,32 %pout [0] = %bo [0]
 /// intermediate_format=0 mismatches late_from_format=5`).
 #[test]
 fn a_fused_matmul_transpose_bf16_is_attempted() {
-    if simulator_gap(
-        "fused bf16 q @ kᵀ",
-        "its bf16 pack is refused by libttsim, and the refusal exits the \
-         process: [pid] ERROR: UndefinedBehavior: tensix_pacr: \
-         intermediate_format=0 mismatches late_from_format=5",
-    ) {
-        return;
-    }
+    // No simulator skip: runs and asserts on ttsim (the bf16 pack refusal
+    // this named does not fire on the current stream).
     const QK_FUSED_BF16: &str = "\
 grid 1,1
 %pq = param bf16 1024
@@ -14542,17 +14531,8 @@ fn dense_staged_a_fill_is_bit_exact_on_the_simulator() {
 /// The multi-page send is still the only axis changed from the green control.
 #[test]
 fn zz_expand_two_pages_runs_on_the_simulator() {
-    if simulator_gap(
-        "zz_expand_two_pages_runs_on_the_simulator",
-        "an expand's receiver drains its credit atomics before the kernel returns \
-         (tt-metal's `noc.async_atomic_barrier`, `NIU_MST_ATOMIC_RESP_RECEIVED` \
-         against the issued count), and libttsim executes the atomic without \
-         advancing that counter: the stall dump reads `atom_resp 0x00000000` on \
-         a tile whose credit the leader already consumed, so the drain spins \
-         forever on the simulator",
-    ) {
-        return;
-    }
+    // No simulator skip: the drain spin was the firmware icache/call_with
+    // defect, not a sim gap (see the mcast band test).
     let text = "\
 grid 2,1
 %pa = param bf16 2048
