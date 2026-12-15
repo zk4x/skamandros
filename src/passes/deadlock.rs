@@ -502,11 +502,14 @@ impl Role {
     }
 }
 
-/// The cbs and semaphores of one launch.
+/// The cbs and semaphores of one launch. Indexed directly (cb slab ids and
+/// semaphore numbers are small dense ranges): this simulation steps every
+/// op, and a tree lookup per cb/semaphore touch was measurable in compile
+/// time.
 #[derive(Debug)]
 struct Pace {
-    cbs: BTreeMap<u16, CbCounters>,
-    sems: BTreeMap<u8, (u32, u32)>,
+    cbs: Vec<CbCounters>,
+    sems: [(u32, u32); 256],
     /// The L1 l1_semaphore's words, by address: `(value, max)`, a one-token flag.
     l1: BTreeMap<u32, (u32, u32)>,
 }
@@ -548,15 +551,15 @@ impl Pace {
                 *e = (*e).max(n);
             }
         }
-        let mut cbs = BTreeMap::new();
+        let mut cbs = vec![CbCounters::default(); m.cbs.iter().count()];
         for (cb, info) in m.cbs.iter() {
             let pages = info.len;
-            cbs.insert(cb.0, CbCounters { pages, received: carried.get(&cb.0).copied().unwrap_or(0), acked: 0 });
+            cbs[cb.0 as usize] = CbCounters { pages, received: carried.get(&cb.0).copied().unwrap_or(0), acked: 0 };
         }
-        let mut sems = BTreeMap::new();
+        let mut sems = [(0, 0); 256];
         for &(sem, value) in &m.sems {
             let max = tt_isa::arch::blackhole::sync::MAX_VALUE as u32;
-            sems.insert(sem, (u32::from(value), max));
+            sems[sem as usize] = (u32::from(value), max);
         }
         Self {
             cbs,
@@ -574,20 +577,24 @@ impl Pace {
     }
 
     fn cb_counters(&self, cb: u16) -> CbCounters {
-        self.cbs.get(&cb).copied().unwrap_or_default()
+        self.cbs.get(cb as usize).copied().unwrap_or_default()
     }
 
     fn cb_counters_mut(&mut self, cb: u16) -> &mut CbCounters {
-        self.cbs.entry(cb).or_default()
+        let at = cb as usize;
+        if at >= self.cbs.len() {
+            self.cbs.resize(at + 1, CbCounters::default());
+        }
+        &mut self.cbs[at]
     }
 
     fn sem(&self, sem: u8) -> (u32, u32) {
-        self.sems.get(&sem).copied().unwrap_or((0, 0))
+        self.sems[sem as usize]
     }
 
     fn set_sem(&mut self, sem: u8, value: u32) {
         let max = self.sem(sem).1;
-        self.sems.insert(sem, (value, max));
+        self.sems[sem as usize] = (value, max);
     }
 }
 

@@ -90,7 +90,7 @@ impl Drop for Stage {
         }
         let elapsed = self.start.elapsed();
         let slow = if elapsed >= SLOW_STAGE { " SLOW" } else { "" };
-        eprintln!("--- pass {}: {:.3}s ({} ops){slow} ---", self.name, elapsed.as_secs_f64(), self.ops);
+        eprintln!("--- pass {}: {:.3}ms ({} ops){slow} ---", self.name, elapsed.as_secs_f64() * 1e3, self.ops);
     }
 }
 

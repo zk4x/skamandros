@@ -73,34 +73,35 @@ fn write_state(op: &Op) -> Option<State> {
 }
 
 /// One op with its position in its core's stream, so a move can name both the
-/// op and the loop marker it moves before.
-#[derive(Clone)]
-struct Item {
+/// op and the loop marker it moves before. Borrows the snapshot's op: only
+/// ops that actually move are cloned, at the insert.
+#[derive(Clone, Copy)]
+struct Item<'a> {
     at: usize,
-    op: Op,
+    op: &'a Op,
 }
 
 /// A core's stream, parsed into the blocks the passes have to respect.
-enum Node {
-    Op(Item),
-    Loop { marker: Item, body: Vec<Node> },
-    If { marker: Item, body: Vec<Node> },
-    Repeat { marker: Item, body: Vec<Node> },
+enum Node<'a> {
+    Op(Item<'a>),
+    Loop { marker: Item<'a>, body: Vec<Node<'a>> },
+    If { marker: Item<'a>, body: Vec<Node<'a>> },
+    Repeat { marker: Item<'a>, body: Vec<Node<'a>> },
 }
 
 struct Parser<'a> {
-    seq: &'a [Op],
+    seq: &'a [&'a Op],
     at: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     /// Parse one block. A closing marker is left for the caller: a `Loop`'s
     /// `EndLoop` and an `IfNonZero`'s `EndIf` are consumed by their own arm.
-    fn block(&mut self) -> Result<Vec<Node>, ttStatus> {
+    fn block(&mut self) -> Result<Vec<Node<'a>>, ttStatus> {
         let mut nodes = Vec::new();
         while self.at < self.seq.len() {
-            let op = self.seq[self.at].clone();
-            match op {
+            let op: &Op = self.seq[self.at];
+            match *op {
                 Op::EndLoop | Op::EndIf => break,
                 Op::Loop { .. } | Op::LoopReg { .. } => {
                     let marker = Item { at: self.at, op };
@@ -127,7 +128,7 @@ impl Parser<'_> {
                     self.at += 1;
                     let mut body = Vec::with_capacity(usize::from(len));
                     for _ in 0..len {
-                        let Some(op) = self.seq.get(self.at).cloned() else {
+                        let Some(&op) = self.seq.get(self.at) else {
                             return Err(crate::status::internal_bug("licm: a repeat runs past its core's stream"));
                         };
                         body.push(Node::Op(Item { at: self.at, op }));
@@ -147,7 +148,7 @@ impl Parser<'_> {
 
 /// Count every configuration write in a block, including the nested blocks: a
 /// candidate only hoists when it is the only writer of the state it writes.
-fn count_writes(nodes: &[Node], counts: &mut HashMap<State, usize>) {
+fn count_writes(nodes: &[Node<'_>], counts: &mut HashMap<State, usize>) {
     for node in nodes {
         match node {
             Node::Op(item) => {
@@ -176,7 +177,7 @@ fn count_writes(nodes: &[Node], counts: &mut HashMap<State, usize>) {
 /// (`zyx/src/kernel/licm.rs`) holds by construction here. Anything else stops
 /// the scan, because a missed hoist is free and a wrong one is a wrong
 /// program.
-fn take_prefix(body: &mut Vec<Node>) -> Vec<Item> {
+fn take_prefix<'a>(body: &mut Vec<Node<'a>>) -> Vec<Item<'a>> {
     let mut counts = HashMap::new();
     count_writes(body, &mut counts);
     let mut hoist: Vec<usize> = Vec::new();
@@ -210,7 +211,7 @@ fn take_prefix(body: &mut Vec<Node>) -> Vec<Item> {
 /// Collect every configuration state a node (and its nested blocks) may read,
 /// and count the Tensix ops that are neither configuration writes nor
 /// transparent to configuration.
-fn scan_reads(node: &Node, states: &mut HashSet<State>, tt: &mut usize) {
+fn scan_reads(node: &Node<'_>, states: &mut HashSet<State>, tt: &mut usize) {
     match node {
         Node::Op(item) => {
             if write_state(&item.op).is_none() && !transparent(&item.op) {
@@ -248,15 +249,15 @@ fn scan_reads(node: &Node, states: &mut HashSet<State>, tt: &mut usize) {
 /// reads nothing; a Tensix op that is not one of the known readers is assumed
 /// to read everything, so it stops a hoist.
 fn reads_state(op: &Op, state: State) -> bool {
-    match op.clone() {
+    match op {
         // `_llk_unpack_configure_addresses_`/`UNPACR`: the walker's offsets,
         // the unit's format and this unit's destination select.
-        Op::Unpacr { unit, .. } => matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit),
+        Op::Unpacr { unit, .. } => matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(*unit) || state == State::UnpackCfg(*unit),
         // `UNPACR_FACE`: the same unpack walk. The faces ride in the op's own
         // operands, but the unit's format bank is still the config the unpack
         // reads, and the conservative reading stops a hoist that could reorder
         // one across it.
-        Op::UnpacrFace { unit, .. } => matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(unit) || state == State::UnpackCfg(unit),
+        Op::UnpacrFace { unit, .. } => matches!(state, State::Adczw | State::UnpackDst) || state == State::Adcx(*unit) || state == State::UnpackCfg(*unit),
         // The packer reads its own format, its tile select and the address
         // modifiers.
         Op::PackRows { .. } => {
@@ -264,8 +265,8 @@ fn reads_state(op: &Op, state: State) -> bool {
         }
         // An FPU product walks the `DstId` with the address modifier.
         Op::Mvmul { .. } | Op::Mop { .. } => state == State::Adczw,
-        op if write_state(&op).is_some() => false,
-        op if transparent(&op) => false,
+        op if write_state(op).is_some() => false,
+        op if transparent(op) => false,
         _ => true,
     }
 }
@@ -318,7 +319,7 @@ fn rewrite(nodes: &mut Vec<Node>, moves: &mut HashMap<usize, usize>) {
                 // A zero-trip loop runs no body, and a register count may be
                 // zero: hoisting out of either would run the body's writes when
                 // the program does not. Only a literal, non-zero count hoists.
-                if matches!(marker.op, Op::Loop { count } if count >= 1) {
+                if matches!(*marker.op, Op::Loop { count } if count >= 1) {
                     hoisted = take_prefix(body);
                     for item in &hoisted {
                         // The outermost anchor is the one that matters when an
@@ -344,16 +345,16 @@ fn rewrite(nodes: &mut Vec<Node>, moves: &mut HashMap<usize, usize>) {
 
 /// Flatten a block into its items, in stream order. Closing markers are not
 /// items: they are structural words the encoder emits, not ops to move.
-fn collect_items(nodes: &[Node], out: &mut Vec<Item>) {
+fn collect_items<'a>(nodes: &[Node<'a>], out: &mut Vec<Item<'a>>) {
     for node in nodes {
         match node {
-            Node::Op(item) => out.push(item.clone()),
+            Node::Op(item) => out.push(*item),
             Node::Loop { marker, body } | Node::If { marker, body } => {
-                out.push(marker.clone());
+                out.push(*marker);
                 collect_items(body, out);
             }
             Node::Repeat { marker, body } => {
-                out.push(marker.clone());
+                out.push(*marker);
                 collect_items(body, out);
             }
         }
@@ -381,7 +382,7 @@ impl Kernel {
             if positions.is_empty() {
                 continue;
             }
-            let seq: Vec<Op> = positions.iter().map(|&at| original[at].1.clone()).collect();
+            let seq: Vec<&Op> = positions.iter().map(|&at| &original[at].1).collect();
             let mut parser = Parser { seq: &seq, at: 0 };
             let mut tree = parser.block()?;
             if parser.at != seq.len() {
@@ -400,7 +401,7 @@ impl Kernel {
                 };
                 let global = positions[item.at];
                 let anchor = positions[anchor];
-                inserts.entry(anchor).or_default().push((core, item.op));
+                inserts.entry(anchor).or_default().push((core, item.op.clone()));
                 moved.insert(global);
             }
         }
