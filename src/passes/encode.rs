@@ -1558,7 +1558,6 @@ fn unpack_config(
     // word so every field this path does not set (tileize, upsample, shift
     // contexts, force-shared-exp) reads zero on silicon too, where `Config`
     // survived the previous kernel. ttsim starts from zero and hid this.
-    config_seed(words, thcon::THCON_SEC0_REG2_Out_data_format.addr32(), 0)?;
     config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
     config_set(words, thcon::THCON_SEC0_REG7_Offset_cntx1_address, 0)?;
     config_set(words, thcon::THCON_SEC0_REG5_Tile_x_dim_cntx0, elements)?;
@@ -1655,7 +1654,6 @@ fn src_unpack_config(
     let span = match unit {
         0 => {
             // Zeroed REG2 image first, as in `unpack_config` above.
-            config_seed(words, thcon::THCON_SEC0_REG2_Out_data_format.addr32(), 0)?;
             config_set(words, thcon::THCON_SEC0_REG7_Offset_address, 0)?;
             config_set(words, thcon::THCON_SEC0_REG7_Offset_cntx1_address, 0)?;
             // The canonical word packs the face size into both halves
@@ -1704,7 +1702,6 @@ fn src_unpack_config(
             // Zeroed REG2 image first, as above: fields this arm does not set
             // (Unpack_if_sel per context, tileize, upsample, shift, force-
             // shared-exp) must read zero, not the previous kernel's values.
-            config_seed(words, thcon::THCON_SEC1_REG2_Out_data_format.addr32(), 0)?;
             config_set(words, thcon::THCON_SEC1_REG2_Out_data_format, out)?;
             config_set(words, thcon::THCON_SEC1_REG2_Throttle_mode, 2)?;
             for field in [
