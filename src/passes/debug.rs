@@ -743,6 +743,35 @@ pub fn riscv(word: u32, at: usize) -> String {
             };
             format!("{name:<6} {}, {}, {}", reg(rd), reg(rs1), reg(rs2))
         }
+        // Quasar RoCC: `tt.rocc.cmdbuf_*` (custom-0) and `tt.rocc.scmdbuf_*`
+        // (custom-1), fields per `tt_isa::arch::quasar::issue` (funct7 low six
+        // bits carry the register or function, bit 6 the buffer). Without
+        // these arms a Quasar mover listing is raw hex at exactly the
+        // instructions a wrong-address bug lives in.
+        0x0b => {
+            let buf = (funct7 >> 6) & 1;
+            let code = funct7 & 0x3f;
+            match funct3 {
+                2 => format!("cmdbuf_wr_reg {buf}, {code}, {}", reg(rs1)),
+                4 => format!("cmdbuf_rd_reg {buf}, {code}, {}", reg(rd)),
+                6 => format!("cmdbuf_status {buf}, {code}, {}, {}", reg(rd), reg(rs1)),
+                _ if code == 0x3f => format!("cmdbuf_issue {buf}"),
+                _ if code == 0x3b => format!("cmdbuf_reset {buf}"),
+                _ => format!(".word  {word:#010x}"),
+            }
+        }
+        0x2b => {
+            let code = funct7 & 0x3f;
+            match funct3 {
+                2 => format!("scmdbuf_wr_reg {code}, {}", reg(rs1)),
+                4 => format!("scmdbuf_rd_reg {code}, {}", reg(rd)),
+                6 if code == 0x3c => format!("scmdbuf_tr_ack {}", reg(rd)),
+                6 if code == 0x3d => format!("scmdbuf_wr_sent {}", reg(rd)),
+                _ if code == 0x3f => "scmdbuf_issue".to_string(),
+                _ if code == 0x3b => "scmdbuf_reset".to_string(),
+                _ => format!(".word  {word:#010x}"),
+            }
+        }
         0x0f => "fence".to_string(),
         0x73 => match (funct3, word >> 20) {
             (0, 0) => "ecall".to_string(),

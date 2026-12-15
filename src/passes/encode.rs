@@ -3228,6 +3228,11 @@ struct QuasarUnpackState {
     to_src: [bool; 2],
     /// Per unit: whether that `Src` unpack transposes each face.
     src_transpose: [bool; 2],
+    /// The `DstId` tile the last `Setdst` named (unit 0's destination): the
+    /// tile counter a `DstId` unpack advances, reset to this before each one
+    /// so a loop's trips land in the same slot (tt-metal's per-call
+    /// `SET_DST_TILE_FACE_ROW_IDX` reset in `_llk_unpack_binary_operands_`).
+    dst_tile: u32,
 }
 
 /// The unpack hart's program.
@@ -3280,6 +3285,7 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
             Op::EndLoop => close_loop(out, &mut loops)?,
             Op::Setdst { reg } => {
                 // The `DstId` tile an unpack-to-`DstId` lands in.
+                state.dst_tile = u32::from(reg);
                 out.push(
                     qencode::set_dst_tile_face_row_idx(QUASAR_TILE_SEL, QUASAR_ENGINE_UNP_A, u32::from(reg))
                         .map_err(quasar_unusable)?,
@@ -3391,9 +3397,15 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                     if unit != 0 || flip || count != QUASAR_TILE_ELEMENTS {
                         return Err(quasar_shape("an unpack that is not one tile into `DstId`"));
                     }
-                    // `_llk_unpack_unary_operand_to_dest_mop_config_`: both the
-                    // L1 and the `DstId` tile counters advance by one, so
-                    // back-to-back runs land consecutive tiles.
+                    // `_llk_unpack_unary_operand_to_dest_`: the L1 tile counter
+                    // is set from the page (`quasar_page` above) and the `DstId`
+                    // tile counter is reset to the `Setdst` tile here, so a
+                    // loop's trips land in the same slot; the instruction then
+                    // advances both counters by one.
+                    out.push(
+                        qencode::set_dst_tile_face_row_idx(QUASAR_TILE_SEL, QUASAR_ENGINE_UNP_A, state.dst_tile)
+                            .map_err(quasar_unusable)?,
+                    );
                     out.push(qencode::unpacr_dest_tile_inc(1, 1, QUASAR_UNPACK_BD, 0).map_err(quasar_unusable)?);
                 }
             }
@@ -3758,8 +3770,46 @@ fn quasar_math_op(op: &Op, row_delta: u32, section: &mut Option<DstId>, out: &mu
             }
             out.push(qencode::sfpencc(first, mod1).map_err(quasar_unusable)?);
         }
-        // `SFPARECIP` has no Quasar encoding in the LLK's table at all, so a
-        // reciprocal stays refused rather than guessed: `other` below reports it.
+        Op::SfpArecip { mod1, a, d } => {
+            // Quasar spells the approximate reciprocal as `SFPNONLINEAR`
+            // (`assembly.yaml`: mod1 0 = recip, 1 = recip-neg, 2 = relu,
+            // 3 = sqrt, 4 = exp, 5 = tanh); the lowering emits only the
+            // unconditional mode 0, the others refuse by name.
+            if mod1 != 0 {
+                return Err(quasar_unsupported(op));
+            }
+            out.push(qencode::sfpnonlinear(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+        }
+        Op::SfpMul24 { upper, a, b, d } => {
+            // Quasar's `SFPMUL24` (`assembly.yaml`): mod1 bit 0 selects the
+            // high half, bits 2/3 the indirect-register forms the lowering
+            // never emits, so the BH op's `upper` is the whole modifier.
+            // tt-isa's Quasar `SFPMUL24` def carries no `lreg_c` field, but
+            // the simulator decodes bits 8..11 as one and refuses anything
+            // but the zero register there (`tensix_sfpmul24: lreg_c=0`,
+            // measured 2026-12-15) — the plain-multiply mode's `VC = LREG_ZERO`
+            // requirement, same as Blackhole's. Set the field the def omits.
+            let w = qencode::sfpmul24(u32::from(a), u32::from(b), u32::from(d), u32::from(upper)).map_err(quasar_unusable)?;
+            out.push(tt_isa::isa::Instruction::new(w.word() | (qsfpu::LREG_ZERO << 8), w.def()));
+        }
+        Op::SfpStochRnd { mod1, a, d } => {
+            // The same conversion-mode modifier on both chips (`SFP_STOCH_RND`
+            // in Quasar's `assembly.yaml`). The descale source is the zero
+            // register here: the Quasar simulator refuses `lreg_b=0`
+            // (`tensix_sfp_stoch_rnd`, measured 2026-12-15) where Blackhole's
+            // refuses the non-zero form.
+            out.push(
+                qencode::SfpStochRnd::ZERO
+                    .rnd_mode(0)
+                    .imm8_math(0)
+                    .lreg_b(qsfpu::LREG_ZERO)
+                    .lreg_c(u32::from(a))
+                    .lreg_dest(u32::from(d))
+                    .instr_mod1(mod1)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
         Op::SfpMad { mod1, a, b, c, d } => {
             out.push(
                 qencode::Sfpmad::ZERO

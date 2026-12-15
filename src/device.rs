@@ -4055,7 +4055,7 @@ impl Device {
     /// same status word the Blackhole firmware publishes. The budget is
     /// simulated cycles on the simulator and wall clock on silicon, as
     /// [`Device::await_launch`] describes.
-    pub fn quasar_await(&mut self, generation: u32) -> Result<(), ttStatus> {
+    pub fn quasar_await(&mut self, generation: u32, dump: Option<(u32, usize)>) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
         let limit = std::time::Duration::from_nanos(budget()).max(SILICON_MIN_WAIT);
@@ -4077,11 +4077,28 @@ impl Device {
             let expired = self.poll_expired(&started, waited, limit);
             if expired {
                 // The card is not read after this: the last poll's word is
-                // what the report carries.
+                // what the report carries. Everything the report needs is
+                // read *before* the wedge latch is set, or the latching reads
+                // would refuse themselves: the mailbox state and, when the
+                // caller names the launch's CB interface table, every buffer's
+                // rd/wr pointers and page counters — which buffer a spinning
+                // hart is waiting on, without a guest probe.
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
+                let heartbeat = self.read32(quasar_mailbox::HEARTBEAT).unwrap_or(0);
+                let ready = self.read32(u64::from(crate::runtime::QUASAR_READY_AT)).unwrap_or(0);
+                let mut cbs = String::new();
+                if let Some((iface, count)) = dump {
+                    for cb in 0..count {
+                        let base = u64::from(iface) + 32 * cb as u64;
+                        let rd = self.read32(base + 16).unwrap_or(0);
+                        let wr = self.read32(base + 20).unwrap_or(0);
+                        let counters = self.read32(base + 24).unwrap_or(0);
+                        cbs.push_str(&format!(" cb{cb}: rd={rd:#x} wr={wr:#x} acked={} received={}", counters & 0xffff, counters >> 16));
+                    }
+                }
                 self.wedged = true;
                 eprintln!(
-                    "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}: the word is static at {ack:#010x}. The card is not read again",
+                    "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}: the word is static at {ack:#010x} (heartbeat {heartbeat:#x}, ready {ready:#x}).{cbs} The card is not read again",
                     self.tile.x(),
                     self.tile.y(),
                     quasar_mailbox::ACK

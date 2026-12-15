@@ -12578,3 +12578,17 @@ face-slot variant (`z1=0` walking z0) was tried and still stalls at the same dra
 Open: compare our face-form Src UNPACR encoding (dst/src face idx, tile-offset incs,
 set_dat_valid routing, set_dst_tile resets) against tt_llk_quasar's
 llk_unpack_binary_operands.h / llk_unpack_unary_broadcast_operands.h MOP templates.
+
+Quasar debugging improvements + loop fixes (2026-12-15):
+- quasar_await timeout now dumps heartbeat, ready flag and every CB's rd/wr/
+  acked/received before latching the wedge (the hand-rolled probe, permanent).
+- SKAM_DEBUG=5 listing decodes Quasar RoCC words (cmdbuf/scmdbuf reg/issue),
+  previously raw hex.
+- DstId unpack dst-tile counter reset per unpack from the tracked Setdst tile
+  (tt-metal's per-call reset): loop trips 2+ landed in advancing slots.
+  every_unary_op_runs_in_a_loop{,_in_bf16} pass on the Quasar sim.
+- SFPU: SfpArecip -> SFPNONLINEAR mod1 0; SfpMul24 -> SFPMUL24 with LREG_ZERO
+  in the lreg_c bits tt-isa's def omits (sim refuses lreg_c=0); SfpStochRnd ->
+  SFP_STOCH_RND with lreg_b=LREG_ZERO (sim refuses 0, BH sim refuses nonzero).
+  Remaining: i32 mod off by one at element 2 (div/rem lane sequence accuracy
+  vs SFPNONLINEAR seed or stoch-rnd rounding mode), Src UNPACR stall (open).
