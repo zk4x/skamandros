@@ -79,6 +79,12 @@ fn take_error(free: &Symbol<Free>, err: *mut c_char) -> String {
 
 #[test]
 fn freed_bytes_come_back_and_misuse_is_refused() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the ttMemFree test: no device requested");
+        return;
+    }
     let lib = library();
     let init: Symbol<Init> = unsafe { lib.get(b"ttInit\0") }.expect("ttInit");
     let release: Symbol<Release> = unsafe { lib.get(b"ttRelease\0") }.expect("ttRelease");

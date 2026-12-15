@@ -288,6 +288,12 @@ const IMAGE_STORES: u64 = 5;
 
 #[test]
 fn install_cost() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the install-cost measurement: no device requested");
+        return;
+    }
     let lib = library();
     close_at_exit();
     let abi = Abi::load(lib);

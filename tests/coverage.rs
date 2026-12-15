@@ -538,6 +538,12 @@ const I32_BINARY_CASES: &[I32BinaryCase] = &[
 
 #[test]
 fn every_unary_op_runs_in_a_loop() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = f32_values(3072, 0);
     let input = f32_bytes(&x);
     for &(op, want, tol) in UNARY_CASES {
@@ -550,6 +556,12 @@ fn every_unary_op_runs_in_a_loop() {
 
 #[test]
 fn every_unary_op_runs_in_a_symbolic_loop() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = f32_values(3072, 0);
     let input = f32_bytes(&x);
     for &(op, want, tol) in UNARY_CASES {
@@ -562,6 +574,12 @@ fn every_unary_op_runs_in_a_symbolic_loop() {
 
 #[test]
 fn every_unary_op_runs_on_a_symbolic_grid() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = f32_values(4096, 0);
     let input = f32_bytes(&x);
     for &(op, want, tol) in UNARY_CASES {
@@ -574,6 +592,12 @@ fn every_unary_op_runs_on_a_symbolic_grid() {
 
 #[test]
 fn every_unary_op_runs_in_a_loop_on_a_symbolic_grid() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = f32_values(8192, 0);
     let input = f32_bytes(&x);
     for &(op, want, tol) in UNARY_CASES {
@@ -590,6 +614,12 @@ fn every_unary_op_runs_in_a_loop_on_a_symbolic_grid() {
 
 #[test]
 fn every_binary_op_runs_in_a_loop() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = f32_values(3072, 0);
     let c = f32_values(3072, 1);
     let (bx, bc) = (f32_bytes(&x), f32_bytes(&c));
@@ -603,6 +633,12 @@ fn every_binary_op_runs_in_a_loop() {
 
 #[test]
 fn every_binary_op_runs_in_a_symbolic_loop() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = f32_values(3072, 0);
     let c = f32_values(3072, 1);
     let (bx, bc) = (f32_bytes(&x), f32_bytes(&c));
@@ -616,6 +652,12 @@ fn every_binary_op_runs_in_a_symbolic_loop() {
 
 #[test]
 fn every_binary_op_runs_on_a_symbolic_grid() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = f32_values(4096, 0);
     let c = f32_values(4096, 1);
     let (bx, bc) = (f32_bytes(&x), f32_bytes(&c));
@@ -629,6 +671,12 @@ fn every_binary_op_runs_on_a_symbolic_grid() {
 
 #[test]
 fn every_binary_op_runs_in_a_loop_on_a_symbolic_grid() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = f32_values(8192, 0);
     let c = f32_values(8192, 1);
     let (bx, bc) = (f32_bytes(&x), f32_bytes(&c));
@@ -646,6 +694,12 @@ fn every_binary_op_runs_in_a_loop_on_a_symbolic_grid() {
 
 #[test]
 fn every_i32_op_runs_in_a_loop() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = i32_values(3072, 0);
     let c: Vec<i32> = (0..3072).map(|i| (i % 7) as i32 + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
@@ -665,6 +719,12 @@ fn every_i32_op_runs_in_a_loop() {
 
 #[test]
 fn every_i32_op_runs_in_a_symbolic_loop() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = i32_values(3072, 0);
     let c: Vec<i32> = (0..3072).map(|i| (i % 7) as i32 + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
@@ -684,6 +744,12 @@ fn every_i32_op_runs_in_a_symbolic_loop() {
 
 #[test]
 fn every_i32_op_runs_on_a_symbolic_grid() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = i32_values(4096, 0);
     let c: Vec<i32> = (0..4096).map(|i| (i % 7) as i32 + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
@@ -703,6 +769,12 @@ fn every_i32_op_runs_on_a_symbolic_grid() {
 
 #[test]
 fn every_i32_op_runs_in_a_loop_on_a_symbolic_grid() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let x = i32_values(8192, 0);
     let c: Vec<i32> = (0..8192).map(|i| (i % 7) as i32 + 1).collect();
     let (bx, bc) = (i32_bytes(&x), i32_bytes(&c));
@@ -778,6 +850,12 @@ const BF16_BINARY_CASES: &[BinaryCase] = &[
 
 #[test]
 fn every_unary_op_runs_in_a_loop_in_bf16() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let bits = bf16_values(3072, 0);
     let input = bf16_bytes(&bits);
     let x = widened(&bits);
@@ -791,6 +869,12 @@ fn every_unary_op_runs_in_a_loop_in_bf16() {
 
 #[test]
 fn every_binary_op_runs_in_a_loop_in_bf16() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let (xb, cb) = (bf16_values(3072, 0), bf16_values(3072, 1));
     let (bx, bc) = (bf16_bytes(&xb), bf16_bytes(&cb));
     let (x, c) = (widened(&xb), widened(&cb));
@@ -804,6 +888,12 @@ fn every_binary_op_runs_in_a_loop_in_bf16() {
 
 #[test]
 fn every_unary_op_runs_in_a_symbolic_loop_in_bf16() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let bits = bf16_values(3072, 0);
     let input = bf16_bytes(&bits);
     let x = widened(&bits);
@@ -817,6 +907,12 @@ fn every_unary_op_runs_in_a_symbolic_loop_in_bf16() {
 
 #[test]
 fn every_binary_op_runs_in_a_symbolic_loop_in_bf16() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let (xb, cb) = (bf16_values(3072, 0), bf16_values(3072, 1));
     let (bx, bc) = (bf16_bytes(&xb), bf16_bytes(&cb));
     let (x, c) = (widened(&xb), widened(&cb));
@@ -830,6 +926,12 @@ fn every_binary_op_runs_in_a_symbolic_loop_in_bf16() {
 
 #[test]
 fn every_unary_op_runs_on_a_symbolic_grid_in_bf16() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let bits = bf16_values(4096, 0);
     let input = bf16_bytes(&bits);
     let x = widened(&bits);
@@ -843,6 +945,12 @@ fn every_unary_op_runs_on_a_symbolic_grid_in_bf16() {
 
 #[test]
 fn every_binary_op_runs_on_a_symbolic_grid_in_bf16() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let (xb, cb) = (bf16_values(4096, 0), bf16_values(4096, 1));
     let (bx, bc) = (bf16_bytes(&xb), bf16_bytes(&cb));
     let (x, c) = (widened(&xb), widened(&cb));
@@ -856,6 +964,12 @@ fn every_binary_op_runs_on_a_symbolic_grid_in_bf16() {
 
 #[test]
 fn every_unary_op_runs_in_a_loop_on_a_symbolic_grid_in_bf16() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let bits = bf16_values(8192, 0);
     let input = bf16_bytes(&bits);
     let x = widened(&bits);
@@ -869,6 +983,12 @@ fn every_unary_op_runs_in_a_loop_on_a_symbolic_grid_in_bf16() {
 
 #[test]
 fn every_binary_op_runs_in_a_loop_on_a_symbolic_grid_in_bf16() {
+    // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
+    // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
+    if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
+        eprintln!("skipping the op-coverage suite: no device requested");
+        return;
+    }
     let (xb, cb) = (bf16_values(8192, 0), bf16_values(8192, 1));
     let (bx, bc) = (bf16_bytes(&xb), bf16_bytes(&cb));
     let (x, c) = (widened(&xb), widened(&cb));
