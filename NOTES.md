@@ -13669,3 +13669,105 @@ Remaining outlier class (not medium): one ~40k-machine-op program
 compiles in ~120 ms (lower 46 ms, reg_sync 22 ms, render 17 ms,
 fuse_bodies 16 ms on 141k intermediate ops) — superlinear in
 lower/fuse_bodies; separate investigation if that class matters.
+
+### Quasar `UNPACR_NOP` SET_DVALID arm: the dummy publication lands (2026-12-15)
+
+Closes the face-run entry's refusal ("an unpacker dummy-valid
+publication (`UNPACR_NOP` SET_DVALID)", encode.rs:3578 pre-edit) for the
+three f32-transpose tests it named (§13640-13647:
+`an_f32_transpose_runs_on_the_simulator`,
+`a_loop_body_whose_last_op_is_a_store_lands_it`,
+`the_recorded_fused_body_is_accepted_e2e`).
+
+**Receiving core.** The lowering's pair goes to `Core::Unpack` only
+(lower.rs:2349-2350, unit 1 then unit 0); on Quasar that is
+`encode_unpack_quasar` (encode.rs:3268, dispatch :4542) — the one unpack
+hart, which reaches both engines through the instruction's own
+`Unpacker_Select`. Blackhole's arm already existed (encode.rs:1225-1239).
+
+**tt-llk quasar.** `_llk_unpack_set_srcB_dummy_valid_` (capital B;
+`tt_llk_quasar/llk_lib/llk_unpack_common.h:128-131`) emits one
+`TTI_UNPACR_NOP(UNP_B, 1 /*Set_Dvalid*/, 0, 0, 0, UNP_NOP)` — no
+`STALLWAIT`. BH's lowercase-b form
+(`tt_llk_blackhole/llk_lib/llk_unpack_common.h:211-215`) fences with
+`STALLWAIT` and publishes both banks with `UNP_ZEROSRC`; Quasar has no
+`UNP_ZEROSRC` constant at all. `TT_OP_UNPACR_NOP`
+(`tt_llk_quasar/common/inc/ckernel_ops.h:1210-1211`):
+`TT_OP(0x43, (Unpacker_Select<<8) + (Set_Dvalid<<7) + (Stall_Cntrl<<5) +
+(Bank_Clr_Ctrl<<4) + (Src_ClrVal_Ctrl<<2) + (Nop_type<<0))`.
+`instructions/assembly.yaml:4646-4717`: op 0x43, `Unpacker_Select` bits
+8-9 (`2'b1x` RESERVED), `Set_Dvalid` bit 7, `Nop_type` bits 0-1 where 2
+is `UNP_NOP_SETDAVLID` ("sets Dvalid of Src Reg", implied format from
+`UNPACKER<0/1>_REG0_OUT_DATA_FORMAT`); `Src_ClrVal_Ctrl`/`Bank_Clr_Ctrl`
+are "Valid only for UNP_CLR_SRC". `p_unpacr::UNP_NOP = 0x2`
+(`common/inc/ckernel_instr_params.h:67`; the header names 0x1
+`UNP_CLRSRC` and 0x2 `UNP_NOP`, the yaml names 0x1 `UNP_NOP` and 0x2
+`UNP_NOP_SETDAVLID` — a naming disagreement, not a value one; the llk
+passes the header constant, value 0x2). Word for unit u:
+`0x43000000 | (u << 8) | (1 << 7)` — unit 1 `0x43000180`, unit 0
+`0x43000080`.
+
+**tt-isa 0.3.0** (the version Cargo.lock links): `defs::UNPACR_NOP`
+(`quasar.rs:1543-1558`, `Provenance::Quasar`, sourced from
+`assembly.yaml#UNPACR_NOP`) carries `Set_Dvalid` at bit 7, so no bit
+surgery — unlike Blackhole, whose `UNPACR_NOP_ZEROSRC_BH`
+(`blackhole.rs:2056-2079`) has no `Set_Dvalid` field at all (its fields
+are `WhichUnpacker` bit 23, `WaitLikeUnpacr` bit 5, `BothBanks` bit 4,
+`NegativeInfSrcA` bits 2-3; provenance "Measured on ttsim or silicon by
+step103_source_banks.rs ... not documented ... Re-derive on silicon"),
+which is why skamandros's BH arm ORs `1 << 8` itself
+(encode.rs:1237-1238). The quasar builder `UnpacrNop`
+(`quasar.rs:4075-4087`) matches the llk macro: tt-isa's own test pins
+`nop_type=2, set_dvalid=1` → `0x430000a2` (tt-isa dev tree
+`src/isa/mod.rs:1089-1099`).
+
+**Conflicts recorded.** `op.rs:200-205` documents the op in BH
+vocabulary (`UNP_ZEROSRC`, citing BH's `llk_unpack_common.h:339`);
+Quasar's dummy publication is `Nop_type=UNP_NOP(0x2)` + `Set_Dvalid=1`
+with the clear fields 0, and op.rs stays as the BH provenance (not this
+slice's file). Quasar's llk function publishes only `SrcB`; the
+lowering publishes both banks because `transpose_dst` reads `SrcB` and
+`SrcA` — `unit` is the instruction's own select, so the arm encodes the
+same word for either. The fence is the lowering's `WaitSrcValid` on the
+math thread (lower.rs:3501-3506), not a `STALLWAIT` in the unpack
+stream.
+
+**Implemented** in `encode_unpack_quasar` (encode.rs:3576-3611):
+`qencode::UnpacrNop::ZERO.unpacker_select(unit).set_dvalid(1)
+.stall_cntrl(0).bank_clr_ctrl(0).src_clr_val_ctrl(0).nop_type(2)`;
+`unit > 1` refuses by name (yaml: `2'b1x` RESERVED).
+
+**Datums** (qsr sim, `TT_METAL_SIMULATOR=$PWD/sims/quasar/libttsim_qsr.so`,
+serial `--test-threads=1`; `SKAM_DEBUG=1` for the seam texts):
+- Before: all three refuse `TT_ERROR_UNSUPPORTED`, "an unpacker
+  dummy-valid publication (`UNPACR_NOP` SET_DVALID)" (encode.rs:3578).
+- After: all three past the publication, refused at later named seams
+  (success per the slice rule; not chased):
+  - `an_f32_transpose_runs_on_the_simulator` and
+    `a_loop_body_whose_last_op_is_a_store_lands_it`: "no Quasar lowering
+    for a `ThreadConfig` word with no Quasar counterpart"
+    (`quasar_thread_word`'s catch-all, encode.rs:4388) — the math
+    stream's `transpose_dst` word `DISABLE_IMPLIED_SRCA_FMT` (BH word 2,
+    `cfg::blackhole::thread::DISABLE_IMPLIED_SRCA_FMT_Base`,
+    tt-isa `cfg/blackhole.rs:1149`; pushed at lower.rs:3495). The
+    `ADDR_MOD` words (lower.rs:3491-3492) map through the 12..=19 /
+    28..=35 arms.
+  - `the_recorded_fused_body_is_accepted_e2e`: "no Quasar lowering for
+    TensixSync" — `reg_sync.rs:1082`'s `L1WaitFree + TensixSync +
+    L1Post` trio; the BH encoder has the arm (encode.rs:926 →
+    `encode_tensix_sync`, :819), the Quasar encoders do not — the same
+    seam `a_pack_written_rmw_ring_folded_keeps_each_column` already hit.
+- Full e2e qsr serial: **116 passed / 29 failed / 49 ignored** (7.31 s;
+  4.79 s under `SKAM_DEBUG=1`, same counts) — identical counts and
+  identical 29 names to the census baseline (§13215, re-confirmed by the
+  face-run entry §13648). No regression, no test moved to pass. The
+  other 26 failures keep their baseline seams: whole-tile transposing
+  unpack x3, converting pack x2, Bf8 register format x2, grid x2,
+  program area x1, DRAM_FULL x2, TensixSync x1, firmware timeout x1
+  (`zz_expand`), 12 wrong values.
+- BH spot-check `a_block_matmul_is_the_same_product`: pass on bh sim
+  (`sims/blackhole/libttsim_bh.so`, 0.07 s) — the change is Quasar-arm
+  only. One misconfigured run first (no `TT_METAL_SIMULATOR` → clean
+  `TT_ERROR_DEVICE` refusal at `ttInit`, e2e.rs:127 — not a wedge;
+  rerun with the sim).
+- `cargo fmt` + `cargo check` clean. No card run.

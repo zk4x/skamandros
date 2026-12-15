@@ -3574,8 +3574,41 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                 )?;
             }
             Op::UnpacrNopSetDvalid { unit } => {
-                let _ = unit;
-                return Err(quasar_shape("an unpacker dummy-valid publication (`UNPACR_NOP` SET_DVALID)"));
+                if unit > 1 {
+                    return Err(quasar_shape("an unpacker dummy-valid publication naming an unpacker other than 0 or 1"));
+                }
+                // tt-metal's `_llk_unpack_set_srcB_dummy_valid_`
+                // (`tt_llk_quasar/llk_lib/llk_unpack_common.h:128-131`):
+                // `TTI_UNPACR_NOP(UNP_B, 1 /*Set_Dvalid*/, 0, 0, 0, UNP_NOP)`.
+                // `TT_OP_UNPACR_NOP` (`tt_llk_quasar/common/inc/ckernel_ops.h:1210-1211`)
+                // packs `(Unpacker_Select << 8) + (Set_Dvalid << 7) +
+                // (Stall_Cntrl << 5) + (Bank_Clr_Ctrl << 4) +
+                // (Src_ClrVal_Ctrl << 2) + (Nop_type << 0)` under op 0x43
+                // (`instructions/assembly.yaml:4646`: `Unpacker_Select` bits
+                // 8-9 — `2'b1x` is RESERVED — `Set_Dvalid` bit 7, `Nop_type`
+                // bits 0-1, where 2 is the set-Dvalid NOP whose implied format
+                // is `UNPACKER<0/1>_REG0_OUT_DATA_FORMAT`). `UNP_NOP` is 0x2
+                // (`common/inc/ckernel_instr_params.h:67`; the params header
+                // and the yaml disagree on the name, not the value). Quasar's
+                // form has no `UNP_ZEROSRC` — that is Blackhole's — so the
+                // clear fields, which the yaml marks valid only for
+                // `UNP_CLR_SRC`, stay 0, and there is no `STALLWAIT` in front:
+                // the lowering's `WaitSrcValid` on the math thread is the
+                // fence (`transpose_dst`, lower.rs:3501-3506). The lowering
+                // publishes both banks (unit 1 then unit 0, lower.rs:2349-2350)
+                // because `transpose_dst` reads `SrcB` and `SrcA`; `unit` is
+                // the instruction's own `Unpacker_Select`.
+                out.push(
+                    qencode::UnpacrNop::ZERO
+                        .unpacker_select(u32::from(unit))
+                        .set_dvalid(1)
+                        .stall_cntrl(0)
+                        .bank_clr_ctrl(0)
+                        .src_clr_val_ctrl(0)
+                        .nop_type(2)
+                        .encode()
+                        .map_err(quasar_unusable)?,
+                );
             }
             Op::CbWait { cb, n } => {
                 out.asm(|a| rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
