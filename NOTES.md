@@ -12675,3 +12675,15 @@ ROW_MOP form tried on card for bf8 (2026-12-15): one math MOP per row
 same mantissas). Tile-boundary events (per-tile SETC16+MOP re-ingest) ruled
 out; the SrcB corruption happens inside the expansion per tile. SrcBClear=0
 in ADDR_MOD_5/6 also no effect. ROW_MOP kept as tt-metal form (sim green).
+
+ttsim hypothesis variants (2026-12-15, ttsim-trace branch): TTSIM_HYP env bends
+one mechanism at a time in the sim so a card-only failure can be reproduced in
+sim. Results on bf8 (sim): HYP=2 (DEST_TARGET at MOP ingest) passes sim, ruled
+out as sole mechanism. HYP=1 (CLR_A also flips SrcB bank) breaks bf8+acc2x2 in
+sim (stall, not garbage) while gate tile-path test PASSES — same pass/fail
+split as silicon. HYP=4 (clear bits swapped) same split. Composite variants
+(flip-both + neginf ZEROSRC fill + no valid stall) still stall in sim at
+other interlocks; silicon reads garbage without stalling, sim stalls on
+valid-bit protocol in several places. Card experiment queued: am6 CLR_AB
+(both flips per tile) under ROW_MOP — flips SrcB twice per tile if silicon's
+CLR_A flips both banks.
