@@ -14779,3 +14779,35 @@ START ~6.0k (slot pick), FANOUT 0.3k, IFACE 0.4k, SETUP ~59-60k (dispatcher
 tile's own role program execution), RELEASED ~3-6k, JOINED ~18-19k, WORKERS
 ~0.1k. Reader trip sample ~3.5k ticks mean. Main gap is now the role program
 itself (~60k ticks, must fall ~10x) plus join (~19k).
+
+### bf8 traced-sim ledger: reader upstream, per-request div only 1.9%; short_li pass attempt reverted (2026-12-16)
+
+Traced sim debugger (`scripts/ttsim_trace.sh perf one_bf8_matmul_at_the_tt_metal_block_shape`,
+`TTSIM_TEST=bf8_matmul_tflops`, `TT_METAL_SIMULATOR=$HOME/Dev/cpp/ttsim/src/_out/release_bh/libttsim.so`)
+finally attributed the role window: reader/brisc is upstream; unpack/trisc0 is
+starved on `CbWait cb1`, math/trisc1 is blocked on MVMUL waiting unpack's
+Src, pack/trisc2 waits sem0 (expected end-of-K). Reader dynamic per outer block
+~1182 instructions / ~3708 card ticks; copy loops are 68% of reader dynamic
+instructions (14160/20696 across the launch). Per-request `div` is 386
+instructions = 1.9% of reader work, not the bottleneck; eliminating it is not
+expressible as a semantics-preserving pass with existing Ops/encoders (needs
+new Op/encoding or lowering-plan redesign — owner conflict to resolve before
+touching lower.rs).
+
+An unrequested `short_li` pass (12-bit `Li` -> `Addi x0` post-verify, branch
+offset protection) reduced static words 2807 -> 2555 and traced reader dynamic
+instructions 20696 -> 18917 (-8.6%), but card stayed 0.075 ms / 27.0 TFLOP/s
+sync (worst |diff| 0). It was reverted as unrequested and off the critical
+path (instruction count/CPI is dominated by the copy/expand body, not wide
+word count).
+
+Debugger extension kept in ttsim (uncommitted there): `TTSIM_RV32_PROFILE=tile:hart`
++ `TTSIM_RV32_RANGES=name:lo:hi,...` builds exact per-pc clock histogram for one
+hart and prints range counts/top PCs, no parser.
+
+Open correctness anomaly from ttsim audit (separate task, not folded in):
+`DEST_TARGET SETC16 0x40 issued while MOP#0 still has 16 MVMULs in flight`
+(observed for MOP#0..#12; target write around lower.rs:9263/9325, encode.rs:2482-2490).
+Proposed fix to validate separately: fence the destination-target write before
+the next tile reprograms it (`STALLWAIT STALL_CFG, MATRIX` or the matrix-busy
+stallwait in the encoding path).
