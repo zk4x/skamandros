@@ -14250,3 +14250,26 @@ WaitSrcValid slice plus the main agent's `4ffb225c2`/`eecfcc317`):
   compile-time refusal).
 - The two transpose tests remain at their own seam (`Trnspsrcb`, recorded
   in the previous entry) and were not run this turn.
+
+### 2026-12-16 — SKAM_TRACE latency datum + scalar LICM (bf8 reader span)
+- Debugger: `SKAM_TRACE=1` now configures the tile timestamper (metalium-rs
+  `configure_trace` sequence), sets mailbox trace words, firmware `run_exec`
+  emits START/RETIRED around `call_with`. Silicon-only; ttsim does not model
+  the register aperture.
+- bf8 block-shape launch, tile (1,2), steady launches: reader (B) span
+  76,072 cyc, unpack 75,393, math 75,016, pack 75,695 — all stages span
+  together, reader longest; host submit ~21us vs device await ~91us
+  (`SKAM_LAUNCH_TIMING`), so the launch is device-span-bound, not host-bound.
+  The reader loop body is 812 machine ops/block (~68/request); tt-metal's
+  reader is ~225/block. Per-request waste: plan setup (lw+li+div) re-executed
+  per inner iteration, banks div/rem per request, core_info loads, li+sw
+  constant pairs.
+- Scalar LICM extension (`passes/licm.rs`): pure scalar ops (Li/LoadArg/
+  Lw-from-A0/Addi/IArith/Cmov) hoist when the destination is written exactly
+  once in the body and sources are unwritten-in-body or hoisted. Most mover
+  pool registers fail the single-write test (pool reuse), so the measured
+  effect is small: reader span 76,072 -> 73,813 cyc, card 19.5 -> 19.9
+  TFLOP/s, sim exact (worst |diff| 0), BH spot green.
+- Next named lever: incremental page/bank counters in
+  `interleaved_address` (kill per-request div/rem + endpoint-load chain),
+  verified by SKAM_TRACE reader span after the change.

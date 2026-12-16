@@ -177,10 +177,63 @@ fn count_writes(nodes: &[Node<'_>], counts: &mut HashMap<State, usize>) {
 /// (`zyx/src/kernel/licm.rs`) holds by construction here. Anything else stops
 /// the scan, because a missed hoist is free and a wrong one is a wrong
 /// program.
+/// The CPU register an op writes, for the scalar half of the hoist. The
+/// variants are every `Op` in `../op.rs` carrying a destination register
+/// (`Li`/`LoadArg`/`Lw`/`Increment`/`Addi`/`LoadCoord`/`IArith`/`Cmov`);
+/// Tensix, semaphore, CB and NoC ops write no CPU register. `Increment` is
+/// counted (it is a write) but is never itself a candidate: it advances a
+/// loop-carried counter.
+fn reg_write(op: &Op) -> Option<u8> {
+    match op {
+        Op::Li { reg, .. } | Op::LoadArg { reg, .. } | Op::Lw { reg, .. } | Op::Increment { reg } | Op::LoadCoord { reg, .. } => Some(*reg),
+        Op::Addi { d, .. } | Op::IArith { d, .. } | Op::Cmov { d, .. } => Some(*d),
+        _ => None,
+    }
+}
+
+/// Count every CPU-register write in a block, at any depth.
+fn count_reg_writes(nodes: &[Node<'_>], counts: &mut HashMap<u8, usize>) {
+    for node in nodes {
+        match node {
+            Node::Op(item) => {
+                if let Some(reg) = reg_write(item.op) {
+                    *counts.entry(reg).or_default() += 1;
+                }
+            }
+            Node::Loop { body, .. } | Node::If { body, .. } | Node::Repeat { body, .. } => count_reg_writes(body, counts),
+        }
+    }
+}
+
+/// The scalar hoist candidate at `op`, as `(destination, source registers)`,
+/// or `None` when the op is not a pure invariant computation. `Lw` qualifies
+/// only from the argument block (`A0` base, `../riscv.rs`): the host writes
+/// it, the program's stores name the NIU window, CB pointers and computed
+/// destinations -- never the argument head -- so an argument word read in a
+/// loop is the same word before it. `LoadArg` is that same read spelled
+/// directly. `LoadCoord`'s value is the tile's own coordinate, constant for
+/// the whole launch.
+fn scalar_candidate(op: &Op) -> Option<(u8, [u8; 3], usize)> {
+    match op {
+        Op::Li { reg, .. } | Op::LoadCoord { reg, .. } => Some((*reg, [0, 0, 0], 0)),
+        Op::LoadArg { reg, .. } => Some((*reg, [0, 0, 0], 0)),
+        Op::Lw { reg, base, .. } if *base == crate::riscv::reg::A0 => Some((*reg, [*base, 0, 0], 1)),
+        Op::Addi { d, s, .. } => Some((*d, [*s, 0, 0], 1)),
+        Op::IArith { d, a, b, .. } => Some((*d, [*a, *b, 0], 2)),
+        Op::Cmov { d, cond, a, b, .. } => Some((*d, [*cond, *a, *b], 3)),
+        _ => None,
+    }
+}
+
 fn take_prefix<'a>(body: &mut Vec<Node<'a>>) -> Vec<Item<'a>> {
     let mut counts = HashMap::new();
     count_writes(body, &mut counts);
+    let mut reg_counts = HashMap::new();
+    count_reg_writes(body, &mut reg_counts);
     let mut hoist: Vec<usize> = Vec::new();
+    // Registers whose single body-write has been hoisted: a later candidate
+    // may read them and stay invariant. Seeded per scan below.
+    let mut scalar_hoisted: HashSet<u8> = HashSet::new();
     // The states a read before the current position consumes. A write may pass
     // only ops that do not read the state it writes. A `ThreadCfg` entry has no
     // dedicated reader modelled here, so it is conservative: any preceding
@@ -195,9 +248,26 @@ fn take_prefix<'a>(body: &mut Vec<Node<'a>>) -> Vec<Item<'a>> {
                     hoist.push(at);
                 }
             }
+            // Scalar hoist: a pure computation (`scalar_candidate`) whose
+            // destination the body writes exactly once -- this op -- and
+            // whose sources the body does not write at all, or writes only
+            // through an op already hoisted by this scan. Moving it above
+            // the loop then changes no value any iteration reads: the
+            // destination's only write precedes every body read of it from
+            // above the loop, and each source still holds its pre-loop (or
+            // hoisted) value at every read. `x0` is never a destination.
+            if let Some((dst, srcs, nsrc)) = scalar_candidate(item.op) {
+                let single = dst != 0 && reg_counts.get(&dst).copied().unwrap_or(0) == 1;
+                let sources_free = srcs[..nsrc].iter().all(|s| *s == 0 || reg_counts.get(s).copied().unwrap_or(0) == 0 || scalar_hoisted.contains(s));
+                if single && sources_free {
+                    hoist.push(at);
+                    scalar_hoisted.insert(dst);
+                }
+            }
         }
         scan_reads(node, &mut read_before, &mut tt_before);
     }
+    hoist.sort_unstable();
     let mut out = Vec::with_capacity(hoist.len());
     for at in hoist.into_iter().rev() {
         if let Node::Op(item) = body.remove(at) {
