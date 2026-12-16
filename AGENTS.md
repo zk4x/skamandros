@@ -1,5 +1,17 @@
 # Agent guidelines for skamandros
 
+## Read NOTES.md first; a recorded rejection is final
+
+Before any experiment, optimization or hypothesis, grep NOTES.md for the
+mechanism and its key words (`depth`, the op, the kernel, the shape) and quote
+the entry number beside the claim. A recorded rejection stays rejected unless
+the owner overrides it; re-running a recorded experiment is a failed session,
+not a measurement — the same depth experiment was re-run four days running
+because NOTES was not read. Record every result (command, clock, commit) in
+NOTES.md in the turn it lands; an unrecorded result does not exist next
+session. Card runs are free and are where timing comes from: spend as many as
+an unrecorded hypothesis needs, never one on a recorded rejection.
+
 ## Compression is a multi-criteria optimization
 
 Programming is a multi-criteria optimization: minimize LOC while keeping
@@ -23,11 +35,9 @@ docstrings, user-facing messages, or documentation. This includes:
 - cross-references to a private notebook (`§N`), a commit hash, or another
   repository's file used as the reason for a change.
 
-Write the mechanism, the invariant, or the measured number together with the
-condition it holds under. A reader must be able to act on or verify the
-statement from the code and the hardware documentation. If a sentence says
-nothing about the code, delete it. A tt-metal file/function citation is allowed
-because it names a real, checkable external specification.
+Write the mechanism, invariant, or measured number with the condition it holds
+under; a sentence that says nothing about the code is deleted. A tt-metal
+file/function citation is allowed: it names a checkable external specification.
 
 ## Always refer to tt-metal
 
@@ -55,6 +65,14 @@ a guessed variant.
   is "equivalent" is the bug: it silently drops a step tt-metal took for a
   silicon reason (e.g. the receiver's `noc.async_atomic_barrier()` at kernel
   exit). Copy the sequence; do not re-derive it.
+- **To reach a performance number, do what tt-metal does, exactly.** The bf8
+  matmul to 100+ TFLOP/s comes from matching tt-metal's block shape, circular-
+  buffer depths, exact ops, exact instruction sequence and launch protocol —
+  same depths, same everything — transcribed function by function and file by
+  file (`llk_math_matmul.h`, `bmm_large_block_zm.cpp`,
+  `reader_bmm_tile_layout.cpp`, the reuse-mcast kernels). Diff our program
+  against tt-metal's sequence and delete each difference; do not invent a
+  depth, op or variant of our own.
 
 ## The compiler's only state is the Kernel
 
@@ -152,19 +170,39 @@ guessed.
 
 ## Perf work is attribution first
 
-Measure a bar as a hot kernel time: compile once, warm once, >=20 forwards on the
-same compiled kernel and inputs, downloads outside the timer; report min/median
-and spread. Never time a compile, a first use or a download; the `wall - download`
-form is forbidden (negative on the asynchronous path). Attribute each slow family
-between fixed per-launch cost (a null kernel on the same install against the
-~18 us dispatch floor), DRAM at the card's recorded draw, Matrix Unit work from
-the machine IR's MVMUL count and fidelity phase, and host plumbing — with the
-dominant term and its arithmetic stated. Work is split by subsystem
-(dispatch/runtime/queue/device/deadlock vs `lower.rs` collectives/`expand_to`) so
-edits do not overlap. Every fix is recorded with before/after hot times and its
-mechanism, never with a moved bar. An optional-target refusal (the Quasar
-variant) is not a Blackhole failure: record the boundary, do not call it a
-failure.
+Measure a bar as a hot kernel time: compile once, warm once, >=20 forwards on
+the same compiled kernel and inputs, downloads outside the timer; report
+min/median and spread. Never time a compile, first use or download; the
+`wall - download` form is forbidden (negative on the asynchronous path).
+Attribute each slow family between fixed per-launch cost (null kernel against
+the ~18 us dispatch floor), DRAM at the card's recorded draw, Matrix Unit work
+from the machine IR's MVMUL count and fidelity phase, and host plumbing — with
+the dominant term and its arithmetic stated. Every fix records before/after
+hot times and its mechanism, never a moved bar. An optional-target refusal
+(Quasar) is not a Blackhole failure: record the boundary, call it no failure.
+
+## Silicon timing: the timestamper, `SKAM_TRACE` and `SKAM_LAUNCH_TIMING`
+
+The simulator ledger is functional timing; the card's clock is the debug
+timestamper (`DebugTimestamper.md`): a 64-bit tile clock at
+`RISCV_DEBUG_REG_WALL_CLOCK_L`, and a store of `token << 3` to `0xFFB121FC`
+appends a record whose token is `event|source<<8|detail<<12`
+(`mailbox::trace::token_with`).
+- `SKAM_TRACE=1` arms it and after each launch's await `dump_trace` prints the
+  launch's attribution then clears the buffer (one launch per dump). Events:
+  each role's `START`/`RETIRED`, dispatcher phases (source 5: fan-out, iface,
+  setup, released, joined, workers, done), and with `SKAM_TIMELINE=<depth>`
+  each role's loop-tail trip (source 6..10 = reader/unpack/math/pack/writer,
+  detail = site). It prints phase deltas, role spans and trip min/mean/max;
+  `SKAM_TRACE=2` adds raw events. Silicon only: ttsim has no register aperture.
+- `SKAM_LAUNCH_TIMING=1` prints host per-phase launch times and reads the wall
+  clock across the await: `ticks / us` is the measured AICLK (e.g. 116000 ticks
+  / 86 us = 1350 MHz).
+
+Attribute by the phase table: `fan-out` = dispatch multicast barriers
+(`dispatch.rs:fan_out`), `join` = serialised `DONE_AT` reports
+(`dispatch.rs:report`), `roles` = the kernel (`SKAM_TIMELINE=0` trips against
+the MVMUL count and fidelity); record the measured clock by each count.
 
 ## Debugging: print the IR first, and make one run answer every open question
 
@@ -409,66 +447,54 @@ section, first datum included), not the `cfg` word the state dump prints.
   the example's compile-only checks and dry-run surveys.
 - The **one release run is the full model timing** (`../target/release/qwen35-tt`
   doing the full step); a release compile of anything else is wasted time.
-- **The full `cargo test --lib` suite is under 5 seconds in DEBUG.** A suite
-  that takes a minute is not run, and a single test that runs for over 60
-  seconds is a performance bug in that test, not "just slow". A test that compiles whole recorded fixtures, runs an optimization
-  search, or walks a large state space must either reduce its input to what the
-  unit under test needs, or move the heavy coverage to the e2e suite / an explicit
-  gate. "It eventually finishes" is not a budget.
+- **The full `cargo test --lib` suite is under 5 seconds in DEBUG.** A single
+  test over 60 seconds is a performance bug in that test; shrink its input or
+  move it to e2e / an explicit gate. "It eventually finishes" is not a budget.
 
 ## The gate is the e2e suite, not the lib suite
 
-**`cargo test --lib` tests nothing** (owner, 2026-12-11). The lib tests are
-unit-level and have passed while real paths were broken and while a launch
-wedged the card; a green lib suite proves only that the crate compiles. A lib
-result is never a gate, never a datum, and is never reported as evidence for a
-change. Every change runs: the targeted test **and `cargo test --test e2e`** on the newest simulator
-(`TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/sims/blackhole/libttsim_bh.so`) and on
-the card when it is usable. A commit that has not run e2e is reported as ungated.
-If e2e fails from an unrelated change, name the failing test and its element and
-prove it on the parent commit — never omit the run.
+**`cargo test --lib` tests nothing** (owner, 2026-12-11): it has been green
+while real paths were broken and a launch wedged the card. A lib result is
+never a gate, datum, or evidence for a change. Every change runs the targeted
+test **and `cargo test --test e2e`** on the newest simulator
+(`TT_METAL_SIMULATOR=/home/x/Dev/rust/skamandros/sims/blackhole/libttsim_bh.so`)
+and on the card when usable; an ungated commit says so. If e2e fails from an
+unrelated change, name the test and element and prove it on the parent commit —
+never omit the run.
 
 ## Subagents may edit files (owner, 2026-12-14)
 
-Every turn runs 1–2 `qwen4` subagents (never zero, never more than two).
-A `qwen4` subagent **may edit files**: give it a named, self-contained change
-with the files, the interface, and the done-condition, or a read-only fact with
-file:line. Stay off the files it is editing while it runs and review its diff
-before committing. When one lands, dispatch the next in the same turn.
+Every turn runs 1–2 `qwen4` subagents (never zero, never more than two). A
+`qwen4` subagent **may edit files**: give it a named, self-contained change
+(files, interface, done-condition) or a read-only fact with file:line. Stay off
+its files while it runs, review the diff before committing, and dispatch the
+next when one lands.
 
 ## The card
 
-- **ONE card run per change. One `ttInit`, one `ttFree`, and no second run to
-  "look again".** Every `ttInit` is a power-state transition: the driver's open
-  moves AICLK and VCORE (`chip power: busy settled in ...`). One hundred runs
-  is one hundred VRM transitions, and repeated transitions spike the supply and
-  have tripped the PSU. A change is proved by one process run with every
-  diagnostic switch already on and every shape in that same process. If the
-  question cannot be answered in one run, it is not ready to run: solve it
-  host-side first (the IR, the plan, the code), then run once.
+- **Card runs are free; take as many as the work needs.** Every `ttInit` is a
+  power-state transition (AICLK/VCORE), but the one-run-per-change cap is
+  lifted: run the card freely to measure unrecorded hypotheses. The exception
+  is a wedge (below). Keep one process at a time and put every diagnostic
+  switch already known in that process when one run can answer it.
 - **A test never calls `ttInit`/`ttFree` around itself**, and nothing changes
   AICLK/VCORE between tests or to "settle" a run. The one open at process start
   and the `atexit` release are the only two transitions. `ttInit` is idempotent:
   call it once, not once per test.
-- **A wedge or timeout means stop, report, end the turn.** No retry of that
-  shape, ever. The next card run — still just one — happens only after a fix
-  derived from the printed artifact.
-- **The card is the oracle; the simulator is a cheap pre-check.** The simulator
-  exists so a kernel that would wedge the card is not run on it (and the board
-  is not reset over and over). A simulator red, a simulator refusal and a
-  simulator value gap are therefore **not acceptance results** and are not a
-  regression to chase: only the card run decides whether a fixture passes.
-  Record a simulator gap by name in the suite's ledger so the suite stays
-  runnable without the board; never treat that gap as the thing to fix.
-- Never reset the card (`tt-smi -r` is prohibited): a reset historically trips the
-  PSU and hard-shuts the machine.
-- **A wedge is reported and nothing else happens**: report the exact element and
-  the command, then end the turn — no card access, no device-free work, no
-  commands, no reads, no edits, no NOTES entry, no commit, no reasoning, no plan,
-  until the board is reported reset. Never re-run or probe the wedging shape.
+- **A wedge is reported and nothing else happens**: report the exact element
+  and command, then end the turn — no card access, no device-free work, no
+  commands, no reads, no edits, no NOTES entry, no commit, no reasoning, no
+  plan, until the board is reported reset. Never re-run or probe the wedging
+  shape; the next card run waits for a fix from the printed artifact.
+- **The card is the oracle; the simulator is a cheap pre-check.** A simulator
+  red, refusal or value gap is **not an acceptance result** and not a regression
+  to chase: only the card decides. Record a simulator gap by name in the
+  suite's ledger so the suite stays runnable without the board; never fix the
+  gap as the task.
+- Never reset the card (`tt-smi -r` is prohibited): a reset historically trips
+  the PSU and hard-shuts the machine.
 - Hardware runs of the test suite are the oracle for compiler work and are
-  allowed; a failed launch is reported, never retried blindly.
-- One process at a time on the card; sim first.
+  allowed; a failed launch is reported, never retried blindly. Sim first.
 
 - Formatting is zyx's `rustfmt.toml`; never restore a formatting-only change
   and never run `cargo fmt --check` as a gate.
