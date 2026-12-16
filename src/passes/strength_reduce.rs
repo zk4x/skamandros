@@ -7,11 +7,11 @@ use crate::kernel::{Core, IOp, Kernel};
 use crate::op::Op;
 use crate::riscv::reg;
 
-fn rbit(r: u8) -> u32 {
+pub(crate) fn rbit(r: u8) -> u32 {
     if r < 32 { 1u32 << r } else { 0 }
 }
 
-fn reg_write(op: &Op) -> Option<u8> {
+pub(crate) fn reg_write(op: &Op) -> Option<u8> {
     match op {
         Op::Li { reg, .. }
         | Op::LoadArg { reg, .. }
@@ -26,7 +26,7 @@ fn reg_write(op: &Op) -> Option<u8> {
     }
 }
 
-fn reg_reads(op: &Op, out: &mut Vec<u8>) {
+pub(crate) fn reg_reads(op: &Op, out: &mut Vec<u8>) {
     match op {
         Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => out.push(*bound),
         Op::Sw { value, base, .. } => out.extend([*value, *base]),
@@ -49,7 +49,7 @@ fn reg_reads(op: &Op, out: &mut Vec<u8>) {
     }
 }
 
-fn hidden_gpr_writes(op: &Op, out: &mut Vec<u8>) {
+pub(crate) fn hidden_gpr_writes(op: &Op, out: &mut Vec<u8>) {
     match op {
         Op::CbWait { .. } | Op::CbPop { .. } | Op::CbReserve { .. } | Op::CbPush { .. } => {
             out.extend([reg::T0, reg::T1, reg::T2, reg::T6]);
@@ -65,13 +65,13 @@ fn hidden_gpr_writes(op: &Op, out: &mut Vec<u8>) {
     }
 }
 
-fn reads_mask(op: &Op) -> u32 {
+pub(crate) fn reads_mask(op: &Op) -> u32 {
     let mut rs = Vec::new();
     reg_reads(op, &mut rs);
     rs.into_iter().fold(0, |m, r| m | rbit(r))
 }
 
-fn writes_mask(op: &Op) -> u32 {
+pub(crate) fn writes_mask(op: &Op) -> u32 {
     let mut m = reg_write(op).map_or(0, rbit);
     let mut hs = Vec::new();
     hidden_gpr_writes(op, &mut hs);
@@ -165,24 +165,6 @@ fn remove_dead_branches(nodes: &mut Vec<RNode>) {
             RNode::Loop { body, .. } | RNode::If { body, .. } | RNode::Repeat { body, .. } => {
                 remove_dead_branches(body);
             }
-        }
-        i += 1;
-    }
-}
-
-fn prune_empty_loops(nodes: &mut Vec<RNode>) {
-    let mut i = 0;
-    while i < nodes.len() {
-        match &mut nodes[i] {
-            RNode::Loop { body, .. } => {
-                prune_empty_loops(body);
-                if body.is_empty() {
-                    nodes.remove(i);
-                    continue;
-                }
-            }
-            RNode::If { body, .. } | RNode::Repeat { body, .. } => prune_empty_loops(body),
-            RNode::Op(_) => {}
         }
         i += 1;
     }
@@ -628,7 +610,6 @@ impl Kernel {
             let mut nodes = parser.block();
             assert_eq!(parser.at, parser.seq.len(), "strength_reduce: core stream ends on closing marker");
             remove_dead_branches(&mut nodes);
-            prune_empty_loops(&mut nodes);
             let live = liveness(&nodes);
             fold_runs(&mut nodes, &live);
             let max_loops = max_open_loops(&nodes);

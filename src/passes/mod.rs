@@ -27,6 +27,7 @@ pub(crate) mod fuse_matmul_transpose;
 pub(crate) mod licm;
 pub(crate) mod lower;
 pub(crate) mod mover;
+pub(crate) mod peephole;
 pub(crate) mod reg_sync;
 pub(crate) mod residency;
 pub(crate) mod strength_reduce;

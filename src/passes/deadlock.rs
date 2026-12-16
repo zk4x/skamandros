@@ -494,6 +494,14 @@ impl Role {
                 self.pc += 1;
                 true
             }
+            // The peephole pass writes a 12-bit literal as `addi x, x0, imm`;
+            // the guard/loop-bound model reads it like the literal it came from.
+            Op::Addi { d, s, imm } => {
+                let value = self.reg(s).map(|v| v.wrapping_add(imm as u32));
+                self.set_reg(d, value);
+                self.pc += 1;
+                true
+            }
             Op::LoadArg { reg, .. } => {
                 self.set_reg(reg, Some(self.arg_value));
                 self.pc += 1;
@@ -952,6 +960,12 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
                         Op::Increment { reg: r } if r == reg::S5 => pending = true,
                         Op::Li { reg: r, value } => {
                             last_li.insert(r, value);
+                        }
+                        // The peephole pass materialises a 12-bit literal as the
+                        // one-word hardware `addi x, x0, imm`; it is the same
+                        // constant for this control-word check.
+                        Op::Addi { d: r, s, imm } if s == crate::riscv::reg::ZERO => {
+                            last_li.insert(r, imm as u32);
                         }
                         Op::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
                             if last_li.get(&value) == Some(&1) {

@@ -14835,3 +14835,69 @@ Reader instruction-count plateau and design conflicts found by this round:
   change (design decision).
 - per-request div elimination in `RequestPlan` is a lowering-plan redesign
   (owner conflict with lowering-naive/pass-optimization rule).
+
+### LICM counter hoist froze the loop index; prune_empty_loops exhausted dst slots; the card loop-tail store needs the peephole pass (2026-12-16)
+
+Three BH CI failures root-caused with the old LICM + peephole passes restored
+(one process, BH sim; card only via the final `run_ci.sh`):
+
+1. `a_dynamic_row_copy_reads_every_row` (tests/e2e.rs:2197) — unsound LICM
+   hoist. The encoder's `close_loop` emits `addi index, index, 1` per trip and
+   `open_loop_with` emits `li index, 0; li limit, count` at the head; those
+   hidden writes are never body ops, so LICM's `count_reg_writes` saw the loop
+   counter as invariant and hoisted a body op that *reads* it above `li index,
+   0`. The hoisted op then read a frozen pre-loop index and copied the wrong
+   page every row (card: all 32 rows wrong; BH sim: `noc_cmd_ctrl: write:
+   src_addr=0x20c4000`, `TT_ERROR_UNSUPPORTED_FUNCTIONALITY`). Fix
+   (`src/passes/licm.rs`): `take_prefix` marks the core's own counter pair as a
+   hidden body write — `MOVER_PAIRS` for Reader/Writer, `COMPUTE_PAIRS` for
+   Unpack/Math/Pack, at the depth the encoder consumed via `open_loop` — so any
+   candidate reading or writing the index/limit fails the single-write and
+   sources-free tests. `licm()` threads the counter table + depth; `Node::Repeat`
+   recurses at depth+1, `Node::If` stays. Not a global disable: invariant ops
+   that never touch the counter still hoist. Datum: the test passes with 0 of
+   32 rows wrong on BH sim after the fix — the card's 32-wrong-rows and the
+   sim's `noc_cmd_ctrl` write are both gone.
+
+2. `the_recorded_fused_body_is_accepted_e2e` (tests/e2e.rs:14607) — round-2
+   `prune_empty_loops` (`src/passes/strength_reduce.rs`) deleted a loop whose
+   body the liveness/fold steps had emptied, dropping the `DstId` sections the
+   writer's circular-buffer ops name; `alloc` then failed `dst DstId(495) ...
+   has no free slot` -> `TT_ERROR_DST_SLOTS_EXHAUSTED`. LICM and peephole
+   ruled out: the A/B hoist lists are identical and the failure is compile-time
+   and device-independent (`dst_slots()` is a constant 8/16, `src/kernel.rs:886`).
+   Removing `prune_empty_loops` fixes it; the other round-2 transforms
+   (`remove_dead_branches`, `fold_runs`, `fold_addi_runs`) are semantically
+   neutral — verified by an op-level stream diff (only dead `bne x0,x0` removal
+   and `li`+`add/sub`->`addi` folds) and by BH sim staying green. Datum: test
+   green on BH sim with the removal; the round-2 loop-program stream is 334 ops
+   without it, 322 with it, semantically identical.
+
+3. `a_loop_body_whose_last_op_is_a_store_lands_it` (tests/e2e.rs:14265) —
+   **requires the restored `machine_peephole` pass**; it is not a silicon seam.
+   With peephole disabled the test fails on both sims: BH sim red "256 of 2048
+   (page 0: 256, page 1: 0)", the card run red "1024 of 2048 (page 0: 1024,
+   page 1: 0)" — the same trip-0 page-0 signature on both. With the LICM
+   counter fix + `prune_empty_loops` removal + peephole enabled it is green on
+   BH sim and card. Mechanism: for this program peephole touches only the
+   **reader** core's unit-divide/address prologue — it normalizes `Li`->`Addi
+   x0` and deletes a no-op shift-by-zero (`li x19, 0; sll x20, x20, x19`) and a
+   `bne`+`add`+`li` sequence, 327 -> 322 ops. Left in, trip 0's reader address
+   is wrong, so page 0 stores wrong data while page 1 (trip 1) is correct —
+   the observed signature. The other two passes are ruled out for it: LICM
+   hoists the same 7 ops with the counter check on or off (none reads the
+   counter pair), and round-2 strength_reduce is dead-branch/`li`-fold
+   neutral; with those two fixes in place `a_dynamic_row_copy` and
+   `the_recorded_fused_body` both pass *without* peephole, while `a_loop_body`
+   does not. The loop-head context fence (`eb7d39758`,
+   `Op::stallwait(block::UNPACKER, 1 << 10)`, src/passes/unpack_context.rs:249)
+   is present and was never the issue here; the 2026-12-15 trip-2 fence datum
+   above is a different manifestation.
+
+Final `run_ci.sh` (`/tmp/opencode/run_ci_orchestrated3.log`): blackhole sim
+e2e 145 passed / 0 failed / 49 ignored — PASS; card e2e 145/0/49 — PASS (no
+wedge); the three tests above `ok` on both. Quasar unchanged from its
+pre-existing baseline (a_causal_mask, a_copy_index_page GRID,
+a_fused_matmul_transpose UNSUPPORTED x2, abort at a_gather
+`rv64_rocc: funct3=2 r_src0=0`; a_dynamic_row_copy now `ok` there — the LICM
+fix). LOC gate red, allowed: 30998 >= 30000 code lines in src.
