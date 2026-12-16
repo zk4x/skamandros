@@ -831,6 +831,35 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     if !ifs.is_empty() {
         return Err(crate::status::internal_bug("encode: a mover program ends inside an if"));
     }
+    // The mover's callee-saved request slots may also carry hoisted loop
+    // invariants. Declare any of them the body names so the ABI bracket saves
+    // and restores them like the pre-existing request temporaries.
+    let used_slots: Vec<u8> = [
+        reg::S0,
+        reg::S1,
+        reg::S2,
+        reg::S3,
+        reg::S4,
+        reg::S5,
+        reg::S6,
+        reg::S7,
+        reg::S8,
+        reg::S9,
+        reg::S10,
+        reg::S11,
+    ]
+    .into_iter()
+    .filter(|r| {
+        out.elems.iter().any(|e| match e {
+            Elem::Riscv(w) => {
+                let r = u32::from(*r);
+                ((w >> 7) & 31) == r || ((w >> 15) & 31) == r || ((w >> 20) & 31) == r
+            }
+            _ => false,
+        })
+    })
+    .collect();
+    out.keep_callee(&used_slots);
     Ok(())
 }
 

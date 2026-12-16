@@ -785,6 +785,8 @@ unsafe extern "C" fn dma_write_unexpected(paddr: u64, _src: *const c_void, size:
 #[cfg(feature = "firmware")]
 pub type Image = (Core, &'static [u8], u64);
 
+type ResolvedTiles = Arc<[((u32, u32), NocCoord)]>;
+
 /// The program executor: reads a staged program's address, length and arguments
 /// from the mailbox, invalidates the I-cache and calls it.
 #[cfg(feature = "firmware")]
@@ -1286,7 +1288,7 @@ pub struct Device {
     /// them. The mapping is fixed for the open chip, so a repeat launch of the
     /// same grid clones the shared slice instead of resolving every tile
     /// again; a different grid replaces the entry.
-    grid_tiles: Option<([u32; 2], Arc<[((u32, u32), NocCoord)]>)>,
+    grid_tiles: Option<([u32; 2], ResolvedTiles)>,
     /// Composed launch records: for a (module, parameters, grid, dispatcher)
     /// tuple, the exact bytes the window write sends for the slot's two
     /// argument arrays. A record is the same bytes every launch -- the
@@ -2798,7 +2800,7 @@ impl Device {
     /// the open chip, so a repeat grid clones the resolved list instead of
     /// resolving every tile again. A tile outside the chip is refused, as
     /// [`Device::tile_at`] refuses it.
-    pub(crate) fn tiles_for(&mut self, grid: [u32; 2]) -> Result<Arc<[((u32, u32), NocCoord)]>, ttStatus> {
+    pub(crate) fn tiles_for(&mut self, grid: [u32; 2]) -> Result<ResolvedTiles, ttStatus> {
         if let Some((cached, tiles)) = &self.grid_tiles {
             if *cached == grid {
                 return Ok(tiles.clone());
@@ -3901,7 +3903,7 @@ impl Device {
             r
         });
         self.note_stall("await_word (panic)".into(), Some(mb.status()), Some(status::PANICKED), generation, read);
-        return Err(refused);
+        Err(refused)
     }
 }
 

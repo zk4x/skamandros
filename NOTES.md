@@ -14757,3 +14757,25 @@ Trace (`SKAM_TRACE=1 SKAM_TIMELINE=0`, perturbed): fan-out ~6.0k ticks (down fro
 spread across window), host ~16us outside trace. Still 4x from 100 TFLOP/s:
 roles must fall ~5x, join/fanout ~20x, host ~2x. Next: pass-level peepholes and
 invariant hoists (cmd-buf bias, reader address/bank chains, empty loops, constants).
+
+### bf8 matmul 27.1 TFLOP/s after round-2 pass peepholes/hoists (2026-12-16)
+
+Card clean (`TT_HARDWARE=1 SKAM_BF8_HOT=20 ... one_bf8_matmul_at_the_tt_metal_block_shape`):
+**0.074 ms, 27.1 TFLOP/s sync, 0.077 ms async (26.0), worst |diff| 0** (from 25.3).
+Changes: `strength_reduce.rs` empty Loop/LoopReg pruning, safe same-block
+`Li+Add/Sub -> Addi` (12-bit, dead literal register, deadlock-model guard),
+always-false `Bne {a==b}` removal, repeated `±1024` bias folding; `licm.rs`
+reader CB-base/plan-load hoisting using callee-saved S6-S9 with loop-depth
+safety, and `encode.rs` ABI save/restore for any named mover callee-saved slot.
+Machine listing (`words_bf8`): total 1760 -> 1622 ops (-138), weighted stream
+dynamic 22193 -> 20257 (-1936); reader 815/17353 -> 787/16214, unpack
+190/2949 -> 177/2677, math 94/986 -> 86/794, pack 103/347 -> 81/81, writer
+558/558 -> 491/491.
+Clippy gate cleaned for the repo (`licm.rs` lints, `deadlock.rs` checked_div,
+`device.rs` type aliases/needless return).
+
+Trace (`SKAM_TRACE=1 SKAM_TIMELINE=0`, perturbed): span ~87-90k ticks; phases
+START ~6.0k (slot pick), FANOUT 0.3k, IFACE 0.4k, SETUP ~59-60k (dispatcher
+tile's own role program execution), RELEASED ~3-6k, JOINED ~18-19k, WORKERS
+~0.1k. Reader trip sample ~3.5k ticks mean. Main gap is now the role program
+itself (~60k ticks, must fall ~10x) plus join (~19k).
