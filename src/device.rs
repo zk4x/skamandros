@@ -4194,6 +4194,13 @@ impl Device {
         Ok(())
     }
 
+    /// Read `out` bytes of `tile`'s L1 (or a core register aperture) for a
+    /// host-side diagnostic: the timestamper event stream
+    /// (`runtime::dump_trace`).
+    pub(crate) fn read_tile_bytes(&mut self, tile: NocCoord, address: u64, out: &mut [u8]) -> Result<(), ttStatus> {
+        self.window_read(tile, address, out)
+    }
+
     fn window_read(&mut self, tile: NocCoord, address: u64, out: &mut [u8]) -> Result<(), ttStatus> {
         // Every read of the card goes through here, a diagnostic one included.
         // A wedged card stops answering partway through a walk of its L1 and

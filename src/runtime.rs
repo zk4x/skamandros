@@ -50,6 +50,180 @@ pub fn launch_timing_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("SKAM_LAUNCH_TIMING").is_some())
 }
 
+/// Is the firmware's timestamper event trace on (`SKAM_TRACE`)? The firmware
+/// has always emitted per-role START/PUSHED/RETIRED and per-entry mover
+/// events into the tile timestamper when its mailbox `trace` word is set;
+/// until this, nothing configured the timestamper's buffer or set that word,
+/// so every event was dropped and latency questions were argued from sim
+/// traces and guesses. Read once.
+pub fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SKAM_TRACE").is_some())
+}
+
+// The debug timestamper's registers (`TensixTile/DebugTimestamper.md`;
+// metalium-rs `tt_isa::tensix::timestamper`, the published tt-isa 0.3.0 this
+// crate builds against does not carry the module). Buffer 0 only; buffer 1
+// stays disabled so a full buffer 0 is an overflow, not a silent switch.
+const TS_CNTL: u64 = 0xFFB1_2200;
+const TS_STATUS: u64 = 0xFFB1_2204;
+const TS_BUF0_START: u64 = 0xFFB1_2208;
+const TS_BUF0_END: u64 = 0xFFB1_220C;
+const TS_EVENT_BYTES: u64 = 16;
+
+/// Point every tile's timestamper stream at the mailbox trace buffer and
+/// start it empty (metalium-rs `configure_trace`, transcribed): pulse the
+/// sticky reset, name buffer 0's units, clear full+overflow with a status
+/// write (which also zeroes the write position), then release with buffer 0
+/// alone valid. Silicon only: ttsim does not model the register aperture and
+/// a store it does not model is fatal there (`firmware/src/corpus.rs`).
+fn configure_trace(device: &mut Device, tiles: &[((u32, u32), NocCoord)]) -> Result<(), ttStatus> {
+    if device.is_simulated() {
+        return Ok(());
+    }
+    let buffer = mailbox::TRACE_BUFFER;
+    let bytes = mailbox::TRACE_BUFFER_BYTES;
+    for &(_, tile) in tiles {
+        device.select(tile);
+        device.write32(TS_CNTL, 1 << 31)?;
+        device.write32(TS_BUF0_START, (buffer / 16) as u32)?;
+        device.write32(TS_BUF0_END, ((buffer + bytes) / 16 - 1) as u32)?;
+        device.write32(TS_STATUS, (1 << 0) | (1 << 4))?;
+        device.write32(TS_CNTL, 1)?;
+        // The movers trace only when their own mailbox word says so
+        // (`firmware/src/mover.rs` `run_entries`); the role runners read the
+        // launch mailbox's `trace` word (`stage_at`).
+        device.write32(tt_isa::arch::blackhole::dm::Mover::B.at(tt_isa::arch::blackhole::dm::TRACE), 1)?;
+        device.write32(tt_isa::arch::blackhole::dm::Mover::NC.at(tt_isa::arch::blackhole::dm::TRACE), 1)?;
+        // B's and NC's own launch mailboxes carry the reader/writer programs'
+        // START/RETIRED pair; `stage_at` sets only T0-T2's.
+        device.write32(mailbox::launch::Mailbox::b().trace(), 1)?;
+        device.write32(mailbox::launch::Mailbox::nc().trace(), 1)?;
+    }
+    Ok(())
+}
+
+/// Read one tile's timestamper events after a completed launch and print the
+/// latency accounting: per-role START->PUSHED (firmware push), PUSHED->
+/// RETIRED (compute execution), the mover's entry durations aggregated by op
+/// kind (the detail of ENTRY_BEGIN), KICK->ROLES_DONE spans, gap between
+/// mover lists, and any THROTTLE wait total. One tile carries the whole
+/// chain: its three role runners and its mover share the one stream.
+fn dump_trace(device: &mut Device, tile: NocCoord) -> Result<(), ttStatus> {
+    if device.is_simulated() {
+        return Ok(());
+    }
+    device.select(tile);
+    let status = device.read32(TS_STATUS)?;
+    eprintln!(
+        "[trace] tile ({}, {}): cntl {:#010x} status {status:#010x} buf0 {:#x}..{:#x} buffer {:#x}",
+        tile.x(), tile.y(),
+        device.read32(TS_CNTL).unwrap_or(0xdead_beef),
+        device.read32(TS_BUF0_START).unwrap_or(0xdead_beef),
+        device.read32(TS_BUF0_END).unwrap_or(0xdead_beef),
+        mailbox::TRACE_BUFFER,
+    );
+    if status & (1 << 4) != 0 {
+        eprintln!("[trace] tile ({}, {}): timestamper OVERFLOWED, events dropped", tile.x(), tile.y());
+        return Ok(());
+    }
+    for thread in 0..3u32 {
+        let mb = mailbox::launch::Mailbox::of(thread);
+        eprintln!("[trace]   T{thread} mailbox trace word = {}", device.read32(mb.trace()).unwrap_or(0xdead_beef));
+    }
+    let n = (status >> 14) as usize;
+    if n == 0 {
+        eprintln!("[trace] tile ({}, {}): no events (mailbox trace word unset?)", tile.x(), tile.y());
+        return Ok(());
+    }
+    let mut bytes = vec![0u8; n * TS_EVENT_BYTES as usize];
+    device.read_tile_bytes(tile, mailbox::TRACE_BUFFER, &mut bytes)?;
+    let word = |e: &[u8], i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+    let mut events: Vec<(u32, u64)> = bytes
+        .chunks_exact(TS_EVENT_BYTES as usize)
+        .filter(|e| word(e, 0) != 0)
+        .map(|e| (word(e, 0) >> 3, u64::from(word(e, 4)) | (u64::from(word(e, 8)) << 32)))
+        .collect();
+    events.sort_by_key(|&(_, cyc)| cyc);
+    eprintln!("[trace] tile ({}, {}): {} events", tile.x(), tile.y(), events.len());
+    for &(tok, cyc) in events.iter().take(48) {
+        let (src, ev) = mailbox::trace::split(tok);
+        eprintln!("[trace]   src{src} ev{ev} detail{} @{cyc}", mailbox::trace::detail(tok));
+    }
+    // Role spans: START(1) -> PUSHED(2) -> RETIRED(3), per source 0..3.
+    for src in 0..4u32 {
+        let at = |ev: u32| events.iter().filter(|(t, _)| mailbox::trace::split(*t) == (src, ev)).map(|&(_, c)| c).collect::<Vec<_>>();
+        let (starts, pushed, retired) = (at(1), at(2), at(3));
+        if starts.is_empty() && src != 3 {
+            continue;
+        }
+        let span = |a: &[u64], b: &[u64]| {
+            let k = a.len().min(b.len());
+            let (tot, mx) = (0..k).fold((0u64, 0u64), |(s, m), i| (s + b[i].saturating_sub(a[i]), m.max(b[i].saturating_sub(a[i]))));
+            format!("n={k} tot={tot} max={mx} mean={}", if k > 0 { tot / k as u64 } else { 0 })
+        };
+        // The executor path emits START->RETIRED with no PUSHED between them;
+        // the span is then START->RETIRED whole.
+        if pushed.is_empty() {
+            eprintln!("[trace] src{src} run {}", span(&starts, &retired));
+        } else {
+            eprintln!("[trace] src{src} push {} exec {}", span(&starts, &pushed), span(&pushed, &retired));
+        }
+    }
+    // Mover entries: ENTRY_BEGIN(18) -> ENTRY_END(19), aggregated by detail.
+    let mut by_kind: std::collections::BTreeMap<u32, (u64, u64, u64)> = std::collections::BTreeMap::new();
+    let mut open: Option<(u32, u64)> = None;
+    let mut lists: Vec<(u64, u64)> = Vec::new();
+    let mut list_open: Option<u64> = None;
+    let mut kicks: Vec<u64> = Vec::new();
+    let mut roles_done: Vec<u64> = Vec::new();
+    let mut throttle: u64 = 0;
+    for &(tok, cyc) in &events {
+        let (src, ev) = mailbox::trace::split(tok);
+        if src != mailbox::trace::MOVER {
+            continue;
+        }
+        match ev {
+            16 => list_open = Some(cyc),
+            17 => {
+                if let Some(s) = list_open.take() {
+                    lists.push((s, cyc));
+                }
+            }
+            18 => open = Some((mailbox::trace::detail(tok), cyc)),
+            19 => {
+                if let Some((kind, s)) = open.take() {
+                    let e = by_kind.entry(kind).or_default();
+                    e.0 += 1;
+                    e.1 += cyc.saturating_sub(s);
+                    e.2 = e.2.max(cyc.saturating_sub(s));
+                }
+            }
+            20 => kicks.push(cyc),
+            21 => roles_done.push(cyc),
+            22 => throttle = throttle.saturating_add(u64::from(mailbox::trace::detail(tok))),
+            _ => {}
+        }
+    }
+    for (kind, (count, tot, mx)) in &by_kind {
+        eprintln!("[trace] mover entry kind {kind}: n={count} tot={tot} mean={} max={mx}", tot / count.max(&1));
+    }
+    let kick_span: Vec<u64> = kicks.iter().zip(&roles_done).map(|(a, b)| b.saturating_sub(*a)).collect();
+    if !kick_span.is_empty() {
+        let tot: u64 = kick_span.iter().sum();
+        eprintln!("[trace] mover KICK->ROLES_DONE: n={} tot={tot} mean={}", kick_span.len(), tot / kick_span.len() as u64);
+    }
+    if lists.len() > 1 {
+        let gaps: Vec<u64> = lists.windows(2).map(|w| w[1].0.saturating_sub(w[0].1)).collect();
+        let tot: u64 = gaps.iter().sum();
+        eprintln!("[trace] mover list gaps: n={} tot={tot} mean={} max={}", gaps.len(), tot / gaps.len() as u64, gaps.iter().max().copied().unwrap_or(0));
+    }
+    if throttle > 0 {
+        eprintln!("[trace] mover THROTTLE total wait cycles {throttle}");
+    }
+    Ok(())
+}
+
 /// The phases of one launch, as wall time, printed when
 /// [`launch_timing_enabled`] is set.
 ///
@@ -722,6 +896,9 @@ impl Pending {
                 debug_niu(device, "before");
             }
             device.await_done(mb, at, generation, Some(slot_after))?;
+            if trace_enabled() {
+                dump_trace(device, tile)?;
+            }
             device.note_slot_acked(slot, generation);
             if debug_enabled() {
                 debug_niu(device, "after");
@@ -1697,6 +1874,9 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         device.note_configured(*tile);
     }
     timing.lap("install loop overhead");
+    if trace_enabled() {
+        configure_trace(device, &tiles)?;
+    }
     // A reused ring needs no grid start at all: the root is already installed,
     // and this launch only names the grid's workers and count before the ring
     // slot carries it. Both stores are on the root, so the host cost is one
@@ -1958,7 +2138,7 @@ fn stage_at(device: &mut Device, thread: usize, text: u32, words: &[u32], args_a
         (mb.dst_access_fmt(), 0),
         (mb.dump_row_first(), 0),
         (mb.dump_row_count(), 0),
-        (mb.trace(), 0),
+        (mb.trace(), u32::from(trace_enabled())),
         (mb.push_window(), 0),
         (mb.mop_cfg_valid(), 0),
     ] {

@@ -204,12 +204,27 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 if dispatch {
                     crate::dispatch::phase(8);
                 }
+                // Timestamper START/RETIRED around this core's own program,
+                // the `run_once` pair on the executor path: the host's trace
+                // dump reads this core's compute span off them. Gated on the
+                // mailbox `trace` word the host stages (`SKAM_TRACE`).
+                let tracing = unsafe { l1_read32(mb.trace()) } != 0;
+                let src = if mb == Mailbox::b() {
+                    mailbox::trace::MOVER
+                } else if mb == Mailbox::nc() {
+                    4
+                } else {
+                    // SAFETY: the host wrote this core's thread index.
+                    unsafe { l1_read32(mb.thread_index()) }
+                };
+                trace(tracing, src, mailbox::trace::START);
                 // SAFETY: the range was checked above, and the host published
                 // the words before writing this generation.
                 unsafe {
                     let ret = crate::ttinsn::call_with(program, args);
                     l1_write32(mb.result(), ret);
                 }
+                trace(tracing, src, mailbox::trace::RETIRED);
                 publish();
             }
             if dispatch {
