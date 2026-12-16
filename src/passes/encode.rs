@@ -449,8 +449,13 @@ fn encode_int(op: &Op, out: &mut Stream, loops: &mut Vec<OpenLoop>, pairs: &[(u8
             IOp::Add => out.rv(rv::add(d, a, b)),
             IOp::Sub => out.rv(rv::sub(d, a, b)),
             IOp::Mul => out.rv(rv::mul(d, a, b)),
+            IOp::Mulh => out.rv(rv::mulh(d, a, b)),
+            IOp::Mulhsu => out.rv(rv::mulhsu(d, a, b)),
+            IOp::Mulhu => out.rv(rv::mulhu(d, a, b)),
             IOp::Div => out.rv(rv::div(d, a, b)),
+            IOp::Divu => out.rv(rv::divu(d, a, b)),
             IOp::Rem => out.rv(rv::rem(d, a, b)),
+            IOp::Remu => out.rv(rv::remu(d, a, b)),
             IOp::And => out.rv(rv::and(d, a, b)),
             IOp::Or => out.rv(rv::or(d, a, b)),
             IOp::Xor => out.rv(rv::xor(d, a, b)),
@@ -1482,6 +1487,43 @@ fn quasar_dst_format(dtype: DType, dst_is_16_bit: bool) -> u32 {
     match dtype {
         DType::I32 => DATA_FORMAT_INT32,
         _ => dst_format(dst_is_16_bit),
+    }
+}
+
+/// Whether the Quasar packer gasket converts `in_fmt` — the `DstId` bank format
+/// the packer reads, programmed as `THCON_PACKER0_REG0_IN_DATA_FORMAT` — into
+/// `out_fmt`, the L1 page format the buffer descriptor carries at pack time.
+///
+/// tt-llk quasar's `is_quasar_pack_reconfig_pair_supported`
+/// (`tt_llk_quasar/common/inc/cpack_common.h:108-163`), the Quasar Packer
+/// Format Conversions table (gasket outside TDMA): the input is programmed via
+/// THCON and "the L1 output encoding stays in the buffer descriptor"
+/// (`tt_llk_quasar/llk_lib/llk_pack_common.h:117-119`, the pair check at
+/// :130-132). The codes are the Quasar LLK `DataFormat` enum
+/// (`tt_metal/hw/inc/internal/tt-2xx/quasar/tensix_types.h:240-274`). This
+/// encoder's `DATA_FORMAT_*` codes are the same values for the formats it
+/// produces — `Float32` 0, `Tf32` 4, `Float16_b` 5, `Int32` 8 — and `Bfp8_b`/
+/// `Bfp4_b` (6/7) have no Quasar entry, so they reach the `default` arm and are
+/// refused, exactly as the gasket refuses them.
+fn quasar_pack_gasket_converts(in_fmt: u32, out_fmt: u32) -> bool {
+    // `is_quasar_pack_f16_src_l1_dst_supported` (cpack_common.h:70-90): the L1
+    // outputs a Float16/Float16_b input converts to — Float16 1, MxInt8 2,
+    // MxInt4 3, Float16_b 5, Fp8R 10, MxInt2 11, Fp8P 16, MxFp8R 18, MxFp6R 19,
+    // MxFp8P 20, MxFp6P 21, MxFp4 22.
+    let f16_l1 = matches!(out_fmt, 1 | 2 | 3 | 5 | 10 | 11 | 16 | 18 | 19 | 20 | 21 | 22);
+    match in_fmt {
+        // `Float32` 0 (`is_quasar_pack_f32_src_l1_dst_supported`, :93-96):
+        // Float32, Tf32, or the f16 L1 set.
+        DATA_FORMAT_FP32 => out_fmt == DATA_FORMAT_FP32 || out_fmt == DATA_FORMAT_TF32 || f16_l1,
+        // `Float16` 1 / `Float16_b` 5: the f16 L1 set.
+        1 | DATA_FORMAT_BF16 => f16_l1,
+        // `Int32` 8: Int32, Int8 14, UInt8 17.
+        DATA_FORMAT_INT32 => matches!(out_fmt, DATA_FORMAT_INT32 | 14 | 17),
+        // `Int8` 14, `UInt8` 17, `UInt16` 130, `Int16` 9: identity only.
+        9 | 14 | 17 | 130 => out_fmt == in_fmt,
+        // Every other input — including `Bfp8_b` 6 and `Bfp4_b` 7, which have no
+        // Quasar entry — the gasket converts nothing.
+        _ => false,
     }
 }
 
@@ -4537,16 +4579,25 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                 quasar_page(out, set_dst_tile_word(QUASAR_ENGINE_PACK0), cb, info, rv::cb::WR_PTR)?;
             }
             Op::SetPackConfig { dtype, mask, l1_acc } => {
-                // The packer's input is the math `DstId`; its L1 output format is
-                // the descriptor's (`llk_pack_common.h:105-124`). The input is
-                // the bank's own format for the value's dtype — `Int32` for an
-                // integer body, the float format otherwise (`data_format.cpp`
-                // `get_single_pack_src_format`) — so a pack that would convert
-                // between formats has no Quasar arm yet.
-                if quasar_l1_format(dtype) != quasar_dst_format(dtype, m.dst_is_16_bit) {
-                    return Err(quasar_shape("a converting pack"));
-                }
+                // The packer's input is the math `DstId` in the bank's own format
+                // for the value's dtype — `Int32` for an integer body, the float
+                // format otherwise (`data_format.cpp` `get_single_pack_src_format`)
+                // — and its L1 output format is the buffer descriptor's
+                // (`llk_pack_common.h:117-119`). A pack whose two formats differ
+                // is the packer gasket's own conversion: tt-llk quasar programs
+                // the input here and lets the descriptor's format convert it,
+                // validating the pair against the Quasar Packer Format
+                // Conversions table (`is_quasar_pack_reconfig_pair_supported`,
+                // `cpack_common.h:108-163`, checked at
+                // `llk_pack_common.h:130-132`). The pairs that table does not
+                // convert stay refused by name.
                 let format = quasar_dst_format(dtype, m.dst_is_16_bit);
+                let out_format = quasar_l1_format(dtype);
+                if !quasar_pack_gasket_converts(format, out_format) {
+                    return Err(quasar_shape(&format!(
+                        "a converting pack from DataFormat {format} to {out_format}, which the Quasar packer gasket does not convert"
+                    )));
+                }
                 if in_format != Some((format, l1_acc)) {
                     // `THCON_PACKER0_REG0` holds the input format in bits 0..7 and
                     // `L1_ACC` at bit 12 (`cfg_defines.h:838-857`). tt-metal's

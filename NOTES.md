@@ -14273,3 +14273,86 @@ WaitSrcValid slice plus the main agent's `4ffb225c2`/`eecfcc317`):
 - Next named lever: incremental page/bank counters in
   `interleaved_address` (kill per-request div/rem + endpoint-load chain),
   verified by SKAM_TRACE reader span after the change.
+
+### Quasar converting-pack: the gasket pair table — `f32`→bf16 and the nibble block compile (2026-12-15)
+
+Closes the "a converting pack" refusal in `encode_pack_quasar`'s
+`Op::SetPackConfig` arm (encode.rs:4576), which had blocked the three
+`cast … to bf16` programs (`an_f32_dst_packs_into_a_bf16_page`) and the
+Q4_0 nibble-block program (`the_eight_page_nibble_block_compiles`).
+
+**Mechanism (tt-llk quasar).** The Quasar packer converts between the
+`DstId` bank format and the L1 page format with the *gasket*, not with a
+packer-internal conversion mode (BH's `pack_fmt_conv_mode = 0x105` is
+BH-only — the BH arm's comment records it; ttsim-BH does not even model
+it). Two registers carry the two ends:
+
+- Input: `THCON_PACKER0_REG0_IN_DATA_FORMAT` (word 48, bits 0..7,
+  `tt_llk_quasar/common/inc/cfg_defines.h:837-841`), written by
+  `_llk_pack_hw_configure_` (`tt_llk_quasar/llk_lib/llk_pack_common.h:98-114`)
+  and re-programmed per pack by `_llk_pack_reconfig_data_format_`
+  (:126-145) — a shadow register, no STALLWAIT.
+- Output: the L1 page format is **not** a packer field; "L1 output
+  encoding stays in the buffer descriptor" (:117-119). The pair is
+  validated against the Quasar Packer Format Conversions table by
+  `is_quasar_pack_reconfig_pair_supported`
+  (`tt_llk_quasar/common/inc/cpack_common.h:108-163`), checked at
+  `llk_pack_common.h:130-132`.
+
+**Which end is which, here.** `SetPackConfig`'s `dtype` is the *page*
+dtype (the lowering emits it at the store, lower.rs:1772/4604, and the
+descriptor write already uses `quasar_l1_format(info.dtype)`). The input
+format is the `DstId` bank's own format for the value: `Int32` for an
+integer body, the float format otherwise (`data_format.cpp`
+`get_single_pack_src_format`, the arm comment's citation). So the pair is
+`(quasar_dst_format(dtype, dst_is_16_bit), quasar_l1_format(dtype))` —
+in, out. For `cast i32 → bf16` the lane does `(float)i` first, so the
+packer sees the f32 bank converting to a bf16 page: f32→bf16, gasket-
+supported. The same holds for the Q4_0 program, whose bodies cast to bf16
+before every store.
+
+**Table transcription.** `quasar_pack_gasket_converts(in_fmt, out_fmt)`
+(encode.rs:1503), codes from the Quasar LLK `DataFormat` enum
+(`tt_metal/hw/inc/internal/tt-2xx/quasar/tensix_types.h:240-274`) — the
+same values this encoder's `DATA_FORMAT_*` constants already use
+(`Float32` 0, `Tf32` 4, `Float16_b` 5, `Int32` 8). From
+`is_quasar_pack_reconfig_pair_supported` (cpack_common.h:108-163):
+`Float32`→{Float32, Tf32} ∪ f16-L1 set; `Float16`/`Float16_b`→f16-L1 set
+(`is_quasar_pack_f16_src_l1_dst_supported`, :70-90: Float16 1, MxInt8 2,
+MxInt4 3, Float16_b 5, Fp8R 10, MxInt2 11, Fp8P 16, MxFp8R 18, MxFp6R 19,
+MxFp8P 20, MxFp6P 21, MxFp4 22); `Int32`→{Int32, Int8 14, UInt8 17};
+`Int8`/`UInt8`/`UInt16`/`Int16`→identity only; everything else→false.
+`Bfp8_b` 6 and `Bfp4_b` 7 have no Quasar entry, so they reach the
+`default` arm and stay refused, exactly as the gasket refuses them. The
+refusal text now names the pair: "a converting pack from DataFormat
+{in} to {out}, which the Quasar packer gasket does not convert"
+(encode.rs:4593).
+
+**Datums (qsr sim, serial, `--test-threads=1`; no card runs).**
+
+- `an_f32_dst_packs_into_a_bf16_page` — before: refused at the converting-
+  pack arm (compile-only test asserts TT_OK); after: **passes** (0.03s,
+  `/tmp/opencode/cp_f32bf16.log`: `1 passed`).
+- `the_eight_page_nibble_block_compiles` — before: refused; after:
+  **passes** (0.71s, `/tmp/opencode/cp_nibble.log`: `1 passed`).
+- BH spot-check `a_block_matmul_is_the_same_product` on
+  `sims/blackhole/libttsim_bh.so`: **passes** (`/tmp/opencode/bh_spot_cp.log`).
+- Full qsr e2e serial census, A/B on the current tree (the 117/28 baseline
+  predates the main agent's block→tile routing, which landed between the
+  baseline census and this slice; the A/B isolates this diff):
+  pre-change 112 passed / 33 failed / 49 ignored → post-change **114
+  passed / 31 failed / 49 ignored**. Fixed by name (the only delta):
+  `an_f32_dst_packs_into_a_bf16_page`, `the_eight_page_nibble_block_compiles`.
+  New failures: none. The 31 common failures are the standing Quasar
+  refusal set (matmul-transpose, rope, softmax, bfp8 prefill, striped
+  page, …), each its own named seam.
+- `cargo check` and `cargo fmt --check` clean. Files touched:
+  `src/passes/encode.rs` + this entry only.
+- Addendum: the census A/B was measured before the concurrent narrow-
+  multiply work landed (`IOp::Mulh/Mulhsu/Mulhu/Divu/Remu` arms in
+  `encode_int`, encode.rs:449, plus `kernel.rs`/`op.rs`/`deadlock.rs`/
+  `riscv.rs`/`runtime.rs` — none of it mine). Both named tests and the BH
+  spot-check were re-run on the final tree after that hunk and pass
+  (`/tmp/opencode/cp_f32bf16_final.log`, `cp_nibble_final.log`,
+  `bh_spot_final.log`); the hunk is in `encode_int`, a different code path
+  from the pack arm.
