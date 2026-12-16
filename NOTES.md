@@ -14356,3 +14356,167 @@ refusal text now names the pair: "a converting pack from DataFormat
   (`/tmp/opencode/cp_f32bf16_final.log`, `cp_nibble_final.log`,
   `bh_spot_final.log`); the hunk is in `encode_int`, a different code path
   from the pack arm.
+
+### Quasar Bf8 Src register format: the conflict, reported, no edit (2026-12-16)
+
+Census group "Bf8 register format x2" (`a_bfp8_prefill_field_compiles_without_a_device`,
+`a_block_matmuls_bf8_two_by_four`) dispatched as "implement the Quasar bf8 Src
+arm". **Stopped at the verification step: Quasar's matrix unit and unpacker
+have no bf8 format at all, and tt-llk quasar never programs one. The refusal
+at `src_register_format` (encode.rs:2913) is correct hardware truth; the only
+implementations are invented conversions.** No code changed.
+
+**Refusal datum (before, qsr sim serial).** Both tests:
+`libskamandros: TT_ERROR_DATAPATH_DTYPE: a Src unpack of dtype Bf8, which has
+no register format`, `ttCompile` left 78 (e2e.rs assert). Identical text for
+both; the census carried the same pair (§13244, §13321).
+
+**What tt-llk quasar says, by citation.**
+
+1. The Quasar `DataFormat` enum has no bf8 code point: `Float32` 0 … `UInt16`
+   130, with no `Bfp8_b`/`Bfp4_b`/`UInt32`
+   (`tt_metal/hw/inc/internal/tt-2xx/quasar/tensix_types.h:240-274`), and the
+   header itself pins it: "This DataFormat has no UInt32, Bfp8_b or Bfp4_b, so
+   each is always false here" — `is_bfp8_b_format` returns `false`
+   (`tensix_types.h:277-280`). The unpacker's `In`/`Out` format fields and the
+   BD's `Tile_Formal` field are all `DataFormat` values
+   (`ckernel_buf_desc.h:104-117` `construct_buf_desc`), so there is no field
+   value that says "bf8 page" on Quasar.
+2. The matrix unit's Src register format set excludes it: the formats
+   compatible with a Float32 `DstId` are `Float16_b | Float16 | Tf32 |
+   Float32` (+ `MxFp4_2x_A/B` on the 8-row variant) — `kFp32DestCompatibleMask`
+   (`tt_llk_quasar/common/inc/llk_math_common.h:28-30`); the Int32-Dest set is
+   `Int8 | UInt8 | Int32` (+ `Int8_2x/UInt8_2x`, `:40-41`).
+   `_llk_math_matmul_init_` takes `src_a_format`/`src_b_format` as `DataFormat`
+   (`tt_llk_quasar/llk_lib/llk_math_matmul.h:627-634`), and the fidelity
+   schedule recognises only `Float16/Tf32/Float32` low-mantissa
+   (`cmath_common.h:46-76`).
+3. No bf8 arm exists anywhere in `tt_llk_quasar` (the only `Bfp8` text is the
+   unrelated `ALU_ROUNDING_MODE_Bfp8_HF` bit, `cfg_defines.h:78-81`). tt-llk's
+   own tests say it out loud: "Quasar has no block float"
+   (`tt-llk/tests/python_tests/test_heavyweight_data_transfer_blocks.py:231`),
+   "Quasar cannot read Bfp8_b" (heavyweight golden README:438), "QSR subset
+   (no Bfp8)" (`.claude/skills/perf-coverage/references/bh-vs-qsr.md:84`).
+4. The Blackhole mechanism this seam would port is unpacker-side expansion,
+   not a Src format: BH's `src_unpack_config` writes `Out_data_format =
+   Bfp8_b` (encode.rs:1681) and "the hardware expands it to BF16/TF32 in Src
+   itself" (`cunpack_common.h:427-462`, as §107 records). That expansion is a
+   Blackhole unpacker feature keyed on a code point Quasar's enum does not
+   have. Writing 6 into Quasar's `THCON_UNPACKER0_REG0_OUT_DATA_FORMAT`
+   (encodable — 8-bit field, `cfg_defines.h:263-267`) is inventing hardware
+   behaviour, which the TT-METAL-FIRST rule forbids.
+5. This repo already probed the arm and reverted it: §106 ("The bf8 gather's
+   'refusal' is the Quasar variant") tried `DType::Bfp8 => DATA_FORMAT_BFP8_B`
+   in `src_register_format`; the refusal moved to "cb 0 has 1088-byte pages,
+   which is not a power of two" (the Quasar BD/page path). A complete Quasar
+   bf8 variant needs two pieces — the register-format arm and 1088-byte page
+   support — and even then the matrix unit's Src set (item 2) has nothing to
+   receive the expanded value unless the lowering grows an unpack→convert→
+   MOVA2D sequence, i.e. the "convert op first" the dispatch names as the
+   stop case.
+
+**Constraints on any future decision (for the owner, not this agent):**
+(a) Quasar `Fp8R`/`MxFp8R` are not a substitute — different layout (MX blocks,
+no 1088-byte shared-exponent page); relabelling `Bf8` as MX would misread
+every page. (b) Host-side pre-expansion to bf16 doubles the weight footprint
+and changes the checkpoint format, not the encoder. (c) An
+unpack→DstId→SFPU-convert→SrcA lowering is a new datapath, not a register-
+format arm. These two tests therefore stay red on qsr until the owner rules
+on one of them; on BH they are green (`a_block_matmuls_bf8_two_by_four` is in
+the BH 145 set).
+
+**Datums (after; no edit).** `cargo check` + `cargo fmt --check` clean. The
+two named tests: same refusal, unchanged (re-run by name on the qsr sim,
+`left: 78` each). BH spot-check `a_block_matmul_is_the_same_product`: pass on
+`sims/blackhole/libttsim_bh.so`. Full qsr e2e serial: **118 passed / 27
+failed / 49 ignored** — the +4/−4 against the 114/31 census baseline of this
+slice's start are `a_constant_writer_cb_page_compiles_e2e`,
+`a_page_filled_and_copied_out_stays_in_its_trip`,
+`rope_interleaved_runs_on_the_simulator` and `the_loop_tail_store_bisect`,
+all fixed by the main agent's in-flight uncommitted `deadlock.rs`/`lower.rs`
+edits that landed on the tree mid-task (both files dirty when this entry was
+written); this slice touched no file. The 27 remaining failures are the
+standing refusal/wrong-value set; no regression.
+
+### Quasar striped-page past 2 GiB: host-side capacity refusal, not an addressing seam (2026-12-16)
+
+Census group "DRAM_FULL x2" (`a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index`,
+`a_striped_page_straddling_two_gibibytes_reads_its_page`) dispatched as "Quasar
+refuses or misaddresses a striped page at/past 2 GiB; fix the DRAM/NoC hi word
+in encode.rs". **Stopped at the trace: the refusal happens at `ttMemAlloc`,
+before any compile — the encode path never runs, and the refusal is Quasar's
+DRAM capacity, matching tt-metal's own allocator. No edit.**
+
+**Datum (before and after, qsr sim serial, both by name).** Both fail at
+`ttMemAlloc` with `TT_ERROR_DRAM_FULL` (left 119):
+
+- past-two-gibibytes (e2e.rs:11286): "a striped allocation of 2150400000 bytes
+  in 4096 byte pages needs 1075200000 bytes on every channel at base
+  0x100080, and would end at 0x40264080, past the 1073741824 bytes a channel
+  holds".
+- straddling (e2e.rs:11405): "a striped allocation of 2146959360 bytes in 4096
+  byte pages needs 1073479680 bytes on every channel at base 0x100080, and
+  would end at 0x400c0080, past the 1073741824 bytes a channel holds".
+
+**The seam is `Device::alloc_interleaved` (device.rs:2236-2298), host-side.**
+The dispatch's hypothesis (a 32-bit `page*page_size` overflow or a BH-vs-Quasar
+hi-word packing difference in the DRAM address map) is falsified by the datum:
+the failure precedes compilation, so no mover, BD or NoC word is ever written.
+The 2 GiB boundary is the chip's *total* DRAM, not an address-width artifact.
+
+**The capacity is hardware truth, and the allocator matches tt-metal.**
+
+1. Quasar-32 has two 1 GiB channels: `tt_metal/soc_descriptors/quasar_32_arch.yaml:12-14`
+   (`dram: [[2-7],[4-0]]`), `:32-33` (`dram_view_size: 1073741824`), `:56-57`
+   (`dram_bank_size: 1073741824`). The qsr sim's own
+   `sims/quasar/soc_descriptor.yaml` says the same two channels at 1 GiB, and
+   `tt_isa::arch::quasar::dram` (`CHANNELS = 2`, `CHANNEL_BYTES = 1 << 30`,
+   endpoints MEASURED on the sim, dram.rs:29-40) models it.
+2. The striped share is tt-metal's formula, not this repo's invention:
+   `calculate_bank_size_spread` = `ceil(pages/num_banks) * page_size`
+   (`tt_metal/impl/allocator/allocator.cpp:762-772`), placed at one address in
+   every bank, and an allocation whose per-bank share does not fit a bank is an
+   OOM refusal (`BankManager::allocate_buffer`'s `TT_FATAL`,
+   `tt_metal/impl/allocator/bank_manager.cpp:374-391`). `alloc_interleaved`
+   (device.rs:2250 `pages.div_ceil(count) * page`, :2271-2276 the refusal) is
+   the same rule.
+3. The base is tt-metal's too: Quasar's HAL reserves, at the bottom of every
+   channel, the 64-byte barrier, a profiler block (0 without Tracy) and the
+   device-print dispatch ring of `DRAM_ALIGNMENT + 1 MiB`, unconditionally
+   (`tt_metal/llrt/hal/tt-2xx/quasar/qa_hal.cpp:38-83`: `get_dram_unreserved_base`
+   = 64 + 0 + (64 + 1048576) = 0x10_0080), and this driver starts its data
+   above that (`DRAM_FIRST`, device.rs:323-331).
+
+**The arithmetic per test (why no layout can pass).**
+
+- past-two-gibibytes: 525,000 pages → 262,500 pages/bank → 1,075,200,000 B >
+  the 1,073,741,824 B bank; and the tensor itself (2,150,400,000 B) is larger
+  than the chip's whole DRAM (2 × 1,073,741,824 = 2,147,483,648 B) by
+  2,916,352 B. tt-metal's allocator OOMs on the same numbers.
+- straddling: 524,160 pages → 262,080 pages/bank → 1,073,479,680 B, which fits
+  a 1 GiB bank only if it starts below offset 262,144 B — but the
+  device-print dispatch reservation puts the first free byte at 0x10_0080
+  (1,048,704 B), so the extent ends at 0x400c_0080, 786,560 B past the bank.
+  The test's own comment sizes the tensor at "2 GiB minus 384 KiB" for a part
+  with seven or eight channels ("this part has seven, one fused" — Blackhole);
+  on two channels the per-bank margin (256 KiB) is smaller than tt-metal's
+  unconditional 1 MiB + 64 B reservation, on either allocator.
+
+**Conflict (per the dispatch's step 4).** The seam is the host-side striped
+allocation in `device.rs` — off-limits this week — and the refusal is correct:
+these are Blackhole-shaped tests whose tensors exceed or barely fit Quasar-32's
+2 GiB part. There is no encode.rs fix; the two tests stay red on qsr as
+capacity refusals, named here so the census stops re-dispatching them as
+addressing seams. If the owner wants them green on qsr, the decision is the
+tests' (gate them on channel count / DRAM capacity), not the allocator's.
+
+**Datums (after; no edit).** `cargo check` + `cargo fmt --check` clean. Both
+named tests: same `TT_ERROR_DRAM_FULL` datum as above (re-run by name). BH
+spot-check `a_block_matmul_is_the_same_product`: pass on
+`sims/blackhole/libttsim_bh.so` (0.07 s). Full qsr e2e serial: **117 passed /
+28 failed / 49 ignored** vs the 118/27 baseline — the one flip is
+`a_gather_is_pure_data_movement` (now wrong value: 0.0 vs 3072.0, e2e.rs:9716),
+and it is not this slice's: this dispatch edited no source file, and the tree
+carries the main agent's uncommitted `deadlock.rs`/`licm.rs`/`lower.rs` edits
+(`git status` names exactly those three plus this entry) — the licm scalar
+hoist is the shape of change that moves a gather value. Reported, not chased.
