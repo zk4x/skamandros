@@ -16,10 +16,13 @@
 //! multicast wakes the workers (`process_go_signal_mcast_cmd`,
 //! `tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:1187`) and each worker's
 //! launch message names the text, the length and its arguments. This is the
-//! same shape with unicast NoC writes per worker instead of the multicast
-//! rectangle -- the write path is `tt_isa::arch::blackhole::noc::niu::Command::Write`, an
-//! L1-to-remote-L1 copy -- and the workers' completion is one NoC atomic
-//! increment each rather than tt-metal's completion queue.
+//! same shape with the grid's multicast rectangles (a unicast for a one-tile
+//! run) -- the write path is a NoC write of this tile's L1 to the workers' L1 --
+//! and the workers' completion is tt-metal's own: each posts one inline write
+//! that increments the dispatcher's overlay stream register
+//! (`notify_dispatch_core_done`, `tt_metal/hw/inc/internal/firmware_common.h:257`),
+//! which the dispatcher polls (`wait_worker_completion`,
+//! `tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:1078`).
 //!
 //! # The descriptor
 //!
@@ -33,8 +36,8 @@
 //!
 //! 0. points every role at the generation's ring slot ([`point_roles`]) and
 //!    makes the generation its own, so the fan-out hands it to the workers;
-//! 1. if it is the dispatcher, resets its completion counter and writes every
-//!    worker's two argument blocks and then its generation (`fan_out`);
+//! 1. if it is the dispatcher, writes every worker's argument blocks and then
+//!    its generation (`fan_out`);
 //! 2. installs the CB interface from its own template, which is what tt-metal's
 //!    worker firmware does in `setup_local_cb_read_write_interfaces`, so the
 //!    table is not part of the launch message;
@@ -71,19 +74,16 @@ const TXN_IMAGES: TxnId = match TxnId::new(6) {
     Some(t) => t,
     None => panic!(),
 };
-const TXN_IMAGES_MCAST: TxnId = match TxnId::new(7) {
-    Some(t) => t,
-    None => panic!(),
-};
 
-/// The download list's ID must be disjoint from the dispatcher's three
-/// (`dispatch.rs` uses 5, 6, 7) and from the mover's two
+/// The download list's ID must be disjoint from the dispatcher's
+/// (`dispatch.rs` uses 5 for program reads and 6 for image unicasts, and 0
+/// for untagged dispatch multicasts) and from the mover's two
 /// (`tt_isa::…::dm::TXN_B`/`TXN_NC`): the generation's `noc::reset` clears
 /// every ID's counter, so a shared ID is the underflow wedge class.
 const _: () = assert!(
     tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != 5
         && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != 6
-        && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != 7
+        && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != 0
         && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != tt_isa::arch::blackhole::dm::TXN_B
         && tt_isa::arch::blackhole::dm::TXN_DOWNLOAD != tt_isa::arch::blackhole::dm::TXN_NC
 );
@@ -215,8 +215,8 @@ pub mod code {
 pub const IFACE_CAPACITY: u32 = 192 * 8;
 /// The patched argument block the fan-out writes from, one block at a time.
 ///
-/// It is in B's dump block, after the descriptor's 24 words and before
-/// [`DONE_AT`], which is what sizes [`SCRATCH_CAPACITY`]: the block is
+/// It is in B's dump block, after the descriptor's 24 words and before the
+/// block's completion word, which is what sizes [`SCRATCH_CAPACITY`]: the block is
 /// `DUMP_MAX_ROWS` x `DUMP_ROW_WORDS` = 256 words, so 24 + 224 = 248 leaves the
 /// completion word at 248 and the last eight words unused. B's dump rows are
 /// never used for `Dst` dumps here (`dump_row_count` is zero), so the rows the
@@ -229,8 +229,6 @@ pub use crate::wire::IMAGE_PLAN_AT as SCRATCH_AT;
 /// 247, the completion word at 248, the refused read's record at 249..252 and
 /// `RING_RPTR` at 254, so this is the last free word.
 pub use crate::wire::IMAGE_READY_AT as IMAGES_READY;
-/// The word a worker's completion atomic leaves its old value in.
-pub const RET_AT: u32 = 15;
 
 // --- the executor-image plan ------------------------------------------------
 //
@@ -257,11 +255,10 @@ const PLAN_HEADER_WORDS: u32 = 3;
 /// The most images one plan may carry. The host stages five; the cap is what
 /// fits the scratch beside the rectangles.
 const PLAN_MAX_IMAGES: u32 = 8;
-// The scratch's size, the completion word and the refused read's record are the
-// block's layout, shared with the host that reads them (`crate::wire`).
-pub use crate::wire::{DONE_AT, READ_AT, READ_DONE, READ_KIND, READ_LEN, READ_TO, SCRATCH_CAPACITY};
-// The scratch, the completion word and the refused read's record must stay
-// inside B's dump block.
+// The scratch's size and the refused read's record are the block's layout,
+// shared with the host that reads them (`crate::wire`).
+pub use crate::wire::{READ_AT, READ_DONE, READ_KIND, READ_LEN, READ_TO, SCRATCH_CAPACITY};
+// The scratch and the refused read's record must stay inside B's dump block.
 const _: () = assert!(READ_KIND < mailbox::DUMP_MAX_ROWS * mailbox::DUMP_ROW_WORDS);
 
 // The head's words are the wire layout; these are their indices in the block.
@@ -305,22 +302,41 @@ fn wr_acks() -> u32 {
     unsafe { read_volatile(nreg(niu::WR_ACK_RECEIVED)) }
 }
 
+/// The untagged transaction ID every dispatch multicast and its source-reuse
+/// fence use: tt-metal's multicast is untagged (`noc.h`, `async_write_multicast`:
+/// "Mcasts with transaction id are not supported yet") and its fence polls
+/// `NIU_MST_WRITE_REQS_OUTGOING_ID(0)` (`wait_write_sources_read`,
+/// `mcast_pipe.inl:99` / `pipe_common.hpp:21-31`).
+const TXN_UNTAGGED: TxnId = match TxnId::new(0) {
+    Some(t) => t,
+    None => panic!(),
+};
+
 /// One multicast write of this tile's L1 at `src` to every tile of `rect` at
-/// `dst`. The initiator registers are tt-metal's multicast fast write
-/// (`ncrisc_noc_fast_write` with `mcast` set, `noc_nonblocking_api.h:635-636`),
-/// laid out exactly as the compiler's `lower::emit_mcast_request` lays them out:
-/// the far corner in the low half of the rectangle word and the near corner in
-/// the high (`NOC_MULTICAST_COORD`, `noc/noc_parameters.h:348-350`),
-/// `BRCST_PACKET | PATH_RESERVE | RESP_MARKED` and the multicast class on the
-/// static virtual channel (`NOC_MULTICAST_WRITE_VC` = 4,
-/// `dataflow_api_common.h:58`). `BRCST_XY` stays zero — an x-major tree — since
+/// `dst`. The initiator registers are tt-metal's dispatch multicast fast write
+/// (`noc_write_init_state` / `noc_write_with_state`,
+/// `noc_nonblocking_api.h:2177,2263`; `cq_noc_async_write_init_state`,
+/// `cq_common.hpp:367-385`), laid out as the compiler's
+/// `lower::emit_mcast_request` lays them out: the far corner in the low half
+/// of the rectangle word and the near corner in the high
+/// (`NOC_MULTICAST_COORD`, `noc/noc_parameters.h:348-350`),
+/// `BRCST_PACKET | PATH_RESERVE | RESP_MARKED` and the dispatch multicast
+/// class on the static virtual channel (`NOC_DISPATCH_MULTICAST_WRITE_VC` = 5,
+/// `dataflow_api_common.h:64`). `BRCST_XY` stays zero — an x-major tree — since
 /// it picks the tree's shape, not its recipients, and ttsim refuses the bit.
+///
+/// `linked` carries tt-metal's payload→flag ordering: a linked write joins the
+/// multicast sequence and an unlinked write terminates it, completing in order
+/// at every destination of the same VC (`noc.h:23-29`,
+/// `mcast_pipe.inl:240-250,274-292`). The payload is written untagged and
+/// followed by the source-reuse fence in [`drain_writes`].
 #[inline(never)]
-fn mcast(src: u32, dst: u32, len: u32, rect: u32, me_hi: u32) {
+fn mcast(src: u32, dst: u32, len: u32, rect: u32, me_hi: u32, linked: bool) {
     use niu::initiator::*;
-    /// `CMD_WR | RESP_MARKED | BRCST_PACKET | VC_STATIC | PATH_RESERVE |
-    /// STATIC_VC(4)`.
-    const CTRL_WORD: u32 = 2 | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 15);
+    /// `CMD_WR | RESP_MARKED | BRCST_PACKET | (linked) | VC_STATIC |
+    /// PATH_RESERVE | STATIC_VC(5)`.
+    let ctrl_word: u32 =
+        2 | (1 << 4) | (1 << 5) | if linked { 1 << 6 } else { 0 } | (1 << 7) | (1 << 8) | (5 << 13);
     // SAFETY: initiator 0's registers; the command is not touched while its
     // `CMD_CTRL` low bit reads 1 (`MemoryMap.md`).
     unsafe {
@@ -331,15 +347,36 @@ fn mcast(src: u32, dst: u32, len: u32, rect: u32, me_hi: u32) {
         write_volatile(nreg(RET_ADDR_LO), dst);
         write_volatile(nreg(RET_ADDR_MID), 0);
         write_volatile(nreg(RET_ADDR_HI), rect);
-        write_volatile(nreg(PACKET_TAG), (TXN_IMAGES_MCAST.index() as u32) << 10);
+        write_volatile(nreg(PACKET_TAG), 0);
         // `noc.c:238-241`: exclude mask zeroed before every multicast.
         write_volatile(nreg(BRCST_EXCLUDE), 0);
-        write_volatile(nreg(CTRL), CTRL_WORD);
+        write_volatile(nreg(CTRL), ctrl_word);
         write_volatile(nreg(AT_LEN_BE), len);
         write_volatile(nreg(AT_DATA), 0);
         write_volatile(nreg(CMD_CTRL), 1);
         // `Counters.md:42-43`: a later counter read must not overtake the issue.
         let _ = read_volatile(nreg(CMD_CTRL));
+    }
+}
+
+/// Wait until every untagged write issued by this core has left the NIU (its
+/// L1 source has been read). This is tt-metal's `wait_write_sources_read`
+/// (`pipe_common.hpp:21-31`): on Blackhole `async_writes_flushed<TXN_ID>({trid
+/// = 0})` polls `NIU_MST_WRITE_REQS_OUTGOING_ID(0) == 0`
+/// (`noc_nonblocking_api.h:754`), read after `CMD_CTRL` so the counter read
+/// cannot overtake the issue (`Counters.md:42-43`). It is not the write-ack
+/// drain: leaving the NIU says nothing about the destination answering.
+fn drain_writes() {
+    let outgoing = niu::write_reqs_outgoing(TXN_UNTAGGED);
+    loop {
+        // SAFETY: read-only NIU registers of this core's NIU #0.
+        unsafe {
+            let _ = read_volatile(nreg(niu::initiator::CMD_CTRL));
+            if read_volatile(nreg(outgoing)) == 0 {
+                break;
+            }
+        }
+        publish();
     }
 }
 
@@ -407,7 +444,7 @@ pub fn replicate_images(mb: Mailbox) {
                 }
                 target = target.wrapping_add(1);
             } else {
-                mcast(at, at, len, rect, me_hi);
+                mcast(at, at, len, rect, me_hi, false);
                 target = target.wrapping_add(dests);
             }
         }
@@ -913,11 +950,13 @@ pub fn run_setup(mb: Mailbox, generation: u32) {
 /// worker's own coordinate word patched in, then its generation.
 ///
 /// Returns how many workers were started, which is what [`join_workers`] waits
-/// for. The blocks are written before any generation is, and each pass is
-/// drained, so no worker can read a half-written block: the generation is the
-/// word that lets a worker read its arguments. `slot` is the ring slot the
-/// blocks belong to, which each worker's B needs to point its own roles at the
-/// same arrays; [`RING_NONE`] when the module has no ring.
+/// for. Each rectangle sends its argument payload as a linked multicast and
+/// its generation as the unlinked terminator on the same rectangle and VC, so
+/// no worker can read a half-written block: the generation is the word that
+/// lets a worker read its arguments. The source-read fence follows all
+/// rectangles. `slot` is the ring slot the blocks belong to, which each
+/// worker's B needs to point its own roles at the same arrays; [`RING_NONE`]
+/// when the module has no ring.
 /// Columns in the coordinate map (`crate::mir::COORD_COLUMNS`).
 const MAP_COLUMNS: u32 = 16;
 /// The largest grid on Blackhole is 12x10; one slot of headroom.
@@ -936,22 +975,44 @@ const MAX_TILES: usize = 121;
 struct Runs {
     rect: [u32; MAX_TILES],
     count: usize,
+    /// The root's packed NoC coordinate (`x | y << 6`), the multicast source:
+    /// a rectangle that contains it delivers to one tile fewer than its area.
+    source: u32,
 }
 
 impl Runs {
     fn tiles(&self, index: usize) -> u32 {
         let rect = self.rect[index];
-        ((rect & 0x3F) - ((rect >> 12) & 0x3F)) + 1
+        // Far corner in the low bits, near corner in the high bits.
+        let x_far = rect & 0x3F;
+        let y_far = (rect >> 6) & 0x3F;
+        let x_near = (rect >> 12) & 0x3F;
+        let y_near = (rect >> 18) & 0x3F;
+        if x_far < x_near || y_far < y_near {
+            return 0;
+        }
+        let area = (x_far - x_near + 1) * (y_far - y_near + 1);
+        let sx = self.source & 0x3F;
+        let sy = (self.source >> 6) & 0x3F;
+        let inside = sx >= x_near && sx <= x_far && sy >= y_near && sy <= y_far;
+        area - u32::from(inside)
     }
 }
 
-/// Derive the launch's runs from the module's coordinate map. The map is a
-/// permutation, so a logical row is not necessarily a physical row: the
-/// endpoints are sorted (by the packed `x | y << 6`) and adjacent ones merged,
-/// which makes the split independent of how the chip was mapped. The root
-/// (logical `(0,0)`, this tile) is skipped.
+/// Derive the launch's runs from the module's coordinate map. A harvested chip
+/// can leave holes in the physical column list (the twelve active columns are
+/// two contiguous runs, `1..7` and `10..14`), so a physical row splits into
+/// more than one contiguous x span. The fast path recognises a row-major map:
+/// every logical row is one physical row with the same ascending list of
+/// physical x coordinates. It splits that list into spans and merges
+/// consecutive physical rows per span, giving one multicast a rectangle (two
+/// for the twelve-column chip) without sorting the grid's 120 coordinates.
+/// Any other map permutation falls back to sorting the packed coordinates
+/// (`x | y << 6`) and merging equal x spans over consecutive physical rows.
+/// Rectangles include the source; [`Runs::tiles`] subtracts it, and a
+/// multicast excludes it without `NOC_CMD_BRCST_SRC_INCLUDE`.
 fn grid_runs(mb: Mailbox, grid_x: u32, grid_y: u32) -> Runs {
-    let mut runs = Runs { rect: [0; MAX_TILES], count: 0 };
+    let mut runs = Runs { rect: [0; MAX_TILES], count: 0, source: 0 };
     let map = get(mb, COORDS);
     if map == 0 || grid_x == 0 || grid_y == 0 {
         fail_in(mb, code::MAP_PASS);
@@ -960,23 +1021,158 @@ fn grid_runs(mb: Mailbox, grid_x: u32, grid_y: u32) -> Runs {
     if count > MAX_TILES as u32 {
         fail_in(mb, code::MAP_PASS);
     }
+    // SAFETY: one word of the map this module loaded into its own L1.
+    let at = |x: u32, y: u32| unsafe { l1_read32(u64::from(map) + 4 * u64::from(y * MAP_COLUMNS + x)) };
+    let source = at(0, 0);
+    if source == 0 {
+        fail_in(mb, code::MAP_TILE);
+    }
+    runs.source = source;
+    // Fast path: a row-major logical map with one physical row per logical
+    // row and the same ascending physical x list on every row.
+    let mut xs = [0u32; 16];
+    let mut row_y = [0u32; 10];
+    let mut ok = grid_x <= 16 && grid_y <= 10;
+    if ok {
+        let py0 = (source >> 6) & 0x3F;
+        xs[0] = source & 0x3F;
+        let mut x = 1u32;
+        while ok && x < grid_x {
+            let p = at(x, 0);
+            if p == 0 {
+                fail_in(mb, code::MAP_TILE);
+            }
+            if ((p >> 6) & 0x3F) != py0 {
+                ok = false;
+            }
+            let px = p & 0x3F;
+            if x > 0 && px <= xs[(x - 1) as usize] {
+                ok = false;
+            }
+            xs[x as usize] = px;
+            x += 1;
+        }
+        if ok {
+            // Insertion sort the first row's x values into ascending order;
+            // real maps are already ordered, but this keeps any row ordering
+            // independent of how the columns were translated.
+            for i in 1..grid_x as usize {
+                let value = xs[i];
+                let mut j = i;
+                while j > 0 && xs[j - 1] > value {
+                    xs[j] = xs[j - 1];
+                    j -= 1;
+                }
+                xs[j] = value;
+            }
+            for i in 1..grid_x as usize {
+                if xs[i] == xs[i - 1] {
+                    ok = false;
+                }
+            }
+        }
+        let mut y = 0u32;
+        while ok && y < grid_y {
+            let p0 = at(0, y);
+            if p0 == 0 {
+                fail_in(mb, code::MAP_TILE);
+            }
+            let py = (p0 >> 6) & 0x3F;
+            row_y[y as usize] = py;
+            let mut x = 0u32;
+            while ok && x < grid_x {
+                let p = at(x, y);
+                if p == 0 {
+                    fail_in(mb, code::MAP_TILE);
+                }
+                if ((p >> 6) & 0x3F) != py || (p & 0x3F) != xs[x as usize] {
+                    ok = false;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    if ok {
+        // Contiguous x spans in the sorted x list.
+        let mut spans = [(0u32, 0u32); 8];
+        let mut nspans = 0usize;
+        let mut i = 0usize;
+        while i < grid_x as usize && ok {
+            let x0 = xs[i];
+            let mut x1 = x0;
+            while i + 1 < grid_x as usize && xs[i + 1] == x1 + 1 {
+                i += 1;
+                x1 = xs[i];
+            }
+            if nspans == spans.len() {
+                ok = false;
+            } else {
+                spans[nspans] = (x0, x1);
+                nspans += 1;
+            }
+            i += 1;
+        }
+        if ok {
+            // Physical rows in ascending order: insertion sort (at most ten).
+            let n = grid_y as usize;
+            for i in 1..n {
+                let value = row_y[i];
+                let mut j = i;
+                while j > 0 && row_y[j - 1] > value {
+                    row_y[j] = row_y[j - 1];
+                    j -= 1;
+                }
+                row_y[j] = value;
+            }
+            for i in 1..n {
+                if row_y[i] == row_y[i - 1] {
+                    ok = false;
+                }
+            }
+            if ok {
+                // One rectangle per span per run of consecutive physical rows.
+                let mut i = 0usize;
+                while i < n {
+                    let y0 = row_y[i];
+                    let mut y1 = y0;
+                    let mut j = i + 1;
+                    while j < n && row_y[j] == y1 + 1 {
+                        y1 = row_y[j];
+                        j += 1;
+                    }
+                    for span in &spans[..nspans] {
+                        let (x0, x1) = *span;
+                        // tt-metal's NOC_MULTICAST_COORD: far corner low,
+                        // near corner high.
+                        runs.rect[runs.count] = (x1 | (y1 << 6)) | ((x0 | (y0 << 6)) << 12);
+                        runs.count += 1;
+                    }
+                    i = j;
+                }
+                return runs;
+            }
+        }
+    }
+    // Fallback: arbitrary map permutation; sort all coordinates by the packed
+    // `x | y << 6`, merge adjacent x in each physical row, then merge equal
+    // spans across consecutive physical rows.
     let mut tiles = [0u32; MAX_TILES];
     let mut n = 0usize;
-    for y in 0..grid_y {
-        for x in 0..grid_x {
-            if x == 0 && y == 0 {
-                continue;
-            }
-            // SAFETY: one word of the map this module loaded into its own L1.
-            let packed = unsafe { l1_read32(u64::from(map) + 4 * u64::from(y * MAP_COLUMNS + x)) };
+    let mut y = 0u32;
+    while y < grid_y {
+        let mut x = 0u32;
+        while x < grid_x {
+            let packed = at(x, y);
             if packed == 0 {
                 fail_in(mb, code::MAP_TILE);
             }
             tiles[n] = packed;
             n += 1;
+            x += 1;
         }
+        y += 1;
     }
-    // Insertion sort by the packed coordinate: rows in order, then x.
     for i in 1..n {
         let value = tiles[i];
         let mut j = i;
@@ -994,44 +1190,69 @@ fn grid_runs(mb: Mailbox, grid_x: u32, grid_y: u32) -> Runs {
             j += 1;
         }
         let x1 = tiles[j - 1] & 0x3F;
+        // One row's run, y0 == y1.
         runs.rect[runs.count] = x1 | (y0 << 6) | (x0 << 12) | (y0 << 18);
         runs.count += 1;
         i = j;
     }
+    let row_runs = runs.count;
+    let mut merged = [0u32; MAX_TILES];
+    let mut used = [false; MAX_TILES];
+    let mut count = 0usize;
+    for i in 0..row_runs {
+        if used[i] {
+            continue;
+        }
+        let r = runs.rect[i];
+        let (x0, x1) = ((r >> 12) & 0x3F, r & 0x3F);
+        let y0 = (r >> 6) & 0x3F;
+        let mut y1 = y0;
+        used[i] = true;
+        loop {
+            let mut next = None;
+            let mut j = i + 1;
+            while j < row_runs {
+                if !used[j] {
+                    let rj = runs.rect[j];
+                    if (rj >> 12) & 0x3F == x0 && rj & 0x3F == x1 && (rj >> 6) & 0x3F == y1 + 1 {
+                        next = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            match next {
+                Some(j) => {
+                    used[j] = true;
+                    y1 += 1;
+                }
+                None => break,
+            }
+        }
+        merged[count] = (x1 | (y1 << 6)) | ((x0 | (y0 << 6)) << 12);
+        count += 1;
+    }
+    runs.rect[..count].copy_from_slice(&merged[..count]);
+    runs.count = count;
     runs
 }
 
-/// One fan-out pass: write `len` bytes from `src` in this tile's L1 to `src`
-/// on every tile of the launch's grid. The pass returns only after every write
-/// has been acknowledged, so the pass that follows cannot outrun the bytes it
-/// reads.
-fn fan_pass(mb: Mailbox, src: u32, dst: u32, len: u32, runs: &Runs, fail: u32) {
-    let me = crate::noc::me(Niu::Noc0);
-    let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
-    let mut target = wr_acks();
-    for index in 0..runs.count {
-        let rect = runs.rect[index];
-        let tiles = runs.tiles(index);
-        if tiles == 0 {
-            fail_in(mb, fail);
-        }
-        if tiles == 1 {
-            let x = ((rect >> 12) & 0x3F) as u8;
-            let y = ((rect >> 18) & 0x3F) as u8;
-            if noc::issue(Niu::Noc0, &Command::Write { from_local: src, to: Endpoint { x, y, addr: dst }, len }, me, TXN_IMAGES).is_err() {
-                fail_in(mb, fail);
-            }
-        } else {
-            mcast(src, dst, len, rect, me_hi);
-        }
-        target = target.wrapping_add(tiles);
+/// Issue one rectangle's fan-out: the argument payload as a linked multicast,
+/// then the generation as its unlinked terminator on the same rectangle and
+/// VC. That is tt-metal's payload→flag pair in `SenderPipeImpl::send_rectangle_`
+/// (`ttnn/cpp/ttnn/kernel_lib/mcast/kernel/pipes/mcast_pipe.inl:117-140`): the
+/// linked request joins a VC sequence and the unlinked request ends it in
+/// order at every receiver, so each worker sees its arguments before the
+/// generation that releases it. The pair is per rectangle because a linked
+/// transaction requires every request to name the same destination rectangle
+/// (`NoC/MemoryMap.md`, `NOC_CMD_VC_LINKED`). No pass waits for per-recipient
+/// write acknowledgements; [`drain_writes`] after the rectangles is the
+/// source-read fence (`pipe_common.hpp:21-31`).
+fn fan_rect(args: Option<(u32, u32, u32)>, generation: u32, rect: u32, me_hi: u32) {
+    if let Some((src, dst, len)) = args {
+        mcast(src, dst, len, rect, me_hi, true);
     }
-    loop {
-        publish();
-        if wr_acks() == target {
-            break;
-        }
-    }
+    mcast(generation, generation, 4, rect, me_hi, false);
 }
 
 /// Every B patches this tile's packed NoC coordinate into its own argument
@@ -1082,17 +1303,22 @@ pub fn adopt_record_tag(mb: Mailbox) {
 /// Fan this launch out to the tiles of its grid: the argument blocks, then the
 /// generation. The grid is in the launch record
 /// (`{kernel address, grid, args}`); the worker tiles are derived on this core
-/// from the module's coordinate map. Every pass is drained before the next, so
-/// the generation is the word that lets a worker read its arguments.
+/// from the module's coordinate map. Each rectangle sends its argument
+/// multicast linked and its generation multicast as the unlinked terminator on
+/// the same rectangle and VC, then the NIU source-read fence follows all
+/// rectangles, so every worker sees its arguments before its generation
+/// without waiting per-recipient write acks (tt-metal's `mcast_pipe.inl`
+/// payload/flag ordering and `wait_write_sources_read`).
 ///
 /// Returns how many workers were started, which is what [`join_workers`] waits
-/// for. A one-tile grid starts nobody: this core is the kernel.
-pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
+/// for, and the completion register's count at fan-out. A one-tile grid starts
+/// nobody: this core is the kernel.
+pub fn fan_out(mb: Mailbox, slot: u32) -> (u32, u32) {
     // Only the dispatcher starts the grid. A worker's descriptor names the same
     // device-wide ring and it can name the slot the fan-out gave it, so the
     // ring's presence is not the test; being somebody's worker is.
     if slot == RING_NONE || is_worker(mb) || !ring_active(mb) {
-        return 0;
+        return (0, completion_capture());
     }
     let record = slot_header_at(mb, slot);
     // SAFETY: the launch record's grid words, inside this tile's kernel
@@ -1104,7 +1330,7 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     let runs = grid_runs(mb, grid_x, grid_y);
     if runs.count == 0 {
         // A one-tile grid starts nobody, so every pass would be an empty drain.
-        return 0;
+        return (0, completion_capture());
     }
     let args_words = get(mb, ARGS_WORDS);
     let writer_offset = get(mb, WRITER_OFFSET);
@@ -1123,38 +1349,97 @@ pub fn fan_out(mb: Mailbox, slot: u32) -> u32 {
     // (slot 0's reader array); the dispatcher reads its own slot. The block
     // carries the record tag in its head, so no separate tag pass is needed.
     let worker_at = slot_at(mb, 0);
-    // This launch's counter starts empty: anything an earlier launch's workers
-    // reported is cleared here, before this fan-out can start one.
-    put(mb, DONE_AT, 0);
-    publish();
-    if args_words != 0 {
-        for block_index in 0..get(mb, BLOCKS) {
-            let offset = if block_index == 0 { 0 } else { writer_offset };
-            fan_pass(mb, args_at.wrapping_add(offset), worker_at.wrapping_add(offset), 4 * args_words, &runs, code::FANOUT_BLOCK);
+    // The completion register's count at launch start: the workers' reports
+    // add to it, so join_workers compares against this base. No worker of this
+    // launch can have reported before the generation below is posted, and
+    // every report of the previous launch landed before its join returned.
+    let base = completion_capture();
+    let args = if args_words != 0 {
+        let blocks = get(mb, BLOCKS);
+        // The two argument blocks are contiguous in the record: the writer's
+        // array sits `writer_offset` bytes from the reader's (the argument
+        // width rounded to 16) and `ring_record_bytes` reserves both arrays,
+        // so one span carries both and ends before the generation word. The
+        // bytes between the arrays are the slot's stale padding; no worker
+        // reads them.
+        if blocks > 2 {
+            fail_in(mb, code::FANOUT_ARGS);
         }
-    }
+        let len = if blocks == 2 { writer_offset + 4 * args_words } else { 4 * args_words };
+        Some((args_at, worker_at, len))
+    } else {
+        None
+    };
     // The generation each worker is to see is the one this launch put in this
     // tile's own mailbox; an L1 copy's two addresses must be congruent mod 16.
     let generation = Mailbox::b().generation() as u32;
-    fan_pass(mb, generation, generation, 4, &runs, code::FANOUT_GENERATION);
-    grid_x.wrapping_mul(grid_y).wrapping_sub(1)
+    let me = crate::noc::me(Niu::Noc0);
+    let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
+    let mut issued = false;
+    for index in 0..runs.count {
+        if runs.tiles(index) == 0 {
+            continue;
+        }
+        fan_rect(args, generation, runs.rect[index], me_hi);
+        issued = true;
+    }
+    if issued {
+        // tt-metal's source-read fence after the sends (`SenderPipeImpl::fence_`,
+        // `mcast_pipe.inl:337-350`): the argument and generation L1 sources
+        // have left the NIU before this tile can reuse them.
+        drain_writes();
+    }
+    (grid_x.wrapping_mul(grid_y).wrapping_sub(1), base)
 }
 
-/// Wait until `target` workers have reported this launch complete.
-///
-/// A worker that panics never reports, so this waits until the host gives up
-/// rather than failing at once with the panic: the host's timeout is the error
-/// a repeat launch reports for a panicked tile. The host path does better (it
-/// polls every tile's status), which is the cost of the tiles not being read
-/// over PCIe.
-pub fn join_workers(mb: Mailbox, target: u32) {
+/// The NoC overlay stream register tt-metal uses as the worker completion
+/// counter on Blackhole (`DISPATCH_MESSAGE_ADDR`,
+/// `tt_metal/jit_build/jit_device_config.cpp:135`; stream 48 is the WORKER
+/// dispatch core's, register 270 =
+/// `STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_UPDATE_REG_INDEX`,
+/// `noc_overlay_parameters.h`), at the overlay's fixed base `0xFFB40000`.
+/// A worker's report is a posted inline-DW write of `1 <<
+/// REMOTE_DEST_BUF_WORDS_FREE_INC` (bit 6), which adds one to the register
+/// (`notify_dispatch_core_done`, `tt_metal/hw/inc/internal/firmware_common.h:257`).
+const COMPLETION_STREAM: u32 = 48;
+const COMPLETION_WRITE_OFF: u64 = 270 * 4;
+/// The same stream's readable space-available register (index 297, offset
+/// `0x4A4`): the dispatcher polls this one (`wait_worker_completion`,
+/// `tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:1078`). The register is
+/// `MEM_WORD_ADDR_WIDTH` = 17 bits wide and wraps; the delta is masked to that
+/// width, which is the exact count while a launch has fewer than 2^17 reports
+/// (a grid has at most 120 tiles).
+const COMPLETION_READ_OFF: u64 = 297 * 4;
+const COMPLETION_MASK: u32 = 0x1_FFFF;
+const COMPLETION_INC: u32 = 1 << 6;
+
+/// The completion register's count now.
+fn completion_count() -> u32 {
+    let at = 0xFFB4_0000 + u64::from(COMPLETION_STREAM) * 0x1000 + COMPLETION_READ_OFF;
+    // SAFETY: read-only MMIO register in this tile's overlay aperture.
+    unsafe { read_volatile(at as *const u32) }
+}
+
+/// The count at fan-out: the base [`join_workers`] measures against, so the
+/// register need never be reset and a launch's count is exact across wraps.
+fn completion_capture() -> u32 {
+    completion_count()
+}
+
+/// Wait until `target` workers have reported this launch complete. Workers
+/// each post one inline write that increments the overlay stream register;
+/// the dispatcher polls its own register (`wait_worker_completion`,
+/// `tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:1078`).
+pub fn join_workers(target: u32, base: u32) {
     if target == 0 {
         return;
     }
+    // The completion register is MMIO, not L1: `read_volatile` is the read
+    // `wait_worker_completion` makes (`cq_dispatch.cpp:1078`) and needs no
+    // fence, since no store precedes it and the branch consumes its result.
     loop {
-        publish();
-        if get(mb, DONE_AT) >= target {
-            return;
+        if completion_count().wrapping_sub(base) & COMPLETION_MASK >= target {
+            break;
         }
     }
 }
@@ -1162,6 +1447,11 @@ pub fn join_workers(mb: Mailbox, target: u32) {
 /// Tell the dispatcher this tile has finished. A no-op on the dispatcher
 /// itself and on a launch the host started here directly, which is exactly what
 /// a zero [`DISPATCHER`] field says.
+///
+/// This is tt-metal's `notify_dispatch_core_done`
+/// (`tt_metal/hw/inc/internal/firmware_common.h:257`): a posted inline
+/// double-word write (`NOC_CMD_WR_INLINE`, no response mark) to the
+/// dispatcher's completion register with `1 << 6` as the data.
 pub fn report(mb: Mailbox) {
     let dispatcher = get(mb, DISPATCHER);
     if dispatcher == 0 {
@@ -1169,8 +1459,27 @@ pub fn report(mb: Mailbox) {
     }
     let (x, y) = endpoint(dispatcher);
     let me = crate::noc::me(Niu::Noc0);
-    // One atomic increment of the dispatcher's counter: the counter is in the
-    // dispatcher's L1, at the same offset in every tile's dump block.
-    let _ = noc::issue(Niu::Noc0, &Command::AtomicIncrement { to: Endpoint { x, y, addr: at(mb, DONE_AT) }, value: 1, ret_local: at(mb, RET_AT) }, me, TXN);
-    noc::wait(TXN);
+    let me_hi = u32::from(me.0) | (u32::from(me.1) << 6);
+    let targ_hi = u32::from(x) | (u32::from(y) << 6);
+    let write_reg = 0xFFB4_0000 + u64::from(COMPLETION_STREAM) * 0x1000 + COMPLETION_WRITE_OFF;
+    use niu::initiator::*;
+    // SAFETY: initiator 0's registers on this tile's NIU; the command is not
+    // touched while its `CMD_CTRL` low bit reads 1 (`MemoryMap.md`).
+    unsafe {
+        while read_volatile(nreg(CMD_CTRL)) & 1 != 0 {}
+        write_volatile(nreg(TARG_ADDR_LO), write_reg as u32);
+        write_volatile(nreg(TARG_ADDR_MID), 0);
+        write_volatile(nreg(TARG_ADDR_HI), targ_hi);
+        write_volatile(nreg(RET_ADDR_LO), 0);
+        write_volatile(nreg(RET_ADDR_MID), 0);
+        write_volatile(nreg(RET_ADDR_HI), me_hi);
+        write_volatile(nreg(PACKET_TAG), 0);
+        // `NOC_CMD_WR | NOC_CMD_WR_INLINE | NOC_CMD_VC_STATIC | STATIC_VC(1)`,
+        // posted: no `RESP_MARKED`.
+        write_volatile(nreg(CTRL), 2 | 8 | (1 << 7) | (1 << 13));
+        write_volatile(nreg(AT_LEN_BE), 0xF);
+        write_volatile(nreg(AT_DATA), COMPLETION_INC);
+        write_volatile(nreg(CMD_CTRL), 1);
+        let _ = read_volatile(nreg(CMD_CTRL));
+    }
 }

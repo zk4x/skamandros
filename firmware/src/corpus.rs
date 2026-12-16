@@ -93,6 +93,13 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
     let mut slot = crate::dispatch::RING_NONE;
     loop {
         if generation != 0 {
+            // The dispatch phases below are marked on the timestamper when the
+            // host asked for a trace: the role START/RETIRED pair brackets only
+            // the roles' own programs, and the fan-out, the interface install,
+            // the setup and the join all run outside it. Without these marks a
+            // launch's wall time is unattributable between those phases.
+            let tracing = unsafe { l1_read32(mb.trace()) } != 0;
+            let phase_mark = |event: u32| trace(tracing, DISPATCH_SRC, event);
             // A launch starts with both NIUs' transaction counters at zero, so a
             // run that ended on an unanswered acknowledgement (`noc::reset`) does
             // not wedge this tile for the next one.
@@ -165,6 +172,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 }
             }
             let mut workers = 0u32;
+            let mut completion_base = 0u32;
             // Every cache is invalidated before any core is told to run, so the
             // programs the host has just placed are fetched, not old ones
             // (tt-metal's `run_triscs` follows the same mask store, `brisc.cc:591`
@@ -181,12 +189,18 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
                 // copy, so a launch does not carry it) and the semaphore setup,
                 // both before any subordinate starts.
                 crate::dispatch::phase(4);
-                workers = crate::dispatch::fan_out(mb, slot);
+                phase_mark(DISPATCH_PHASE_START);
+                let (count, base) = crate::dispatch::fan_out(mb, slot);
+                workers = count;
+                completion_base = base;
+                phase_mark(DISPATCH_PHASE_FANOUT);
                 crate::dispatch::phase(5);
                 crate::dispatch::install_iface(mb);
                 crate::dispatch::phase(6);
+                phase_mark(DISPATCH_PHASE_IFACE);
                 crate::dispatch::run_setup(mb, generation);
                 crate::dispatch::phase(7);
+                phase_mark(DISPATCH_PHASE_SETUP);
                 for (enable, subordinate) in SUBORDINATES {
                     if enables & enable != 0 {
                         // SAFETY: a fixed aligned mailbox word of another core
@@ -229,17 +243,21 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             }
             if dispatch {
                 crate::dispatch::phase(9);
+                phase_mark(DISPATCH_PHASE_RELEASED);
                 join(mb, generation, enables);
                 // The workers this launch started over the NoC, each of which
                 // reports one increment when its own join is done.
                 crate::dispatch::phase(10);
-                crate::dispatch::join_workers(mb, workers);
+                phase_mark(DISPATCH_PHASE_JOINED);
+                crate::dispatch::join_workers(workers, completion_base);
                 crate::dispatch::phase(11);
+                phase_mark(DISPATCH_PHASE_WORKERS);
             }
             // Tell the dispatcher this tile is done, if one is waiting. Before
-            // the ACK, not after: a report still in flight when the host sees
-            // the ACK would be an increment counted against the *next* launch,
-            // whose dispatcher resets the counter before it fans out.
+            // the ACK, not after: the next launch's fan-out captures the
+            // completion register's count, and a report that lands after that
+            // capture would be counted against the launch it does not belong
+            // to.
             crate::dispatch::report(mb);
             // SAFETY: fixed aligned mailbox words inside L1. The ACK is the
             // role's completion handshake: `run_setup` waits for T0's, and the
@@ -261,6 +279,7 @@ pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
             // read.
             if dispatch && !crate::dispatch::is_worker(mb) && crate::dispatch::ring_active(mb) {
                 crate::dispatch::write_done(mb, slot, generation);
+                phase_mark(DISPATCH_PHASE_DONE);
                 crate::dispatch::phase(12);
             }
         }
@@ -448,6 +467,22 @@ pub(crate) fn fail_in(mb: Mailbox, code: u32) -> ! {
     }
     fail(code)
 }
+
+/// The dispatcher's own phase marks, on a source of their own so the role
+/// spans (0..3) and the mover's list events (source 3) stay readable apart.
+/// The role START/RETIRED pair brackets only each role's program; everything
+/// between the host's generation and the role's first instruction -- the
+/// download, the fan-out, the interface install, the setup -- and everything
+/// after the last role retires -- the join and the done word -- is outside it.
+const DISPATCH_SRC: u32 = 5;
+const DISPATCH_PHASE_START: u32 = 1;
+const DISPATCH_PHASE_FANOUT: u32 = 2;
+const DISPATCH_PHASE_IFACE: u32 = 3;
+const DISPATCH_PHASE_SETUP: u32 = 4;
+const DISPATCH_PHASE_RELEASED: u32 = 5;
+const DISPATCH_PHASE_JOINED: u32 = 6;
+const DISPATCH_PHASE_WORKERS: u32 = 7;
+const DISPATCH_PHASE_DONE: u32 = 8;
 
 /// Record `event` through the tile's timestamper, if the host asked for it.
 ///
