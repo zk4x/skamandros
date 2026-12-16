@@ -14713,3 +14713,47 @@ reads both operands):
 **Rejected, do not retry:** depth-4 rings (15.0 TFLOP/s, §"bf8 reuse matmul
 in tt-metal block shape: 19.5"); per-tile vs block shape is recorded at
 §13866; block-MOP path is recorded as producing garbage on card (§13895).
+
+### bf8 matmul 22.5 TFLOP/s after LICM/IVSR hoist + dispatch round (2026-12-16)
+
+Card clean (`TT_HARDWARE=1 SKAM_BF8_HOT=20 cargo test --test bf8_matmul_tflops one_bf8_matmul_at_the_tt_metal_block_shape -- --nocapture`):
+**0.089 ms, 22.5 TFLOP/s sync and 0.090 ms async, worst |diff| 0**, up from
+15.6 TFLOP/s. Changes running: IVSR/scalar-chain/LICM site-geometry hoisting
+in `passes/licm.rs` + mechanical `site_addr`/`incr_word`/`expand_to` geometry
+staging in `lower.rs`; dispatch single completion stream 48 (`0xFFB70438` write /
+`0xFFB704A4` poll), merged arg multicast, single barrier, posted generation;
+host submit Arc slice/cache/grid-tile caching and env `SKAM_LOG_LAUNCH_TRAIL`
+OnceLock.
+
+Machine listing (`words_bf8`): reader static 879 -> 815, reader dynamic per
+outer iteration 1494 -> 1014 (-32%), geometry 238 lines hoisted out of loop.
+
+Trace (`SKAM_TRACE=1 SKAM_TIMELINE=0`, perturbed timing): fan-out still
+~18.8k ticks (merged args + one 119-ack drain), join ~18-20k ticks with
+posted stream reports spread across the window, roles ~60k ticks. Next
+dispatch task: match tt-metal `GoSignalGenerator` flush/no-per-recipient-ack
+and `wait_worker_completion`/worker skew. Next roles task: remaining reader
+per-block cost from qwen4 analysis — 396 li/sw pairs, 142 addi (72 are
+cmd-buf ±1024 bias), 138 lw (per-request ARG_BANKS/core_info reloads), 24 div
+(12 page/banks runtime divisor + 12 dead units-divide); unpack has four
+11-instruction cb-base chains per inner iteration; empty loop shells. Bug
+found in lower.rs: zero-register branch guard `Bne {a:0,b:0}` encodes
+`bne x0,x0` never taken so the units==1 fast path always runs its divide.
+
+### bf8 matmul 25.3 TFLOP/s after dispatch fence/fanout + host poll + LICM CSE (2026-12-16)
+
+Card clean (`TT_HARDWARE=1 SKAM_BF8_HOT=20 ... one_bf8_matmul_at_the_tt_metal_block_shape`):
+**0.079 ms, 25.3 TFLOP/s sync, 0.080 ms async, worst |diff| 0** (from 22.5).
+Changes: dispatch linked dispatch-VC payload → unlinked generation terminator with
+source-read fence instead of write-ack drain; grid_runs splits harvested physical
+x into 2 rectangles (7x10 + 5x10) instead of 20 runs; host await polls done word
+~1x/iter with status/lost-done every 16 polls, Arc slice/grid-tile caches, fewer
+per-launch env/device-lock/alloc costs; LICM pass structured liveness + invariant
+expression CSE/hoist (reader A0@32 hoisted; unpack cb bases; pack CSE 558->...;
+listing total 1809->1760, dynamic 21292->20457).
+
+Trace (`SKAM_TRACE=1 SKAM_TIMELINE=0`, perturbed): fan-out ~6.0k ticks (down from
+18.8k), roles still ~60k ticks, join ~18-20k ticks (119 completion reports still
+spread across window), host ~16us outside trace. Still 4x from 100 TFLOP/s:
+roles must fall ~5x, join/fanout ~20x, host ~2x. Next: pass-level peepholes and
+invariant hoists (cmd-buf bias, reader address/bank chains, empty loops, constants).
