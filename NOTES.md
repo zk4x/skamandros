@@ -14811,3 +14811,27 @@ Open correctness anomaly from ttsim audit (separate task, not folded in):
 Proposed fix to validate separately: fence the destination-target write before
 the next tile reprograms it (`STALLWAIT STALL_CFG, MATRIX` or the matrix-busy
 stallwait in the encoding path).
+
+### bf8 reader peephole pass reverted: -13% reader dynamic instr, card 27.1 -> 25.9 TFLOP/s (2026-12-16)
+
+A new reader-only `peephole` pass (constant/copy propagation, dead-write
+removal, 12-bit `Li`->`Addi x0`, raw Bne target remap) cut reader static words
+1118 -> 970 and traced reader dynamic instructions 20693 -> 18045 (-13%,
+~213 instr/block), but clean card regressed from 0.074 ms/27.1 TFLOP/s to
+0.078 ms/25.9 TFLOP/s (two runs, worst |diff| 0), and traced tile SETUP stayed
+~57.5-60.1k ticks. Reverted: pass-only instruction cuts are not the lever on
+the reader path; clock-level stall attribution is still missing.
+
+Reader instruction-count plateau and design conflicts found by this round:
+- after copy body still ~711 instr/block (A 262 + B 449) plus expand ~300;
+  tt-metal reader is ~225 instr/block.
+- remaining repeated `Li` constants cannot be pinned across hot loops with
+  existing GPRs (only reserved ra/gp/tp free by liveness).
+- remaining `Li`+Sll/Srl/And peepholes need machine immediate Op/encoders not
+  in the MirOp set (design is owner's).
+- `interleaved_address` uses `Op::Bne {a: ZERO, b: ZERO}` as an unconditional
+  skip; `bne x0,x0` is never taken so the units==1 fast path always runs the
+  slow divide. Fixing needs a real unconditional branch/Jal or a lowering guard
+  change (design decision).
+- per-request div elimination in `RequestPlan` is a lowering-plan redesign
+  (owner conflict with lowering-naive/pass-optimization rule).
