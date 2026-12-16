@@ -14628,3 +14628,88 @@ the role spans"; it is now attributed. The roles themselves are the other
 50 us and are unchanged (reader/math/unpack ~4100 cycles an outer trip, pack
 ~188), so both fixes are launch-protocol, not kernel-body.
 
+
+## bf8 matmul cost model: role time is reader instruction count, dispatch is ack drain + L1 atomics (2026-12-16)
+
+Recorded so this analysis is not repeated: the numbers below are the complete
+diagnosis of the 15 TFLOP/s bf8 block matmul (0.133 ms hot, 2.013 GFLOP per
+launch; 100 TFLOP/s needs < 20.1 us = < 27k ticks at the measured 1350 MHz).
+Start from these, not from a fresh timeline.
+
+**Launch breakdown (`SKAM_TRACE=1`, tile (1,2) = logical (0,0), 12x10 grid).**
+Clean launch: fan_out 24.2k ticks (17.9 us), install_iface+setup 1.4k, own
+program roles 68.5k ticks (50.7 us), join 5.5k, join_workers 18.3k ticks
+(13.6 us), done 73; total ~118k ticks. Roles are reader-bound and all five
+roles run in lockstep with it (unpack/math/pack spans equal reader's).
+
+**fan_out is ack drain, not issue.** `firmware/src/dispatch.rs:fan_out` runs
+three `fan_pass`es (arg block 0, arg block 1, generation), each drained to
+`wr_acks() == 119` before the next. Each pass waits 119 write-acks at ~67
+cycles/ack (one multicast per row of consecutive physical cores from
+`grid_runs`). tt-metal's dispatch issues one write-barrier before the go mcast
+(`tt_metal/impl/program/dispatch.cpp` GoSignalGenerator: `add_dispatch_wait`
+then `add_dispatch_go_signal_mcast`) and does not drain a per-recipient ack
+per argument block.
+
+**join_workers is 119 serialized L1 atomics.** `report` issues
+`Command::AtomicIncrement` into one `DONE_AT` word in the dispatcher's L1 and
+waits the response; the dispatcher's L1 atomic unit serializes them at ~154
+cycles each. tt-metal on Blackhole signals completion with
+`notify_dispatch_core_done` (`tt_metal/hw/inc/internal/firmware_common.h:257`):
+a **posted inline-DW write** (`NOC_CMD_WR_INLINE`, no RESP_MARKED, VC static,
+AT_DATA = `1 << 6` = 0x40, AT_LEN_BE = 0xF, TARG coords = dispatcher) to the
+dispatcher's NoC overlay stream register `DISPATCH_MESSAGE_ADDR`:
+`0xFFB40000 + 48 * 0x1000 + 270 * 4 = 0xFFB70438` (stream 48 = WORKER dispatch
+core workaround in `tt_metal/jit_build/jit_device_config.cpp:135`;
+`REMOTE_DEST_BUF_SPACE_AVAILABLE_UPDATE_REG_INDEX = 270` and
+`REMOTE_DEST_BUF_WORDS_FREE_INC = 6` in
+`tt_metal/hw/inc/internal/tt-1xx/blackhole/noc/noc_overlay_parameters.h`).
+The dispatcher polls its own `0xFFB70438` (`wait_worker_completion`,
+`cq_dispatch.cpp:1078`). ttsim models remote overlay writes and this register
+(`~/Dev/cpp/ttsim/src/tile.cpp:1815`, `NOC_OVERLAY_STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_UPDATE`:
+adds `data >> 6`). Our firmware's raw NIU register path can emit the same
+inline write through `noc::issue_on` with a register list.
+
+**Reader = 16 blocks x ~4100 cycles, ~1480 dynamic instructions/block at ~2.8
+CPI.** Static loop body in `MachineListing` reader #1..#820, verified against
+`SKAM_DEBUG=5` encoded source tags. Per block on the leader (logical (0,0)
+reads both operands):
+- 12 DRAM page reads (4 A + 8 B), each ~71 instructions (#22..#92): the
+  `page_id / banks` `div` (`interleaved_address`, lower.rs:8156); per-request
+  `lw ARG_BANKS` (32(x10)); `LoadCoord`/core_info coordinate word computation
+  per request; NIU bias via two `addi 1024` and two `addi -1024` per request
+  (`add_imm`, lower.rs cmd_buf_bias); `li`+`sw` pairs for constant registers;
+  per-request `emu` command-buffer poll. tt-metal `noc_async_read_page` over
+  `TensorAccessor` (tensor_accessor.h) / `InterleavedAddrGen`
+  (dataflow_api_addrgen.h:20 `udivsi3_const_divisor<NUM_DRAM_BANKS>` magic
+  multiply, no `div`) is ~25-30 instructions with fields loaded once.
+- 2 `expand` executions (A then B), each ~300 instructions in the loop body
+  (`lower.rs:expand_to`, emitted at reader #95..#400 and the B copy): every
+  block recomputes leader/receiver classification, span bounds, leader pick,
+  remote count, credit bounds, packed corners, rectangle word and the 4-word
+  site handshake from the L1 `MCAST_SITES` block, then sender or receiver
+  branch. tt-metal sender (`reader_bmm_tile_layout_in0_sender_in1_sender.cpp`):
+  wait sender semaphore == num_dests, set 0, build mcast data addr, write
+  multicast, `noc_async_writes_flushed`, mcast flag = ~20 instructions over
+  args loaded once; receiver (`..._in0_sender_in1_receiver.cpp`): set flag
+  invalid, atomic inc sender sem, wait flag, push = 4 instructions.
+
+**Fix plan (next session starts here, no re-analysis):**
+1. `lower.rs` reader: make the address sequence tt-metal's (magic-mul bank
+   for the known bank count, hoist page/unit/coord/banks loads into the
+   copy plan, one bias add per request not per field); lower `expand_to` so
+   all loop-invariant geometry/classification/rectangle/corners/trip math is
+   outside the loop (or in the plan) and the per-block body is tt-metal's
+   short sender/receiver sequence with precomputed site addresses (reuse the
+   existing `MCAST_SITES` fields as precomputed once).
+2. `dispatch.rs`: `report` -> posted inline write to 0xFFB70438, dispatcher
+   `join_workers` polls its own 0xFFB70438; `fan_out` issues both arg-block
+   passes without an intermediate drain and drains once before the generation
+   pass (single write barrier like GoSignalGenerator), and/or merges the two
+   contiguous arg blocks into one mcast when record layout allows.
+3. Measure each change on the card with `SKAM_TRACE=1 SKAM_TIMELINE=0`
+   (and `SKAM_LAUNCH_TIMING=1` for the clock); target roles < ~1000 cycles
+   per block and dispatch fan_out+join < ~5k ticks to clear 100 TFLOP/s.
+**Rejected, do not retry:** depth-4 rings (15.0 TFLOP/s, §"bf8 reuse matmul
+in tt-metal block shape: 19.5"); per-tile vs block shape is recorded at
+§13866; block-MOP path is recorded as producing garbage on card (§13895).
