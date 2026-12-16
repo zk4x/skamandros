@@ -14520,3 +14520,111 @@ and it is not this slice's: this dispatch edited no source file, and the tree
 carries the main agent's uncommitted `deadlock.rs`/`licm.rs`/`lower.rs` edits
 (`git status` names exactly those three plus this entry) — the licm scalar
 hoist is the shape of change that moves a gather value. Reported, not chased.
+
+### Quasar census grouping 2026-12-16: no failure group has its fix in encode.rs — STOP (qwen4)
+
+Fresh full qsr e2e serial (`TT_METAL_SIMULATOR=$PWD/sims/quasar/libttsim_qsr.so
+cargo test --test e2e -- --test-threads=1`): **118 passed / 27 failed / 49
+ignored** — the settled baseline, name-for-name (diff of the failed-name lists
+against the settled 27 is empty). `a_gather_is_pure_data_movement` **passes**:
+the previous census's flip was transient-tree noise, as the dispatch said.
+
+**Grouping of the 27 by refusal text / seam** (each name verified by a named
+run with `SKAM_DEBUG=1` where the seam was not already recorded):
+
+| group | n | tests | seam | owner |
+|---|---|---|---|---|
+| bf8 Src | 2 | `a_bfp8_prefill_field_compiles_without_a_device`, `a_block_matmuls_bf8_two_by_four` | closed 2026-12-16 (no bf8 register format on Quasar) | — do not reopen |
+| striped page | 2 | `a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index`, `a_striped_page_straddling_two_gibibytes_reads_its_page` | closed 2026-12-16 (host-side `TT_ERROR_DRAM_FULL`, 2 GiB part) | — do not reopen |
+| whole-tile transposing unpack | 4 | `a_fused_matmul_transpose_bf16_is_attempted`, `a_fused_matmul_transpose_runs_on_the_simulator`, `an_f32_transpose_runs_on_the_simulator`, `the_recorded_fused_body_is_accepted_e2e` | "no Quasar lowering for a whole-tile transposing unpack" — waits on the main agent's `transpose_dst` lowering split | main agent |
+| `Trnspsrcb` | 2 | `a_loop_body_whose_last_op_is_a_store_lands_it`, `a_transposed_matmul_operand_accumulates_in_fp32` | "no Quasar lowering for Trnspsrcb" — STOPPED 2026-12-15 (entry above; Quasar has no TRNSPSRCB, `tt_llk_quasar/instructions/assembly.yaml:986-987`) | main agent (lowering) |
+| launch grid | 2 | `a_copy_index_page_stays_in_its_trip`, `a_tt_metal_mcast_kernel_matmuls_a_band` | `TT_ERROR_GRID: logical (8, 0) is outside the grid, which is 8 columns by 4 rows` — the glue probe's program text hardcodes BH's `grid 12,10` (`tests/e2e.rs:12649` `glue_probe_program`, `NX = 12`); mcast defaults `SKAM_NX=12 SKAM_NY=10` and with `SKAM_NX=8 SKAM_NY=4` the sim refuses `UnsupportedFunctionality: rocc_cmdbuf_transfer: local_addr=0x8c0000` | tests/ + sim |
+| program area | 1 | `a_row_run_moves_the_same_bytes_as_its_rows` | `a mover's image is 2254 words; a Quasar image slot holds 2048 words` — slot constant `QUASAR_IMAGE_STRIDE = 0x2000` is `src/runtime.rs:319`; the image is the test's own unrolled 32-copy REFERENCE program (2224 ops → ~1 word/op) | runtime.rs |
+| firmware timeout | 1 | `zz_expand_two_pages_runs_on_the_simulator` | launch timeout, no refusal text | runtime/firmware |
+| wrong value, 13 distinct programs | 13 | see below | no shared refusal — 13 different seams | — |
+
+**The wrong-value 13 are not a group.** They share no refusal text and no
+datum: `a_causal_mask_hides_the_future_keys` (0.5 vs 1, e2e.rs:10270),
+`a_dynamic_row_copy_reads_every_row` (rows wrong, e2e.rs:2197),
+`a_loop_carried_region_publishes_the_carried_pages` (767.0 vs -2.0,
+e2e.rs:14421 — the only one that also **fails on BH**),
+`a_narrow_multiply_keeps_every_element` (0.25 vs 0.25097656, e2e.rs:5312),
+`a_page_copies_back_into_the_accumulator` (0.0 vs 256.0, e2e.rs:7450),
+`a_ring_returns_each_page_for_a_constant_index`, `a_scale_loop_keeps_every_element`
+(-0.0 vs 6.0, e2e.rs:4968), `a_spilled_accumulator_keeps_the_whole_k_sum`
+(32.0 vs 64.0, e2e.rs:10944), `max_col_runs_on_the_simulator` (10.0 vs 11.0,
+e2e.rs:4585), `softmax_runs_on_the_simulator` (0.07324219 vs 0.07986172,
+e2e.rs:5130), `softmax_then_attention_times_v_runs_on_the_simulator`
+(e2e.rs:10409), `sum_row_of_a_nested_fold_packs_every_key` (-56.03125 vs
+-2.8119996, e2e.rs:4236), `two_live_values_pack_from_their_own_dst_rows`
+(-0.0 vs 256.0, e2e.rs:615). BH spot-run of all 13: **12 pass on BH**
+(`a_dynamic_row_copy` aborts the BH harness without a result line;
+`a_loop_carried` fails on both) — every one is a Quasar-specific seam.
+
+**Probes (4 of 13, the largest sub-families) — all four point at `lower.rs`,
+not encode.rs:**
+
+- `a_scale_loop_keeps_every_element` (`SKAM_DEBUG=8` dump): the machine runs
+  `laneconst 0` → `sfpstore` of it into all 32 `dst1` rows → eight
+  `elwmul dst1[..] am{0,1,2} col` → one `fmul dst1 × dst2`, i.e. the lowering
+  of `mul %x %m_bcast` zeroes the tile it then multiplies. `ELWMUL` exists
+  only in `src/op.rs:104,266` (the op) and `src/passes/lower.rs:4044-4477`
+  (`eltwise_binary_configure_addrmod` + the MOP); encode.rs has no arm.
+- `two_live_values_pack_from_their_own_dst_rows`: the encoded pipeline is
+  structurally correct end-to-end (reader reads %in pages 0 and 1, unpack
+  `+0`/`+4096` into dst0/dst1, neg, pack, writer) — the `-0.0` is `neg(0.0)`,
+  so a load read zero. The page address is computed at runtime by
+  `interleaved_address` (`src/passes/lower.rs:8156`, the rem-from-div vector
+  of 8a98a716c); encode.rs's `encode_mover` (encode.rs:588) only encodes the
+  ops lower.rs mints. The zero comes from the address vector or the sim's NoC
+  — both outside encode.rs.
+- `a_narrow_multiply_keeps_every_element`: the test's own comment pins the
+  seam — "the lowering runs tt-metal's `HiFi4`'s four phases and this pins all
+   of them"; `0.25` is the single-pass five-bit product. The HiFi4 phase
+  sequence is lowering (lower.rs).
+- `a_spilled_accumulator_keeps_the_whole_k_sum`: `32.0` vs `64.0` is exactly
+  half — the second K block's contribution is missing across the
+  `store %interm[0] = %acc` / `load %acc = %interm[0]` spill. The matmul +
+  `acc` spill/reload lowering is lower.rs.
+
+**Conflict (dispatch step 4).** No failure group's fix lives in encode.rs:
+the two closed groups stay closed; the transposing-unpack and `Trnspsrcb`
+groups are the main agent's lowering work (excluded / already STOPPED); the
+grid and program-area groups are tests/ + runtime.rs; the timeout is
+firmware; and the largest unexcluded set (wrong value, 13) is 13 distinct
+seams whose four probes all land in `lower.rs` — off-limits this dispatch and
+currently carrying the main agent's uncommitted IVSR work (`git status`:
+`src/passes/licm.rs`, `src/passes/lower.rs`). No edit was made.
+
+**Datums.** `cargo check` clean; `cargo fmt --check` diffs only in
+`src/passes/licm.rs` (the main agent's uncommitted file). BH spot-check
+`a_block_matmul_is_the_same_product`: pass (0.07 s). Census: 118/27/49,
+unchanged, `a_gather` green.
+
+## the launch's 86 us is 18 us fan-out + 50 us roles + 13 us join (card)
+
+The timestamper phase marks (`firmware/src/corpus.rs`, `DISPATCH_PHASE_*`,
+source 5) time every dispatcher step on the launch tile, and the `SKAM_TIMELINE`
+probe (encode.rs) times each role's outer-loop trips. One `bf8_matmul_tflops`
+launch (12x10 grid, 120 tiles, 2x4 tiles a site, K 32), four consecutive
+clean launches, tile ticks at 1350 MHz:
+
+| phase | cycles | us |
+|---|---|---|
+| `fan_out` (START->FANOUT) | 24 150 | 17.9 |
+| iface + setup | ~1 400 | 1.0 |
+| roles (release -> retire) | ~67 500 | 50.0 |
+| `join_workers` (JOINED->WORKERS) | ~18 000 | 13.3 |
+| done | ~75 | 0.06 |
+| **total** | **~117 000** | **86** |
+
+`fan_out` is three sequential multicast barriers: the two argument blocks
+(`BLOCKS` passes) then the generation, each drained before the next
+(`dispatch.rs:fan_out`, `fan_pass` waits `wr_acks() == 119`). `join_workers`
+waits for 119 `AtomicIncrement`s into the one `DONE_AT` word
+(`dispatch.rs:report`), which serialise at ~150 cycles each. Both are the
+32 us the earlier decomposition could only call "device-side overhead outside
+the role spans"; it is now attributed. The roles themselves are the other
+50 us and are unchanged (reader/math/unpack ~4100 cycles an outer trip, pack
+~188), so both fixes are launch-protocol, not kernel-body.
+
