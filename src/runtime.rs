@@ -117,7 +117,8 @@ fn dump_trace(device: &mut Device, tile: NocCoord) -> Result<(), ttStatus> {
     let status = device.read32(TS_STATUS)?;
     eprintln!(
         "[trace] tile ({}, {}): cntl {:#010x} status {status:#010x} buf0 {:#x}..{:#x} buffer {:#x}",
-        tile.x(), tile.y(),
+        tile.x(),
+        tile.y(),
         device.read32(TS_CNTL).unwrap_or(0xdead_beef),
         device.read32(TS_BUF0_START).unwrap_or(0xdead_beef),
         device.read32(TS_BUF0_END).unwrap_or(0xdead_beef),

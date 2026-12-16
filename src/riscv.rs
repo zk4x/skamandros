@@ -148,6 +148,26 @@ pub fn div(rd: u8, rs1: u8, rs2: u8) -> u32 {
     r_type(1, rs2, rs1, 4, rd, 0x33)
 }
 
+pub fn mulh(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(1, rs2, rs1, 1, rd, 0x33)
+}
+
+pub fn mulhsu(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(1, rs2, rs1, 2, rd, 0x33)
+}
+
+pub fn mulhu(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(1, rs2, rs1, 3, rd, 0x33)
+}
+
+pub fn divu(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(1, rs2, rs1, 5, rd, 0x33)
+}
+
+pub fn remu(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    r_type(1, rs2, rs1, 7, rd, 0x33)
+}
+
 pub fn rem(rd: u8, rs1: u8, rs2: u8) -> u32 {
     r_type(1, rs2, rs1, 6, rd, 0x33)
 }

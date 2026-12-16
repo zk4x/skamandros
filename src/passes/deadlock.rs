@@ -230,6 +230,23 @@ impl Role {
             IOp::Add => a.wrapping_add(b),
             IOp::Sub => a.wrapping_sub(b),
             IOp::Mul => a.wrapping_mul(b),
+            IOp::Mulh => ((a as i64 * b as i64) >> 32) as u32,
+            IOp::Mulhsu => (((a as i32 as i64) * b as i64) >> 32) as u32,
+            IOp::Mulhu => (((a as u64 * b as u64) >> 32) as u32),
+            IOp::Divu => {
+                if b == 0 {
+                    u32::MAX
+                } else {
+                    a / b
+                }
+            }
+            IOp::Remu => {
+                if b == 0 {
+                    a
+                } else {
+                    a % b
+                }
+            }
             IOp::Div => {
                 if b == 0 {
                     u32::MAX

@@ -29,8 +29,21 @@ pub enum IOp {
     Add,
     Sub,
     Mul,
+    /// The high half of the signed product (`mulh`).
+    Mulh,
+    /// The high half of the signed-by-unsigned product (`mulhsu`).
+    Mulhsu,
+    /// The high half of the unsigned product (`mulhu`); the quotient of an
+    /// unsigned divide by a constant is a `mulhu` and a shift (libdivide),
+    /// which is how the movers' page arithmetic avoids the divide
+    /// instruction the way tt-metal's `udivsi3_const_divisor` does.
+    Mulhu,
     Div,
+    /// The unsigned divide (`divu`).
+    Divu,
     Rem,
+    /// The unsigned remainder (`remu`).
+    Remu,
     And,
     Or,
     Xor,
