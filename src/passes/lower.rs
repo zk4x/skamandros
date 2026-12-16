@@ -1233,7 +1233,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     let mut scratch = Pool::new(&SCRATCH);
                     let sbase = site_base(&mut words, &mut scratch, site)?;
                     let done = scratch.take()?;
-                    site_addr(&mut words, &mut scratch, done, sbase, SITE_DONE)?;
+                    site_addr(&mut words, done, sbase, SITE_DONE)?;
                     incr_word(&mut words, &mut scratch, done)?;
                     scratch.give(done);
                     scratch.give(sbase);
@@ -1283,7 +1283,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     for site in sites {
                         let sbase = site_base(&mut words, &mut pool, *site)?;
                         let packed = pool.take()?;
-                        site_addr(&mut words, &mut pool, packed, sbase, SITE_PACKED)?;
+                        site_addr(&mut words, packed, sbase, SITE_PACKED)?;
                         incr_word(&mut words, &mut pool, packed)?;
                         pool.give(packed);
                         pool.give(sbase);
@@ -1545,7 +1545,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                         let mut words = Vec::new();
                         let sbase = site_base(&mut words, &mut scratch, site)?;
                         let done = scratch.take()?;
-                        site_addr(&mut words, &mut scratch, done, sbase, SITE_DONE)?;
+                        site_addr(&mut words, done, sbase, SITE_DONE)?;
                         incr_word(&mut words, &mut scratch, done)?;
                         scratch.give(done);
                         scratch.give(sbase);
@@ -6483,7 +6483,7 @@ fn copy_to(
     // The copy's read plan: its page size and units per page, resolved once
     // here instead of per request (metalium's `dm::ReadPlan`). It dominates
     // every request below, including the lane loop's.
-    let requests = RequestPlan::setup(&mut ops, block, bytes);
+    let requests = RequestPlan::setup(&mut ops, &mut pool, block, bytes)?;
     let planned = Some(&requests);
     // `cores <span>` says which cores issue the request. It is a runtime test over
     // this core's own coordinate, because the program is one text; a whole-grid
@@ -6774,6 +6774,7 @@ const SITE_IS_LEADER: u32 = 64;
 const SITE_IS_RECEIVER: u32 = 68;
 const SITE_REMOTE: u32 = 72;
 const SITE_RECT: u32 = 76;
+const SITE_LEAD_WORD: u32 = 80;
 const SITE_NEAR: u32 = 84;
 const SITE_FAR: u32 = 88;
 // The expand arrival protocol's counters, in the site block's spare words
@@ -6836,12 +6837,9 @@ fn packed_corner(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, x_at: u32, y_at:
 }
 
 /// `dest = sbase + at`, for a small constant.
-fn site_addr(ops: &mut Vec<Op>, pool: &mut Pool, dest: u8, sbase: u8, at: u32) -> Result<(), ttStatus> {
-    ops.push(Op::i_arith(IOp::Add, dest, sbase, reg::ZERO));
-    let c = pool.take()?;
-    ops.push(Op::Li { reg: c, value: at });
-    ops.push(Op::i_arith(IOp::Add, dest, dest, c));
-    pool.give(c);
+fn site_addr(ops: &mut Vec<Op>, dest: u8, sbase: u8, at: u32) -> Result<(), ttStatus> {
+    let at = i32::try_from(at).map_err(|_| ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+    ops.push(Op::addi(dest, sbase, at));
     Ok(())
 }
 
@@ -6917,7 +6915,7 @@ fn arrival_wait(m: &mut Kernel, site: usize, nest: usize, loop_at: &mut [usize])
     // per trip.
     let sbase = site_base(&mut ops, &mut scratch, site)?;
     let got = scratch.take()?;
-    site_addr(&mut ops, &mut scratch, got, sbase, SITE_GOT)?;
+    site_addr(&mut ops, got, sbase, SITE_GOT)?;
     // The wake-up is a counter, not a boolean: the producer increments GOT once
     // per trip on every path, and the consumer has consumed DONE arrivals, so
     // the trip it is about to read is GOT == DONE + 1. No word is cleared, so a
@@ -6925,7 +6923,7 @@ fn arrival_wait(m: &mut Kernel, site: usize, nest: usize, loop_at: &mut [usize])
     // consumer has not seen -- the boolean form did, and that is what made the
     // leader's own-done wait load-bearing (NOTES, `da04159d4`).
     let done = scratch.take()?;
-    site_addr(&mut ops, &mut scratch, done, sbase, SITE_DONE)?;
+    site_addr(&mut ops, done, sbase, SITE_DONE)?;
     let bound = scratch.take()?;
     let word = scratch.take()?;
     ops.push(Op::lw(bound, done, 0));
@@ -6995,11 +6993,8 @@ fn stage_mark(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, step: u32) -> Resul
 fn incr_word(ops: &mut Vec<Op>, pool: &mut Pool, addr: u8) -> Result<(), ttStatus> {
     let v = pool.take()?;
     ops.push(Op::lw(v, addr, 0));
-    let one = pool.take()?;
-    ops.push(Op::Li { reg: one, value: 1 });
-    ops.push(Op::i_arith(IOp::Add, v, v, one));
+    ops.push(Op::addi(v, v, 1));
     ops.push(Op::sw(v, addr, 0));
-    pool.give(one);
     pool.give(v);
     Ok(())
 }
@@ -7142,7 +7137,7 @@ fn expand_to(
     pull: bool,
     packer_fill: bool,
 ) -> Result<(), ttStatus> {
-    use crate::passes::mover::{ARG_COORDS, ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
+    use crate::passes::mover::{ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
     let cb = *plan.cb.get(&src).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
     let (dtype, page) = match *k.at(src) {
         Op::CbId { dtype, page, .. } => (dtype, page),
@@ -7240,125 +7235,64 @@ fn expand_to(
         store_at(&mut ops, sbase, SITE_IS_RECEIVER, receiver);
         pool.give(receiver);
     }
+    // The leader's packed coordinate, from the coordinate table: a receiver's
+    // credit atomic names it as the remote endpoint, and it depends only on the
+    // site geometry, so it is staged with the rest of the geometry.
+    {
+        let word = packed_corner(&mut ops, &mut pool, sbase, SITE_LEAD_X, SITE_LEAD_Y)?;
+        store_at(&mut ops, sbase, SITE_LEAD_WORD, word);
+        pool.give(word);
+    }
     pool.give(leader);
     pool.give(inside);
 
-    // --- the leader's body
-    let cond = pool.take()?;
-    load_at(&mut ops, cond, sbase, SITE_IS_LEADER);
-    ops.push(Op::IfNonZero { cond });
-    pool.give(cond);
-    // The pages this block fans out are the leader's own reads, and they have
-    // to be in L1 before the NIU reads them out: tt-metal waits here
-    // (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp`: "Barrier! make
-    // sure the reads are done", then `sender->send(...)`, line 407). The cb's circular-buffer operation
-    // drains after the send ([`drain_niu`]), which is too late for a fan-out
-    // that reads the same pages.
-    stage_mark(&mut ops, &mut pool, sbase, 1)?;
-    ops.push(niu_drain());
-    stage_mark(&mut ops, &mut pool, sbase, 2)?;
-
-    // Its rectangle: the span's whole extent on an axis the pick pins to one
-    // cell (a scalar pick is one value for the whole group), and its own
-    // coordinate on an axis the pick leaves open (`..` — "the coordinate this
-    // receiver already has", so the slab is one cell thick).
-    for (extent, my_at, lo_at, hi_at) in [(from.x, SITE_MY_X, SITE_LO_X, SITE_HI_X), (from.y, SITE_MY_Y, SITE_LO_Y, SITE_HI_Y)] {
-        if matches!(extent, Extent::Whole) {
-            let mine = pool.take()?;
-            load_at(&mut ops, mine, sbase, my_at);
-            store_at(&mut ops, sbase, lo_at, mine);
-            store_at(&mut ops, sbase, hi_at, mine);
-            pool.give(mine);
-        }
-    }
-    // remote := the rectangle's cells less this one. Zero means the span pins
-    // this core alone, so there is no request to make.
+    // The leader's rectangle: the span bounds on an axis the pick pins to one
+    // cell, and this core's own coordinate on an axis the pick leaves open
+    // (`..` -- "the coordinate this receiver already has", so the slab is one
+    // cell thick). remote is the rectangle's cells less this one, zero when
+    // the swap needs no request.
+    let (near_x, far_x) = if matches!(from.x, Extent::Whole) {
+        (SITE_MY_X, SITE_MY_X)
+    } else {
+        (SITE_LO_X, SITE_HI_X)
+    };
+    let (near_y, far_y) = if matches!(from.y, Extent::Whole) {
+        (SITE_MY_Y, SITE_MY_Y)
+    } else {
+        (SITE_LO_Y, SITE_HI_Y)
+    };
     {
         let cells = pool.take()?;
         let other = pool.take()?;
-        load_at(&mut ops, cells, sbase, SITE_HI_X);
-        load_at(&mut ops, other, sbase, SITE_LO_X);
+        load_at(&mut ops, cells, sbase, far_x);
+        load_at(&mut ops, other, sbase, near_x);
         ops.push(Op::i_arith(IOp::Sub, cells, cells, other));
         ops.push(Op::i_arith(IOp::Add, cells, cells, reg::ZERO));
         let one = pool.take()?;
         ops.push(Op::Li { reg: one, value: 1 });
         ops.push(Op::i_arith(IOp::Add, cells, cells, one));
-        load_at(&mut ops, other, sbase, SITE_HI_Y);
+        load_at(&mut ops, other, sbase, far_y);
         let height = pool.take()?;
-        load_at(&mut ops, height, sbase, SITE_LO_Y);
+        load_at(&mut ops, height, sbase, near_y);
         ops.push(Op::i_arith(IOp::Sub, other, other, height));
         ops.push(Op::i_arith(IOp::Add, other, other, one));
         ops.push(Op::i_arith(IOp::Mul, cells, cells, other));
         ops.push(Op::i_arith(IOp::Sub, cells, cells, one));
         store_at(&mut ops, sbase, SITE_REMOTE, cells);
-        stage_mark(&mut ops, &mut pool, sbase, 3)?;
         pool.give(one);
         pool.give(height);
         pool.give(other);
         pool.give(cells);
     }
-    {
-        let remote = pool.take()?;
-        load_at(&mut ops, remote, sbase, SITE_REMOTE);
-        ops.push(Op::IfNonZero { cond: remote });
-        pool.give(remote);
-    }
-
-    // One credit per receiver, taken as a batch: the counter only grows, so the
-    // leader's subtraction leaves the difference for the next page.
-    {
-        let credit = pool.take()?;
-        site_addr(&mut ops, &mut pool, credit, sbase, SITE_CREDIT)?;
-        let remote = pool.take()?;
-        load_at(&mut ops, remote, sbase, SITE_REMOTE);
-        let value = pool.take()?;
-        ops.push(Op::l1_poll_below(credit, value, remote));
-        ops.push(Op::i_arith(IOp::Sub, value, value, remote));
-        pool.give(remote);
-        ops.push(Op::sw(value, credit, 0));
-        stage_mark(&mut ops, &mut pool, sbase, 4)?;
-        pool.give(value);
-        pool.give(credit);
-    }
-
-    // The packer's fill signal: T2 counts every fill of this page into
-    // the site's PACKED word, and this send waits for the trip's count,
-    // so the multicast reads the page the packer wrote, not the trip
-    // before's. TRIP is this tile's own trip count for the site.
-    //
-    // Only a packer fill needs this wait. A reader fill is produced by this
-    // same core in program order before the expand, and the `niu_drain`
-    // above has already ordered it against the NIU; worse, the reader's
-    // single block push is emitted *after* a multi-page expand (so a
-    // receiver publishes only pages that arrived), which would make the
-    // leader's wait name its own future count and deadlock the tile.
-    if packer_fill {
-        let trip = pool.take()?;
-        load_at(&mut ops, trip, sbase, SITE_TRIP);
-        let bound = pool.take()?;
-        let one = pool.take()?;
-        ops.push(Op::Li { reg: one, value: 1 });
-        ops.push(Op::i_arith(IOp::Add, bound, trip, one));
-        pool.give(one);
-        pool.give(trip);
-        let packed = pool.take()?;
-        site_addr(&mut ops, &mut pool, packed, sbase, SITE_PACKED)?;
-        let cur = pool.take()?;
-        ops.push(Op::l1_poll_below(packed, cur, bound));
-        pool.give(cur);
-        pool.give(packed);
-        pool.give(bound);
-    }
-
     // The rectangle's word: the far corner in the low half and the near corner
-    // in the high half, both in the NoC's own coordinates. The corners come from
-    // the staged table, because a logical column is not a physical one on a
-    // harvested chip.
+    // in the high half, both in the NoC's own coordinates. The corners come
+    // from the staged table, because a logical column is not a physical one on
+    // a harvested chip.
     {
-        let far = packed_corner(&mut ops, &mut pool, sbase, SITE_HI_X, SITE_HI_Y)?;
+        let far = packed_corner(&mut ops, &mut pool, sbase, far_x, far_y)?;
         store_at(&mut ops, sbase, SITE_FAR, far);
         pool.give(far);
-        let near = packed_corner(&mut ops, &mut pool, sbase, SITE_LO_X, SITE_LO_Y)?;
+        let near = packed_corner(&mut ops, &mut pool, sbase, near_x, near_y)?;
         store_at(&mut ops, sbase, SITE_NEAR, near);
         pool.give(near);
 
@@ -7395,6 +7329,75 @@ fn expand_to(
         pool.give(mask);
         pool.give(near);
         pool.give(rect);
+    }
+
+    // --- the leader's body
+    let cond = pool.take()?;
+    load_at(&mut ops, cond, sbase, SITE_IS_LEADER);
+    ops.push(Op::IfNonZero { cond });
+    pool.give(cond);
+    // The pages this block fans out are the leader's own reads, and they have
+    // to be in L1 before the NIU reads them out: tt-metal waits here
+    // (`reader_bmm_tile_layout_in0_sender_padding_metal2.cpp`: "Barrier! make
+    // sure the reads are done", then `sender->send(...)`, line 407). The cb's circular-buffer operation
+    // drains after the send ([`drain_niu`]), which is too late for a fan-out
+    // that reads the same pages.
+    stage_mark(&mut ops, &mut pool, sbase, 1)?;
+    ops.push(niu_drain());
+    stage_mark(&mut ops, &mut pool, sbase, 2)?;
+
+    stage_mark(&mut ops, &mut pool, sbase, 3)?;
+    {
+        let remote = pool.take()?;
+        load_at(&mut ops, remote, sbase, SITE_REMOTE);
+        ops.push(Op::IfNonZero { cond: remote });
+        pool.give(remote);
+    }
+
+    // One credit per receiver, taken as a batch: the counter only grows, so the
+    // leader's subtraction leaves the difference for the next page.
+    {
+        let credit = pool.take()?;
+        site_addr(&mut ops, credit, sbase, SITE_CREDIT)?;
+        let remote = pool.take()?;
+        load_at(&mut ops, remote, sbase, SITE_REMOTE);
+        let value = pool.take()?;
+        ops.push(Op::l1_poll_below(credit, value, remote));
+        ops.push(Op::i_arith(IOp::Sub, value, value, remote));
+        pool.give(remote);
+        ops.push(Op::sw(value, credit, 0));
+        stage_mark(&mut ops, &mut pool, sbase, 4)?;
+        pool.give(value);
+        pool.give(credit);
+    }
+
+    // The packer's fill signal: T2 counts every fill of this page into
+    // the site's PACKED word, and this send waits for the trip's count,
+    // so the multicast reads the page the packer wrote, not the trip
+    // before's. TRIP is this tile's own trip count for the site.
+    //
+    // Only a packer fill needs this wait. A reader fill is produced by this
+    // same core in program order before the expand, and the `niu_drain`
+    // above has already ordered it against the NIU; worse, the reader's
+    // single block push is emitted *after* a multi-page expand (so a
+    // receiver publishes only pages that arrived), which would make the
+    // leader's wait name its own future count and deadlock the tile.
+    if packer_fill {
+        let trip = pool.take()?;
+        load_at(&mut ops, trip, sbase, SITE_TRIP);
+        let bound = pool.take()?;
+        let one = pool.take()?;
+        ops.push(Op::Li { reg: one, value: 1 });
+        ops.push(Op::i_arith(IOp::Add, bound, trip, one));
+        pool.give(one);
+        pool.give(trip);
+        let packed = pool.take()?;
+        site_addr(&mut ops, packed, sbase, SITE_PACKED)?;
+        let cur = pool.take()?;
+        ops.push(Op::l1_poll_below(packed, cur, bound));
+        pool.give(cur);
+        pool.give(packed);
+        pool.give(bound);
     }
 
     // The block: the cb's page `offset`, `pages` of them, and every receiver's
@@ -7448,9 +7451,9 @@ fn expand_to(
     // every receiver.
     {
         let one = pool.take()?;
-        site_addr(&mut ops, &mut pool, one, sbase, SITE_ONE)?;
+        site_addr(&mut ops, one, sbase, SITE_ONE)?;
         let arrive = pool.take()?;
-        site_addr(&mut ops, &mut pool, arrive, sbase, SITE_ARRIVE)?;
+        site_addr(&mut ops, arrive, sbase, SITE_ARRIVE)?;
         emit_mcast_request(&mut ops, &mut pool, sbase, one, arrive, 4, false)?;
         pool.give(arrive);
         pool.give(one);
@@ -7477,11 +7480,11 @@ fn expand_to(
     // no branch, so T0 waits for this word unconditionally.
     {
         let got = pool.take()?;
-        site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
+        site_addr(&mut ops, got, sbase, SITE_GOT)?;
         incr_word(&mut ops, &mut pool, got)?;
         pool.give(got);
         let trip_at = pool.take()?;
-        site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;
+        site_addr(&mut ops, trip_at, sbase, SITE_TRIP)?;
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
     }
@@ -7524,7 +7527,7 @@ fn expand_to(
         pool.give(lt);
         pool.give(one);
         let done = pool.take()?;
-        site_addr(&mut ops, &mut pool, done, sbase, SITE_DONE)?;
+        site_addr(&mut ops, done, sbase, SITE_DONE)?;
         let cur = pool.take()?;
         ops.push(Op::l1_poll_below(done, cur, bound));
         pool.give(cur);
@@ -7536,32 +7539,13 @@ fn expand_to(
     // The leader's endpoint, held live past the credit deposit: a pull
     // reads the page through it after the arrival flag lands.
     let lead = pool.take()?;
+    load_at(&mut ops, lead, sbase, SITE_LEAD_WORD);
     {
-        // The leader's packed coordinate, from the coordinate table.
-        let coords = pool.take()?;
-        ops.push(Op::load_arg(coords, ARG_COORDS));
-        let a = pool.take()?;
-        let b = pool.take()?;
-        let c = pool.take()?;
-        load_at(&mut ops, a, sbase, SITE_LEAD_X);
-        load_at(&mut ops, b, sbase, SITE_LEAD_Y);
-        ops.push(Op::Li { reg: c, value: 4 });
-        ops.push(Op::i_arith(IOp::Sll, b, b, c));
-        ops.push(Op::i_arith(IOp::Or, a, a, b));
-        ops.push(Op::Li { reg: c, value: 2 });
-        ops.push(Op::i_arith(IOp::Sll, a, a, c));
-        ops.push(Op::i_arith(IOp::Add, a, a, coords));
-        ops.push(Op::lw(b, a, 0));
-        pool.give(c);
-        pool.give(coords);
         // The credit word lives in the leader's tile.
         let credit = pool.take()?;
-        site_addr(&mut ops, &mut pool, credit, sbase, SITE_CREDIT)?;
+        site_addr(&mut ops, credit, sbase, SITE_CREDIT)?;
         let ret = pool.take()?;
-        site_addr(&mut ops, &mut pool, ret, sbase, SITE_RET)?;
-        ops.push(Op::i_arith(IOp::Add, lead, b, reg::ZERO));
-        pool.give(b);
-        pool.give(a);
+        site_addr(&mut ops, ret, sbase, SITE_RET)?;
         emit_atomic_increment(&mut ops, &mut pool, credit, lead, ret, (SITE_CREDIT >> 2) & 3)?;
         // `lead` stays live: a pull reads the page through it below.
         pool.give(ret);
@@ -7569,7 +7553,7 @@ fn expand_to(
     }
     {
         let arrive = pool.take()?;
-        site_addr(&mut ops, &mut pool, arrive, sbase, SITE_ARRIVE)?;
+        site_addr(&mut ops, arrive, sbase, SITE_ARRIVE)?;
         let word = pool.take()?;
         ops.push(Op::l1_poll_non_zero(arrive, word));
         ops.push(Op::sw(reg::ZERO, arrive, 0));
@@ -7604,14 +7588,14 @@ fn expand_to(
     // waits for this word before unpacking the page.
     {
         let got = pool.take()?;
-        site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
+        site_addr(&mut ops, got, sbase, SITE_GOT)?;
         incr_word(&mut ops, &mut pool, got)?;
         pool.give(got);
     }
     // This trip's receive ran: count it, the bound the next trip's waits name.
     {
         let trip_at = pool.take()?;
-        site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;
+        site_addr(&mut ops, trip_at, sbase, SITE_TRIP)?;
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
     }
@@ -7637,11 +7621,11 @@ fn expand_to(
         ops.push(Op::IfNonZero { cond: outside });
         pool.give(outside);
         let got = pool.take()?;
-        site_addr(&mut ops, &mut pool, got, sbase, SITE_GOT)?;
+        site_addr(&mut ops, got, sbase, SITE_GOT)?;
         incr_word(&mut ops, &mut pool, got)?;
         pool.give(got);
         let trip_at = pool.take()?;
-        site_addr(&mut ops, &mut pool, trip_at, sbase, SITE_TRIP)?;
+        site_addr(&mut ops, trip_at, sbase, SITE_TRIP)?;
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
         ops.push(Op::EndIf);
@@ -7898,15 +7882,90 @@ struct RequestPlan {
     units: u8,
 }
 
+/// libdivide's u32 divider generation (`libdivide_internal_u32_gen`,
+/// non-branchfree), transcribed: `(magic, more)` where the quotient is
+/// `mulhu(n, magic) >> (more & 0x1f)`, with the add step
+/// `t = ((n - q) >> 1) + q` first when `more & 0x40`; `magic == 0` is a
+/// power-of-two divisor and the quotient is `n >> more`. Verified against
+/// the host division over edge and random dividends for every divisor to
+/// 5000 plus large samples when this was written; the algorithm is
+/// libdivide's proof, not a search.
+fn magic_u32(d: u32) -> (u32, u8) {
+    debug_assert!(d > 0);
+    let floor_log2 = 31 - d.leading_zeros();
+    if d & (d - 1) == 0 {
+        return (0, floor_log2 as u8);
+    }
+    let n = 1u128 << (32 + floor_log2);
+    let q = (n / u128::from(d)) as u32;
+    let rem = (n % u128::from(d)) as u32;
+    let e = d - rem;
+    if e < (1 << floor_log2) {
+        (1u32.wrapping_add(q), floor_log2 as u8)
+    } else {
+        let mut q2 = q.wrapping_mul(2);
+        let twice_rem = rem.wrapping_mul(2);
+        if twice_rem >= d || twice_rem < rem {
+            q2 = q2.wrapping_add(1);
+        }
+        (1u32.wrapping_add(q2), (floor_log2 as u8) | 0x40)
+    }
+}
+
+/// `d = a / divisor`, unsigned, `divisor` a compile-time constant: the
+/// libdivide multiply-high sequence (`mulhu` + shift, plus the add step for
+/// the `more` form) in place of the divide instruction, as tt-metal's
+/// `udivsi3_const_divisor` compiles (`mod_div_lib.h`). Both operands are
+/// non-negative at every call site (page sizes and indices), so the unsigned
+/// form computes the same quotient the signed `Div` did.
+fn emit_udiv_const(ops: &mut Vec<Op>, pool: &mut Pool, d: u8, a: u8, divisor: u32) -> Result<(), ttStatus> {
+    let (magic, more) = magic_u32(divisor);
+    if magic == 0 {
+        let s = pool.take()?;
+        ops.push(Op::li(s, u32::from(more)));
+        ops.push(Op::i_arith(IOp::Srl, d, a, s));
+        pool.give(s);
+        return Ok(());
+    }
+    let m = pool.take()?;
+    ops.push(Op::li(m, magic));
+    ops.push(Op::i_arith(IOp::Mulhu, d, a, m));
+    if more & 0x40 != 0 {
+        // `t = ((a - q) >> 1) + q`, then the final shift into `d`.
+        pool.give(m);
+        let t = pool.take()?;
+        let one = pool.take()?;
+        ops.push(Op::i_arith(IOp::Sub, t, a, d));
+        ops.push(Op::li(one, 1));
+        ops.push(Op::i_arith(IOp::Srl, t, t, one));
+        pool.give(one);
+        ops.push(Op::i_arith(IOp::Add, t, t, d));
+        let s = pool.take()?;
+        ops.push(Op::li(s, u32::from(more & 0x1f)));
+        ops.push(Op::i_arith(IOp::Srl, d, t, s));
+        pool.give(s);
+        pool.give(t);
+    } else {
+        pool.give(m);
+        let s = pool.take()?;
+        ops.push(Op::li(s, u32::from(more & 0x1f)));
+        ops.push(Op::i_arith(IOp::Srl, d, d, s));
+        pool.give(s);
+    }
+    Ok(())
+}
+
 impl RequestPlan {
     /// Resolve the plan for requests of `unit_bytes` against `block`: one
-    /// `Lw` of the page size and one division, before any request.
-    fn setup(ops: &mut Vec<Op>, block: i32, unit_bytes: u32) -> RequestPlan {
+    /// `Lw` of the page size and one division, before any request. The
+    /// division is by the compile-time `unit_bytes`, so it is the
+    /// multiply-high sequence ([`emit_udiv_const`]), never the divide
+    /// instruction tt-metal's reader also avoids.
+    fn setup(ops: &mut Vec<Op>, pool: &mut Pool, block: i32, unit_bytes: u32) -> Result<RequestPlan, ttStatus> {
         let plan = RequestPlan { page: reg::S10, units: reg::S11 };
         ops.push(Op::lw(plan.page, reg::A0, block + crate::passes::mover::interleaved_page()));
-        ops.push(Op::li(plan.units, unit_bytes));
-        ops.push(Op::i_arith(IOp::Div, plan.units, plan.page, plan.units));
-        plan
+        emit_udiv_const(ops, pool, plan.units, plan.page, unit_bytes)?;
+        Ok(plan)
     }
 }
 
@@ -9429,4 +9488,44 @@ fn widen_tile(m: &mut Kernel, cb: CbId, dtype: DType, elements: u32, page_offset
     // unpacker now that the Matrix Unit has read it.
     m.push(Core::Math, Op::setrwc(0, 0, 0, true, false, false));
     Ok(())
+}
+
+#[cfg(test)]
+mod magic_tests {
+    use super::magic_u32;
+
+    fn udiv(n: u32, magic: u32, more: u8) -> u32 {
+        if magic == 0 {
+            return n >> more;
+        }
+        let q = ((u64::from(n) * u64::from(magic)) >> 32) as u32;
+        if more & 0x40 != 0 {
+            let t = ((n - q) >> 1).wrapping_add(q);
+            t >> (more & 0x1f)
+        } else {
+            q >> more
+        }
+    }
+
+    #[test]
+    fn magic_u32_matches_division() {
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for d in 1..20_000u32 {
+            let (magic, more) = magic_u32(d);
+            for i in 0..40 {
+                let a = if i < 8 {
+                    [0, 1, d.saturating_sub(1), d, d + 1, u32::MAX, 1 << 31, 123_456_789][i as usize]
+                } else {
+                    next()
+                };
+                assert_eq!(udiv(a, magic, more), a / d, "a={a} d={d} magic={magic:#x} more={more}");
+            }
+        }
+    }
 }
