@@ -8163,8 +8163,12 @@ fn interleaved_address(
     // (page % banks), then the stripe's offset in the channel.
     let stripe = pool.take()?;
     let bank = pool.take()?;
-    ops.push(Op::i_arith(IOp::Rem, bank, page_id, banks));
+    // One divide, not two: the bank is the remainder of the stripe division
+    // (`page_id - stripe * banks`, tt-metal's `get_bank_index` spelling),
+    // which trades the second ~20-cycle divide for a multiply and subtract.
     ops.push(Op::i_arith(IOp::Div, stripe, page_id, banks));
+    ops.push(Op::i_arith(IOp::Mul, bank, stripe, banks));
+    ops.push(Op::i_arith(IOp::Sub, bank, page_id, bank));
     // `stripe` becomes the in-channel byte offset in place: `*= page_bytes`,
     // then `+= inside`. Reusing it is what keeps this vector one register
     // short of the mover pool's limit, which a request's command-buffer base
