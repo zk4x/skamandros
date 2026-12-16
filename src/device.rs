@@ -25,6 +25,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, c_void};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -426,6 +427,13 @@ fn launch_timeout() -> std::time::Duration {
 
 /// Simulated cycles advanced between two polls of a mailbox word.
 const CYCLES_PER_POLL: u32 = 512;
+
+/// How many done-word polls pass between two checks of the tile's status and
+/// (while a stale nonzero done word is visible) B's read pointer. The common
+/// path reads only the done word; the slower cadence still detects a panic or a
+/// lost completion within [`STATUS_POLL_STRIDE`] polls, and the timeout path
+/// always runs one final check before latching the device.
+const STATUS_POLL_STRIDE: u32 = 16;
 
 type DmaRead = unsafe extern "C" fn(u64, *mut c_void, u32);
 type DmaWrite = unsafe extern "C" fn(u64, *const c_void, u32);
@@ -1058,8 +1066,14 @@ pub struct LaunchRecord {
 }
 
 /// The launch trail: the last [`LAUNCH_TRAIL`] launches, oldest first.
-static TRAIL: std::sync::Mutex<Vec<LaunchRecord>> = std::sync::Mutex::new(Vec::new());
+static TRAIL: std::sync::Mutex<std::collections::VecDeque<LaunchRecord>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 static LAUNCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `SKAM_LOG_LAUNCH_TRAIL` names a launch log. Read once, like
+/// `runtime::launch_timing_enabled` and `runtime::trace_enabled`: the launch
+/// path must not scan the environment per launch, and the variable is a
+/// startup switch -- nothing in the process sets it while running.
+static TRAIL_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// How many launches the trail keeps: enough to cover a ring's depth and the
 /// few launches around it.
@@ -1072,11 +1086,11 @@ pub fn note_launch(mut record: LaunchRecord) -> u64 {
     record.seq = LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut trail) = TRAIL.lock() {
         if trail.len() == TRAIL_LEN {
-            trail.remove(0);
+            trail.pop_front();
         }
-        trail.push(record);
+        trail.push_back(record);
     }
-    if std::env::var_os("SKAM_LOG_LAUNCH_TRAIL").is_some() {
+    if *TRAIL_LOG.get_or_init(|| std::env::var_os("SKAM_LOG_LAUNCH_TRAIL").is_some()) {
         eprintln!(
             "libskamandros: launch #{} module {:#x} grid {}x{} tile ({}, {}) slot {} generation {} reuse {}",
             record.seq, record.module, record.grid[0], record.grid[1], record.tile.0, record.tile.1, record.slot, record.generation, record.reuse,
@@ -1142,13 +1156,28 @@ const SLOT_IMAGES_MAX: usize = 256;
 /// (`arch`), chosen at open from the identity the target reports; everything
 /// else here is device state, discovered through the same window.
 /// One cached composed launch record: the module, its parameters, the grid, the
-/// dispatcher's tile coordinate, and the exact window-write bytes.
+/// dispatcher's tile coordinate, and the exact window-write bytes. The bytes are
+/// an `Arc` so a repeat launch hands the window write the shared image by a
+/// refcount bump instead of copying it; nothing mutates an image in place (the
+/// generation is a separate store after the record).
 struct SlotImage {
     module: u64,
     params: Vec<u64>,
     grid: [u32; 2],
     tile: (u8, u8),
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
+}
+
+/// A TLB window's programmed mapping. The fields are the inputs `tlb_words`
+/// encodes, so equality is the exact mapping equality, checked before building
+/// the three register words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WindowKey {
+    window: u16,
+    tile: NocCoord,
+    base: u64,
+    write: bool,
+    ordering: u64,
 }
 
 pub struct Device {
@@ -1164,9 +1193,9 @@ pub struct Device {
     /// would be clobbered by the alternation, reconfiguring both every launch.
     /// The DMA window shares this record, as it did before the poll window
     /// existed; a DMA transfer is not on the launch path.
-    shadow: Option<(u16, [u32; 3])>,
+    shadow: Option<WindowKey>,
     /// The configuration the poll window is known to hold; see [`Device::shadow`].
-    poll_shadow: Option<(u16, [u32; 3])>,
+    poll_shadow: Option<WindowKey>,
     /// The tile the low-level L1 accessors currently target. Everything is
     /// per tile, so a caller selects one before a per-tile step.
     tile: NocCoord,
@@ -1247,6 +1276,17 @@ pub struct Device {
     /// of its own. A ring replacement, which stages a different descriptor
     /// shape, clears this.
     configured: HashSet<NocCoord>,
+    /// The grid every tile of which [`Device::all_configured`] has already
+    /// answered `true`. The `configured` set only grows -- a ring replacement
+    /// clears it through [`Device::forget_configured`] -- so the answer for a
+    /// grid stays true until then, and a repeat launch of that grid compares
+    /// one grid word instead of looking every tile up.
+    configured_for: Option<[u32; 2]>,
+    /// The logical grid's tiles, row-major, as [`Device::tile_at`] resolves
+    /// them. The mapping is fixed for the open chip, so a repeat launch of the
+    /// same grid clones the shared slice instead of resolving every tile
+    /// again; a different grid replaces the entry.
+    grid_tiles: Option<([u32; 2], Arc<[((u32, u32), NocCoord)]>)>,
     /// Composed launch records: for a (module, parameters, grid, dispatcher)
     /// tuple, the exact bytes the window write sends for the slot's two
     /// argument arrays. A record is the same bytes every launch -- the
@@ -1376,6 +1416,8 @@ impl Device {
             installed_ring: None,
             backend_released: Vec::new(),
             configured: HashSet::new(),
+            configured_for: None,
+            grid_tiles: None,
             slot_images: Vec::new(),
             dram_dirty: false,
             module_plan: None,
@@ -2555,11 +2597,15 @@ impl Device {
     /// launch path uses this once where a publication store must not be seen
     /// before the stores it publishes.
     pub fn l1_fence(&mut self) -> Result<(), ttStatus> {
+        self.refuse_if_wedged()?;
         let barrier = match self.arch {
             Architecture::Blackhole => mailbox::BARRIER,
             Architecture::Quasar => quasar_mailbox::BARRIER,
         };
-        self.read32(barrier)?;
+        // Read through the poll window: the read is the same fence, and it
+        // leaves the main window's write configuration for the record and the
+        // generation store that follow it.
+        self.read32_poll(barrier)?;
         Ok(())
     }
 
@@ -2731,8 +2777,42 @@ impl Device {
     }
 
     /// Every tile of `tiles` already holds the grid-independent descriptor.
-    pub(crate) fn all_configured(&self, tiles: &[((u32, u32), NocCoord)]) -> bool {
-        tiles.iter().all(|(_, tile)| self.configured.contains(tile))
+    ///
+    /// `grid` names the tile set the answer is cached for: the `configured`
+    /// set only grows, so once every tile of a grid is configured the answer
+    /// stays true until [`Device::forget_configured`], and a repeat launch of
+    /// that grid compares the grid instead of looking every tile up.
+    pub(crate) fn all_configured(&mut self, grid: [u32; 2], tiles: &[((u32, u32), NocCoord)]) -> bool {
+        if self.configured_for == Some(grid) {
+            return true;
+        }
+        let all = tiles.iter().all(|(_, tile)| self.configured.contains(tile));
+        if all {
+            self.configured_for = Some(grid);
+        }
+        all
+    }
+
+    /// Every logical tile of `grid`, row-major, as `((logical), physical)`
+    /// pairs. [`Device::tile_at`] resolves each tile; the mapping is fixed for
+    /// the open chip, so a repeat grid clones the resolved list instead of
+    /// resolving every tile again. A tile outside the chip is refused, as
+    /// [`Device::tile_at`] refuses it.
+    pub(crate) fn tiles_for(&mut self, grid: [u32; 2]) -> Result<Arc<[((u32, u32), NocCoord)]>, ttStatus> {
+        if let Some((cached, tiles)) = &self.grid_tiles {
+            if *cached == grid {
+                return Ok(tiles.clone());
+            }
+        }
+        let mut tiles = Vec::with_capacity(grid[0] as usize * grid[1] as usize);
+        for y in 0..grid[1] {
+            for x in 0..grid[0] {
+                tiles.push(((x, y), self.tile_at(x, y)?));
+            }
+        }
+        let tiles: Arc<[((u32, u32), NocCoord)]> = Arc::from(tiles);
+        self.grid_tiles = Some((grid, tiles.clone()));
+        Ok(tiles)
     }
 
     /// The launch record already composed for exactly this module, parameter
@@ -2744,7 +2824,12 @@ impl Device {
     /// debug test build, against 3.6 us to push the block through the window).
     /// The record is fixed for a (module, params, grid, dispatcher), so it is
     /// converted once and only its generation word is patched.
-    pub(crate) fn cached_slot_image(&self, module: u64, params: &[u64], grid: [u32; 2], tile: NocCoord) -> Option<Vec<u8>> {
+    ///
+    /// The clone is a refcount bump on the shared image, not a copy: the bytes
+    /// go to the window write as-is and nothing patches them in place (the
+    /// generation is its own store after the record), and the device lock is
+    /// held for the whole launch, so the image cannot move under the write.
+    pub(crate) fn cached_slot_image(&self, module: u64, params: &[u64], grid: [u32; 2], tile: NocCoord) -> Option<Arc<[u8]>> {
         self.slot_images
             .iter()
             .find(|img| img.module == module && img.params.as_slice() == params && img.grid == grid && img.tile == (tile.x(), tile.y()))
@@ -2754,7 +2839,7 @@ impl Device {
     /// Remember a composed launch record, as the exact bytes of the window
     /// write of the slot's two argument arrays. The oldest entry is dropped
     /// when the cache is full; a dropped image is recomposed, never wrong.
-    pub(crate) fn note_slot_image(&mut self, module: u64, params: &[u64], grid: [u32; 2], tile: NocCoord, bytes: Vec<u8>) {
+    pub(crate) fn note_slot_image(&mut self, module: u64, params: &[u64], grid: [u32; 2], tile: NocCoord, bytes: Arc<[u8]>) {
         let key = (tile.x(), tile.y());
         if let Some(image) =
             self.slot_images.iter_mut().find(|img| img.module == module && img.params.as_slice() == params && img.grid == grid && img.tile == key)
@@ -2772,6 +2857,7 @@ impl Device {
     /// the next launch that uses the ring stages every tile again.
     pub(crate) fn forget_configured(&mut self) {
         self.configured.clear();
+        self.configured_for = None;
     }
 
     /// The command ring staged on a dispatcher tile, if one is.
@@ -2816,9 +2902,17 @@ impl Device {
     /// both modules, then waits on the older launch's own completion cells —
     /// the ring's done word or the tile's `ACK` — exactly as the install path
     /// already waits for a ring slot.
+    pub(crate) fn has_outstanding_writes(&self) -> bool {
+        !self.outstanding_writes.is_empty()
+    }
+
     pub(crate) fn wait_for_written_buffers(&mut self, addresses: &[u64], module: u64) -> Result<(), ttStatus> {
         let mut at = 0usize;
         while at < self.outstanding_writes.len() {
+            if self.outstanding_writes[at].pending.is_complete_flag() {
+                self.outstanding_writes.swap_remove(at);
+                continue;
+            }
             let pending = self.outstanding_writes[at].pending.clone();
             if pending.is_complete(self)? {
                 self.outstanding_writes.swap_remove(at);
@@ -2870,6 +2964,7 @@ impl Device {
     /// completion does not reconfigure the window its record is written
     /// through. On the simulator this is the one window.
     pub(crate) fn read32_poll(&mut self, address: u64) -> Result<u32, ttStatus> {
+        self.refuse_if_wedged()?;
         let mut b = [0u8; 4];
         let tile = self.tile;
         let window = self.link.poll_window();
@@ -2923,19 +3018,11 @@ impl Device {
             return Ok(());
         }
         self.refuse_if_wedged()?;
-        let tile = self.tile;
-        self.staged.remove(&(tile.x(), tile.y(), at));
-        self.l1_write_ordered(at, bytes, STRICT_AXI)
-    }
-
-    /// Write `bytes` through the host window with `ordering`: strict for a
-    /// sequence whose later stores publish earlier ones.
-    fn l1_write_ordered(&mut self, address: u64, bytes: &[u8], ordering: u64) -> Result<(), ttStatus> {
-        self.refuse_if_wedged()?;
-        self.check_l1(address, bytes.len())?;
+        self.check_l1(at, bytes.len())?;
         self.host_l1_bytes = self.host_l1_bytes.saturating_add(bytes.len() as u64);
         let tile = self.tile;
-        self.window_write_ordered(tile, address, bytes, ordering)
+        self.staged.remove(&(tile.x(), tile.y(), at));
+        self.window_write_ordered(tile, at, bytes, STRICT_AXI)
     }
 
     /// Write one dword after dropping any staged claim on it, so a later
@@ -3156,6 +3243,7 @@ impl Device {
         // semaphores are no longer known to hold the setup program's values.
         self.staged.clear();
         self.configured.clear();
+        self.configured_for = None;
         self.module_plan = None;
         // The core that consumed the ring is held in reset: the ring is gone,
         // and no slot it left pending will ever be acknowledged.
@@ -3666,120 +3754,57 @@ impl Device {
     pub fn await_word(&mut self, mb: mailbox::launch::Mailbox, at: u64, generation: u32, slot_after: Option<u32>) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
-        let limit = std::time::Duration::from_nanos(budget()).max(launch_timeout());
+        let sim_budget = budget();
+        let limit = std::time::Duration::from_nanos(sim_budget).max(launch_timeout());
+        let simulated = self.link.is_simulated();
+        let status_at = mb.status();
+        let mut polls = 0u32;
         loop {
             let word = self.read32_poll(at)?;
             if word == generation {
                 return Ok(());
             }
-            // The lost-done class: B consumes a ring slot by moving its read
-            // pointer before the generation runs and publishes `done` at the
-            // end. If the read pointer has passed the slot while its done word
-            // holds a different generation, the generation was consumed and
-            // never completed: refuse at once instead of waiting the whole bound
-            // for a word that cannot change.
-            if let Some(expected) = slot_after {
-                let held = word;
-                if held != 0 && held != generation {
-                    let wptr = self.read32_poll(mailbox::launch::Mailbox::b().dump_offset(15, 13))?;
-                    let rptr = self.read32_poll(mailbox::launch::Mailbox::b().dump_offset(15, 14))?;
-                    let past = rptr.wrapping_sub(expected);
-                    if past != 0 && past < 0x8000_0000 {
-                        let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
-                        eprintln!(
-                            "libskamandros: {refused}: tile ({}, {}) ring slot done word {at:#x} holds generation {held}, not the awaited {generation}; B's read pointer {rptr} has passed the slot (write pointer {wptr}) — the generation was consumed and its done word never written",
-                            self.tile.x(),
-                            self.tile.y()
-                        );
-                        self.note_stall("ring done word lost: rptr passed the slot".into(), Some(at), Some(held), generation, None);
-                        return Err(refused);
-                    }
+            let mut elapsed = (!simulated).then(|| started.elapsed());
+            if let Some(now) = elapsed {
+                if now > POLL_BUSY_WINDOW {
+                    std::thread::sleep(POLL_INTERVAL);
+                    elapsed = Some(started.elapsed());
                 }
             }
-            if self.read32_poll(mb.status())? == status::PANICKED {
-                let code = self.read32(mb.panic_code())?;
-                // No card reads beyond the panic code itself after a wedge:
-                // the refusal's kind/site/residues ride in the code word
-                // (packed by `dram_read`), so the diagnosis needs no dump
-                // reads. On the simulator the dump record is still read —
-                // it is local memory there, and it exercises the same path.
-                let simulated = self.link.is_simulated();
-                let read = if code & 0xff == crate::wire::PANIC_READ {
-                    if simulated {
-                        Some([
-                            self.read32(crate::device::dump_word(crate::wire::READ_AT))?,
-                            self.read32(crate::device::dump_word(crate::wire::READ_TO))?,
-                            self.read32(crate::device::dump_word(crate::wire::READ_LEN))?,
-                            self.read32(crate::device::dump_word(crate::wire::READ_DONE))?,
-                            self.read32(crate::device::dump_word(crate::wire::READ_KIND))?,
-                        ])
-                    } else {
-                        Some([0, 0, 0, 0, code >> 8])
-                    }
-                } else {
-                    None
-                };
-                let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
-                match read {
-                    Some([at, to, len, done, kind]) if simulated => eprintln!(
-                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: refused read at {at:#x} to {to:#x} len {len} offset {done} kind {} src%16={} dst%16={} len%16={} src%64={} site={} result={:#x}",
-                        self.tile.x(),
-                        self.tile.y(),
-                        match kind.max((code >> 8) & 0xf) {
-                            1 => "alignment",
-                            2 => "length",
-                            3 => "inline-to-L1",
-                            _ => "unrecorded",
-                        },
-                        (code >> 12) & 0xf,
-                        (code >> 16) & 0xf,
-                        (code >> 20) & 0xf,
-                        (code >> 24) & 0x3f,
-                        ["header", "body", "iface", "map"][(code >> 30) as usize & 0x3],
-                        self.read32(mb.result()).unwrap_or(0),
-                    ),
-                    Some(_) => eprintln!(
-                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: refused read kind {} site {} src%16={} dst%16={} len%16={} src%64={}",
-                        self.tile.x(),
-                        self.tile.y(),
-                        match (code >> 8) & 0xf {
-                            1 => "alignment",
-                            2 => "length",
-                            3 => "inline-to-L1",
-                            _ => "unrecorded",
-                        },
-                        ["header", "body", "iface", "map"][(code >> 30) as usize & 0x3],
-                        (code >> 12) & 0xf,
-                        (code >> 16) & 0xf,
-                        (code >> 20) & 0xf,
-                        (code >> 24) & 0x3f,
-                    ),
-                    None => eprintln!(
-                        "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}",
-                        self.tile.x(),
-                        self.tile.y()
-                    ),
-                }
-                let read = read.map(|mut r| {
-                    if r[4] == 0 {
-                        // Pack the whole code tail (kind | residues | site)
-                        // so the marker decodes the read site without the
-                        // dump record having to land.
-                        r[4] = code >> 8;
-                    }
-                    r
-                });
-                self.note_stall("await_word (panic)".into(), Some(mb.status()), Some(status::PANICKED), generation, read);
-                return Err(refused);
-            }
-            if !self.link.is_simulated() && started.elapsed() > POLL_BUSY_WINDOW {
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            let expired = if self.link.is_simulated() {
-                waited >= budget()
-            } else {
-                started.elapsed() >= limit
+            let expired = match elapsed {
+                Some(elapsed) => elapsed >= limit,
+                None => waited >= sim_budget,
             };
+            let check = polls % STATUS_POLL_STRIDE == 0 || expired;
+            if check {
+                // The lost-done class: B consumes a ring slot by moving its
+                // read pointer before the generation runs and publishes `done`
+                // at the end. If the read pointer has passed the slot while its
+                // done word holds a different generation, the generation was
+                // consumed and never completed: refuse at once instead of
+                // waiting the whole bound for a word that cannot change.
+                if let Some(expected) = slot_after {
+                    let held = word;
+                    if held != 0 && held != generation {
+                        let rptr = self.read32_poll(mailbox::launch::Mailbox::b().dump_offset(15, 14))?;
+                        let past = rptr.wrapping_sub(expected);
+                        if past != 0 && past < 0x8000_0000 {
+                            let wptr = self.read32_poll(mailbox::launch::Mailbox::b().dump_offset(15, 13))?;
+                            let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
+                            eprintln!(
+                                "libskamandros: {refused}: tile ({}, {}) ring slot done word {at:#x} holds generation {held}, not the awaited {generation}; B's read pointer {rptr} has passed the slot (write pointer {wptr}) — the generation was consumed and its done word never written",
+                                self.tile.x(),
+                                self.tile.y()
+                            );
+                            self.note_stall("ring done word lost: rptr passed the slot".into(), Some(at), Some(held), generation, None);
+                            return Err(refused);
+                        }
+                    }
+                }
+                if self.read32_poll(status_at)? == status::PANICKED {
+                    return self.wait_panicked(mb, generation);
+                }
+            }
             if expired {
                 // The card is not read after this: a wedged tile stops
                 // answering partway through any walk of its L1 and the host
@@ -3796,7 +3821,87 @@ impl Device {
             }
             self.clock(CYCLES_PER_POLL);
             waited += u64::from(CYCLES_PER_POLL);
+            polls = polls.wrapping_add(1);
         }
+    }
+
+    /// Report and record a `PANICKED` status seen while [`Device::await_word`]
+    /// was waiting for `generation`.
+    fn wait_panicked(&mut self, mb: mailbox::launch::Mailbox, generation: u32) -> Result<(), ttStatus> {
+        let code = self.read32(mb.panic_code())?;
+        // No card reads beyond the panic code itself after a wedge:
+        // the refusal's kind/site/residues ride in the code word
+        // (packed by `dram_read`), so the diagnosis needs no dump
+        // reads. On the simulator the dump record is still read —
+        // it is local memory there, and it exercises the same path.
+        let simulated = self.link.is_simulated();
+        let read = if code & 0xff == crate::wire::PANIC_READ {
+            if simulated {
+                Some([
+                    self.read32(crate::device::dump_word(crate::wire::READ_AT))?,
+                    self.read32(crate::device::dump_word(crate::wire::READ_TO))?,
+                    self.read32(crate::device::dump_word(crate::wire::READ_LEN))?,
+                    self.read32(crate::device::dump_word(crate::wire::READ_DONE))?,
+                    self.read32(crate::device::dump_word(crate::wire::READ_KIND))?,
+                ])
+            } else {
+                Some([0, 0, 0, 0, code >> 8])
+            }
+        } else {
+            None
+        };
+        let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
+        match read {
+            Some([at, to, len, done, kind]) if simulated => eprintln!(
+                "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: refused read at {at:#x} to {to:#x} len {len} offset {done} kind {} src%16={} dst%16={} len%16={} src%64={} site={} result={:#x}",
+                self.tile.x(),
+                self.tile.y(),
+                match kind.max((code >> 8) & 0xf) {
+                    1 => "alignment",
+                    2 => "length",
+                    3 => "inline-to-L1",
+                    _ => "unrecorded",
+                },
+                (code >> 12) & 0xf,
+                (code >> 16) & 0xf,
+                (code >> 20) & 0xf,
+                (code >> 24) & 0x3f,
+                ["header", "body", "iface", "map"][(code >> 30) as usize & 0x3],
+                self.read32(mb.result()).unwrap_or(0),
+            ),
+            Some(_) => eprintln!(
+                "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code:#x}: refused read kind {} site {} src%16={} dst%16={} len%16={} src%64={}",
+                self.tile.x(),
+                self.tile.y(),
+                match (code >> 8) & 0xf {
+                    1 => "alignment",
+                    2 => "length",
+                    3 => "inline-to-L1",
+                    _ => "unrecorded",
+                },
+                ["header", "body", "iface", "map"][(code >> 30) as usize & 0x3],
+                (code >> 12) & 0xf,
+                (code >> 16) & 0xf,
+                (code >> 20) & 0xf,
+                (code >> 24) & 0x3f,
+            ),
+            None => eprintln!(
+                "libskamandros: {refused}: tile ({}, {}) wrote PANICKED while the launch waited for generation {generation}, with panic code {code}",
+                self.tile.x(),
+                self.tile.y()
+            ),
+        }
+        let read = read.map(|mut r| {
+            if r[4] == 0 {
+                // Pack the whole code tail (kind | residues | site)
+                // so the marker decodes the read site without the
+                // dump record having to land.
+                r[4] = code >> 8;
+            }
+            r
+        });
+        self.note_stall("await_word (panic)".into(), Some(mb.status()), Some(status::PANICKED), generation, read);
+        return Err(refused);
     }
 }
 
@@ -4110,6 +4215,14 @@ impl Device {
                 self.arch.name()
             )
         }
+        // The poll window is compared against its own record, so writing
+        // through one window never invalidates the other's.
+        let poll = window == self.link.poll_window();
+        let key = WindowKey { window, tile, base: address, write, ordering };
+        let current = if poll { self.poll_shadow } else { self.shadow };
+        if current == Some(key) {
+            return Ok(());
+        }
         let words = tlb_words(address, tile, write, ordering)?;
         // `libttsim` does not model the static virtual channel: its Blackhole
         // `tlb_translate` refuses any `tlb_cfg2` outside `0xE7`
@@ -4126,13 +4239,6 @@ impl Device {
         } else {
             words
         };
-        // The poll window is compared against its own record, so writing
-        // through one window never invalidates the other's.
-        let poll = window == self.link.poll_window();
-        let current = if poll { self.poll_shadow } else { self.shadow };
-        if current == Some((window, words)) {
-            return Ok(());
-        }
         // The configuration array is 12 bytes per window on Blackhole
         // (`blackhole.c:153-154`, `TLB_REG_SIZE`; UMD `pci_device.cpp:884-890`
         // with `TLB_CFG_REG_SIZE_BYTES`), so *this* session's window is
@@ -4143,11 +4249,10 @@ impl Device {
         for (i, word) in words.iter().enumerate() {
             self.bar_write32(base + 4 * i as u64, *word)?;
         }
-        let programmed = Some((window, words));
         if poll {
-            self.poll_shadow = programmed;
+            self.poll_shadow = Some(key);
         } else {
-            self.shadow = programmed;
+            self.shadow = Some(key);
         }
         Ok(())
     }

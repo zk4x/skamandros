@@ -67,6 +67,7 @@ pub fn trace_enabled() -> bool {
 // stays disabled so a full buffer 0 is an overflow, not a silent switch.
 const TS_CNTL: u64 = 0xFFB1_2200;
 const TS_STATUS: u64 = 0xFFB1_2204;
+const TS_WALL_L: u64 = 0xFFB1_21F0;
 const TS_BUF0_START: u64 = 0xFFB1_2208;
 const TS_BUF0_END: u64 = 0xFFB1_220C;
 const TS_EVENT_BYTES: u64 = 16;
@@ -103,6 +104,13 @@ fn configure_trace(device: &mut Device, tiles: &[((u32, u32), NocCoord)]) -> Res
     Ok(())
 }
 
+/// Zero a tile's timestamper write position and its full+overflow flags
+/// (a status write with bit 0, `configure_trace`). Called at the end of a dump,
+/// with the tile selected, so the next launch's dump is that launch alone.
+fn clear_trace(device: &mut Device) -> Result<(), ttStatus> {
+    device.write32(TS_STATUS, (1 << 0) | (1 << 4))
+}
+
 /// Read one tile's timestamper events after a completed launch and print the
 /// latency accounting: per-role START->PUSHED (firmware push), PUSHED->
 /// RETIRED (compute execution), the mover's entry durations aggregated by op
@@ -114,6 +122,9 @@ fn dump_trace(device: &mut Device, tile: NocCoord) -> Result<(), ttStatus> {
         return Ok(());
     }
     device.select(tile);
+    // The callers dump after every launch, so this dump is cleared at its end
+    // (`clear_trace`); a dump therefore reads exactly the launch that just
+    // finished, not every launch since the stream was configured.
     let status = device.read32(TS_STATUS)?;
     eprintln!(
         "[trace] tile ({}, {}): cntl {:#010x} status {status:#010x} buf0 {:#x}..{:#x} buffer {:#x}",
@@ -126,7 +137,7 @@ fn dump_trace(device: &mut Device, tile: NocCoord) -> Result<(), ttStatus> {
     );
     if status & (1 << 4) != 0 {
         eprintln!("[trace] tile ({}, {}): timestamper OVERFLOWED, events dropped", tile.x(), tile.y());
-        return Ok(());
+        return clear_trace(device);
     }
     for thread in 0..3u32 {
         let mb = mailbox::launch::Mailbox::of(thread);
@@ -135,7 +146,7 @@ fn dump_trace(device: &mut Device, tile: NocCoord) -> Result<(), ttStatus> {
     let n = (status >> 14) as usize;
     if n == 0 {
         eprintln!("[trace] tile ({}, {}): no events (mailbox trace word unset?)", tile.x(), tile.y());
-        return Ok(());
+        return clear_trace(device);
     }
     let mut bytes = vec![0u8; n * TS_EVENT_BYTES as usize];
     device.read_tile_bytes(tile, mailbox::TRACE_BUFFER, &mut bytes)?;
@@ -146,10 +157,80 @@ fn dump_trace(device: &mut Device, tile: NocCoord) -> Result<(), ttStatus> {
         .map(|e| (word(e, 0) >> 3, u64::from(word(e, 4)) | (u64::from(word(e, 8)) << 32)))
         .collect();
     events.sort_by_key(|&(_, cyc)| cyc);
-    eprintln!("[trace] tile ({}, {}): {} events", tile.x(), tile.y(), events.len());
-    for &(tok, cyc) in events.iter().take(48) {
-        let (src, ev) = mailbox::trace::split(tok);
-        eprintln!("[trace]   src{src} ev{ev} detail{} @{cyc}", mailbox::trace::detail(tok));
+    // The launch's attribution, which is the answer the raw events only spell
+    // out: the dispatcher's phase marks (source 5, `firmware/src/corpus.rs`
+    // `DISPATCH_PHASE_*`) partition the launch into fan-out, roles and join;
+    // then each role's loop trips (`SKAM_TIMELINE`, sources 6..10). A dump is
+    // one launch (`clear_trace`). Raw events are the `SKAM_TRACE=2` detail.
+    let level: u32 = std::env::var("SKAM_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1);
+    if let (Some(&(_, first)), Some(&(_, last))) = (events.first(), events.last()) {
+        let total = last.saturating_sub(first);
+        // The tile clock is AICLK; the host read the wall clock across the
+        // await (`SKAM_LAUNCH_TIMING`) and a launch's ticks/µs is that clock.
+        eprintln!("[trace] tile ({}, {}): {} events, span {total} ticks", tile.x(), tile.y(), events.len());
+    }
+    // Phase deltas: consecutive source-5 events, named.
+    let phase = |ev: u32| match ev {
+        1 => "START",
+        2 => "FANOUT",
+        3 => "IFACE",
+        4 => "SETUP",
+        5 => "RELEASED",
+        6 => "JOINED",
+        7 => "WORKERS",
+        8 => "DONE",
+        _ => "?",
+    };
+    let marks: Vec<(u32, u64)> = events.iter().filter(|(t, _)| mailbox::trace::split(*t).0 == 5).map(|&(t, c)| (mailbox::trace::split(t).1, c)).collect();
+    for w in marks.windows(2) {
+        let (ev, start) = w[0];
+        let dt = w[1].1.saturating_sub(start);
+        let tag = match ev {
+            2 => "fan-out: arg blocks drained once, generation posted",
+            5 => "roles: release -> retire",
+            7 => "join: posted worker reports counted by the completion register",
+            _ => "",
+        };
+        eprintln!("[trace]   phase {:<9} {:>7} ticks  {tag}", phase(ev), dt);
+    }
+    // Per-role loop-trip stats (`SKAM_TIMELINE`): deltas between two probes of
+    // the same site are one trip's cycles. A role with no probe is silent.
+    let role_name = |src: u32| match src {
+        6 => "reader",
+        7 => "unpack",
+        8 => "math",
+        9 => "pack",
+        10 => "writer",
+        _ => "",
+    };
+    for src in 6..=10u32 {
+        let mut trips: Vec<u64> = Vec::new();
+        let mut last: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+        for &(tok, cyc) in &events {
+            let (s, ev) = mailbox::trace::split(tok);
+            if s != src || ev != crate::passes::encode::TIMELINE_EVENT {
+                continue;
+            }
+            if let Some(prev) = last.insert(mailbox::trace::detail(tok), cyc) {
+                trips.push(cyc.saturating_sub(prev));
+            }
+        }
+        if trips.is_empty() {
+            continue;
+        }
+        let (mut mn, mut mx, mut tot) = (u64::MAX, 0u64, 0u64);
+        for &t in &trips {
+            mn = mn.min(t);
+            mx = mx.max(t);
+            tot += t;
+        }
+        eprintln!("[trace]   trips {:<7} n={:<3} min={mn} mean={} max={mx} per trip", role_name(src), trips.len(), tot / trips.len() as u64);
+    }
+    if level >= 2 {
+        for &(tok, cyc) in events.iter() {
+            let (src, ev) = mailbox::trace::split(tok);
+            eprintln!("[trace]   src{src} ev{ev} detail{} @{cyc}", mailbox::trace::detail(tok));
+        }
     }
     // Role spans: START(1) -> PUSHED(2) -> RETIRED(3), per source 0..3.
     for src in 0..4u32 {
@@ -796,10 +877,12 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
         refuse!(ttStatus::TT_ERROR_UNSUPPORTED, "the module has no reader, no writer and no compute program, so there is nothing to launch");
     }
     with_device(|device| {
+        let debug = debug_enabled();
+        let trace = trace_enabled();
         let started = launch_timing_enabled().then(std::time::Instant::now);
-        let pending = begin(device, module, params, grid)?;
+        let pending = begin_inner(device, module, params, grid, debug, false)?;
         let submitted = started.map(|at| at.elapsed());
-        pending.await_all(device)?;
+        pending.await_all_with(device, debug, trace)?;
         if let (Some(submitted), Some(started)) = (submitted, started) {
             eprintln!(
                 "launch timing await: {:.3} us (submit {:.3} us, total {:.3} us)",
@@ -813,7 +896,7 @@ pub fn launch(module: &Module, params: &[u64]) -> Result<(), ttStatus> {
 }
 
 /// Where one started launch reports completion.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Cell {
     /// The done word of the ring slot the dispatcher consumed, on the
     /// dispatcher tile.
@@ -831,53 +914,63 @@ enum Cell {
     },
 }
 
+/// The shared state of one pending launch, in one allocation.
+#[derive(Debug)]
+struct PendingState {
+    /// The launch's one completion cell, or `None` for a host-side user event.
+    cell: Option<Cell>,
+    complete: AtomicBool,
+}
+
 /// A launch that has been started and not yet acknowledged: the generation each
 /// started cell must report, and nothing else. [`Pending::await_all`] waits for
 /// them; [`crate::queue`] hands the same value to an event, which is what makes
 /// an OpenCL-shaped queue possible without moving the staging.
 #[derive(Clone, Debug)]
 pub struct Pending {
-    cells: Vec<Cell>,
     /// Shared by every clone: a launch can be waited for twice — the queue's
     /// event and the check-6 write-conflict wait clone the same value — and a
     /// ring slot's done word can be overwritten by a later lap before the
     /// second waiter runs. The first successful wait records completion here,
     /// so the second is idempotent without reading a reused word.
-    complete: Arc<AtomicBool>,
+    state: Arc<PendingState>,
 }
 
 impl Pending {
-    fn new(cells: Vec<Cell>) -> Self {
-        Self { cells, complete: Arc::new(AtomicBool::new(false)) }
+    fn new(cell: Option<Cell>) -> Self {
+        let complete = cell.is_none();
+        Self { state: Arc::new(PendingState { cell, complete: AtomicBool::new(complete) }) }
     }
 
     /// A pending with nothing behind it: a user event.
     #[must_use]
     pub fn empty() -> Self {
-        let pending = Self::new(Vec::new());
-        pending.complete.store(true, Ordering::Relaxed);
-        pending
+        Self::new(None)
     }
 
     /// A launch the dispatcher consumed from ring `slot`: its done word is where
     /// the host hears about it.
     fn slot(tile: NocCoord, at: u32, generation: u32, slot_after: u32, slot: u32) -> Self {
-        Self::new(vec![Cell::Done { tile, at, generation, slot, slot_after }])
+        Self::new(Some(Cell::Done { tile, at, generation, slot, slot_after }))
+    }
+
+    /// Whether completion has already been recorded, with no device access.
+    pub(crate) fn is_complete_flag(&self) -> bool {
+        self.state.complete.load(Ordering::Relaxed)
     }
 
     /// Whether every started cell has reported, without waiting.
     pub fn is_complete(&self, device: &mut Device) -> Result<bool, ttStatus> {
-        if self.complete.load(Ordering::Relaxed) {
+        if self.is_complete_flag() {
             return Ok(true);
         }
-        for cell in &self.cells {
-            let Cell::Done { tile, at, generation, .. } = *cell;
+        if let Some(Cell::Done { tile, at, generation, .. }) = self.state.cell {
             device.select(tile);
             if device.read32_poll(u64::from(at))? != generation {
                 return Ok(false);
             }
         }
-        self.complete.store(true, Ordering::Relaxed);
+        self.state.complete.store(true, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -885,28 +978,33 @@ impl Pending {
     /// Idempotent: neither `ACK` nor a done word is cleared by its launch, and a
     /// completion already recorded here survives a ring slot's reuse.
     pub fn await_all(&self, device: &mut Device) -> Result<(), ttStatus> {
-        if self.complete.load(Ordering::Relaxed) {
+        let debug = debug_enabled();
+        let trace = trace_enabled();
+        self.await_all_with(device, debug, trace)
+    }
+
+    fn await_all_with(&self, device: &mut Device, debug: bool, trace: bool) -> Result<(), ttStatus> {
+        if self.is_complete_flag() {
             return Ok(());
         }
-        for cell in &self.cells {
-            let Cell::Done { tile, at, generation, slot, slot_after } = *cell;
+        if let Some(Cell::Done { tile, at, generation, slot, slot_after }) = self.state.cell {
             device.select(tile);
             let mb = mailbox::launch::Mailbox::b();
-            if debug_enabled() {
+            if debug {
                 eprintln!("[launch] await: tile ({}, {}) done word {at:#x} == generation {generation}", tile.x(), tile.y(),);
                 debug_niu(device, "before");
             }
             device.await_done(mb, at, generation, Some(slot_after))?;
-            if trace_enabled() {
+            if trace {
                 dump_trace(device, tile)?;
             }
             device.note_slot_acked(slot, generation);
-            if debug_enabled() {
+            if debug {
                 debug_niu(device, "after");
                 eprintln!("[launch] await: cell complete");
             }
         }
-        self.complete.store(true, Ordering::Relaxed);
+        self.state.complete.store(true, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -939,12 +1037,37 @@ fn debug_niu(device: &mut Device, when: &str) {
 /// queue's enqueue.
 pub fn launch_begin(module: &Module, params: &[u64]) -> Result<Pending, ttStatus> {
     let grid = resolve_grid(module, params)?;
-    with_device(|device| begin(device, module, params, grid))
+    with_device(|device| {
+        let debug = debug_enabled();
+        begin_inner(device, module, params, grid, debug, true)
+    })
 }
 
 /// Wait for a started launch from outside the device lock.
+///
+/// The host's own share of a launch is only what this wait measures; the
+/// kernel's span is the firmware's `SKAM_TRACE` timestamps. Printing both
+/// separates "the launch is slow" from "the kernel is slow".
 pub fn await_pending(pending: &Pending) -> Result<(), ttStatus> {
-    with_device(|device| pending.await_all(device))
+    let started = launch_timing_enabled().then(std::time::Instant::now);
+    // The tile's free-running wall clock (`DebugTimestamper.md`: one tick per
+    // tile cycle). Taken across the wait it says how many cycles the launch
+    // actually occupied, which is the only way to read a kernel's span against
+    // the host's microseconds: the timestamper's tick rate is the tile clock,
+    // not a documented constant.
+    let clock = |device: &mut Device| -> u64 {
+        let lo = device.read32(TS_WALL_L).unwrap_or(0) as u64;
+        let hi = device.read32(TS_WALL_L + 4).unwrap_or(0) as u64;
+        (hi << 32) | lo
+    };
+    let before = started.map(|_| with_device(|device| Ok(clock(device)))).transpose()?;
+    let result = with_device(|device| pending.await_all(device));
+    if let (Some(started), Some(before)) = (started, before) {
+        let us = started.elapsed().as_secs_f64() * 1e6;
+        let ticks = with_device(|device| Ok(clock(device))).unwrap_or(0).wrapping_sub(before);
+        eprintln!("launch timing wait: {us:.3} us, {ticks} tile ticks => {:.0} MHz", ticks as f64 / us / 1000.0);
+    }
+    result
 }
 
 /// Whether a started launch has been acknowledged, from outside the device
@@ -956,6 +1079,22 @@ pub fn pending_complete(pending: &Pending) -> Result<bool, ttStatus> {
 /// Start `module` without waiting for it: the staging and the generation are
 /// [`launch`]'s, and the returned [`Pending`] is its second half.
 pub fn begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2]) -> Result<Pending, ttStatus> {
+    let debug = debug_enabled();
+    begin_inner(device, module, params, grid, debug, true)
+}
+
+/// The launch's start half. `debug` is the launch's one `SKAM_DEBUG` read;
+/// `track_writes` records the launch's written buffers for a later launch's
+/// conflict check. The synchronous path holds the device lock through its await
+/// and completes before it releases, so it never needs that record.
+fn begin_inner(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2], debug: bool, track_writes: bool) -> Result<Pending, ttStatus> {
+    // Each tensor argument must hold the parameter it declares, checked before
+    // any device state changes: a short one makes the body walk past the
+    // caller's allocation (the wedge class).
+    if let Some(reason) = capacity_refusal(device, module, params) {
+        eprintln!("libskamandros: {}: {reason}", ttStatus::TT_ERROR_ARGUMENT);
+        return Err(ttStatus::TT_ERROR_ARGUMENT);
+    }
     // A device a timeout left stranded refuses before any card access; the
     // latch's only clear is a reopen (`runtime::init`).
     device.refuse_if_wedged()?;
@@ -970,17 +1109,23 @@ pub fn begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         }
         return Ok(Pending::empty());
     }
-    // The launch argument's capacity was checked against the parameter's
-    // declaration by the ABI's entry (`runtime::check_param_capacity`), before
-    // anything was touched, so its refusal carries the reason.
     // The addresses this launch writes, from the compiler's body-derived set.
     // A launch that would write one an unfinished launch wrote waits for that
     // launch first: two launches racing one answer buffer are invisible to a
-    // per-launch check (`wait_for_written_buffers`).
+    // per-launch check (`wait_for_written_buffers`). When this launch will not
+    // record its write set and no launch is outstanding, there is nothing to
+    // compare or remember.
     let mark = launch_timing_enabled().then(std::time::Instant::now);
-    let written = written_addresses(module, params);
+    let outstanding = device.has_outstanding_writes();
+    let written = if module.written.is_empty() || (!track_writes && !outstanding) {
+        Vec::new()
+    } else {
+        written_addresses(module, params)
+    };
     let listed = mark.map(|at| at.elapsed());
-    device.wait_for_written_buffers(&written, module.hash)?;
+    if !written.is_empty() || outstanding {
+        device.wait_for_written_buffers(&written, module.hash)?;
+    }
     if let (Some(started), Some(listed)) = (mark, listed) {
         eprintln!(
             "launch timing write check: written addresses {:.3} us, conflict scan {:.3} us",
@@ -988,10 +1133,10 @@ pub fn begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
             (started.elapsed() - listed).as_secs_f64() * 1.0e6
         );
     }
-    let before = device.host_l1_bytes();
-    match run_begin(device, module, params, grid) {
+    let before = debug.then(|| device.host_l1_bytes());
+    match run_begin(device, module, params, grid, debug) {
         Ok(pending) => {
-            if debug_enabled() {
+            if let Some(before) = before {
                 let after = device.host_l1_bytes();
                 eprintln!(
                     "launch: host L1 bytes {} -> {} (this launch staged {}), host DRAM bytes {}",
@@ -1001,7 +1146,9 @@ pub fn begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
                     device.host_dram_bytes(),
                 );
             }
-            device.note_written_buffers(written, pending.clone(), module.hash);
+            if track_writes {
+                device.note_written_buffers(written, pending.clone(), module.hash);
+            }
             Ok(pending)
         }
         Err(status) => Err(status),
@@ -1041,45 +1188,47 @@ pub fn upload_module(module: &Module) -> Result<(), ttStatus> {
 /// pages past the end of the caller's allocation, the NoC write is never
 /// acknowledged, and the launch times out with no wrong value to point at.
 ///
-/// The caller (the ABI's launch entry) runs this before it touches any state,
-/// so the refusal carries its reason; a handle that is not a live allocation
-/// is left to `args_for`'s own refusal, which names that one cause.
+/// The launch path runs the same scan inside `begin` before it touches any
+/// state, so the refusal carries its reason on every launch entry; a handle
+/// that is not a live allocation is left to `args_for`'s own refusal, which
+/// names that one cause.
 pub fn check_param_capacity(module: &Module, params: &[u64]) -> Result<(), String> {
     // No open device means no launch: the launch path reports that by itself.
-    let Ok(refusals) = with_device(|device| Ok(capacity_scan(device, module, params))) else {
+    let Ok(refusal) = with_device(|device| Ok(capacity_refusal(device, module, params))) else {
         return Ok(());
     };
-    let Some(first) = refusals.first().cloned() else {
+    let Some(reason) = refusal else {
         return Ok(());
     };
-    eprintln!("libskamandros: {}: {first}", ttStatus::TT_ERROR_ARGUMENT);
-    Err(first)
+    eprintln!("libskamandros: {}: {reason}", ttStatus::TT_ERROR_ARGUMENT);
+    Err(reason)
 }
 
-/// The scan behind [`check_param_capacity`]: every argument that cannot hold
-/// its declared parameter, as the refusal's message.
-fn capacity_scan(device: &Device, module: &Module, params: &[u64]) -> Vec<String> {
-    let mut refusals = Vec::new();
+/// The refusal behind [`check_param_capacity`]: the first argument that cannot
+/// hold its declared parameter, as the refusal's message.
+fn capacity_refusal(device: &Device, module: &Module, params: &[u64]) -> Option<String> {
     for (index, kind) in module.params.iter().enumerate() {
         let (crate::compile::ParamKind::Tensor { .. } | crate::compile::ParamKind::TensorMut { .. }) = *kind else {
             continue;
         };
         let Some(&declared) = module.param_bytes.get(index) else {
-            refusals.push(format!(
+            return Some(format!(
                 "parameter {index} is a tensor, but the module carries no declared size for it ({} sizes for {} parameters)",
                 module.param_bytes.len(),
                 module.params.len()
             ));
+        };
+        let Some(&word) = params.get(index) else {
             continue;
         };
-        let Some(live) = device.interleaved_at(params[index]) else {
+        let Some(live) = device.interleaved_at(word) else {
             continue;
         };
         if let Some(message) = capacity_error(index, declared, live.bytes as u64, live.page) {
-            refusals.push(message);
+            return Some(message);
         }
     }
-    refusals
+    None
 }
 
 /// The refusal for a parameter whose allocation cannot hold its declaration,
@@ -1094,6 +1243,9 @@ fn capacity_scan(device: &Device, module: &Module, params: &[u64]) -> Vec<String
 /// declares it — bytes of whole pages — so a program that names 17 pages needs
 /// 17 pages, however small the logical shape of its caller's tensor.
 fn capacity_error(index: usize, declared: u64, allocated: u64, page: u32) -> Option<String> {
+    if allocated >= declared {
+        return None;
+    }
     let page = u64::from(page).max(1);
     let padded = allocated.div_ceil(page) * page;
     (padded < declared).then(|| {
@@ -1273,7 +1425,7 @@ fn args_for(
     Ok(arrays)
 }
 
-fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2]) -> Result<Pending, ttStatus> {
+fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2], debug: bool) -> Result<Pending, ttStatus> {
     // Which programs this target can run: the card writes the unpacker's
     // tile-descriptor program tail, which `ttsim` refuses, so the compiler
     // emitted both sets and the launch picks one (`Module::silicon_cores`).
@@ -1344,13 +1496,10 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     timing.add("dram barrier", mark);
 
     // The logical grid the module asks for, as physical tiles, row-major. Each
-    // tile's logical coordinate is what `grid.x`/`grid.y` read.
-    let mut tiles = Vec::with_capacity(grid[0] as usize * grid[1] as usize);
-    for y in 0..grid[1] {
-        for x in 0..grid[0] {
-            tiles.push(((x, y), device.tile_at(x, y)?));
-        }
-    }
+    // tile's logical coordinate is what `grid.x`/`grid.y` read. The mapping is
+    // fixed for the open chip, so a repeat grid clones the resolved list
+    // instead of resolving every tile again (`device::tiles_for`).
+    let tiles = device.tiles_for(grid)?;
     // Which processors the launch starts. Only RISCV B reads it: it starts the
     // reader's and the writer's cores and the three Tensors threads itself.
     let mut enables = 0u32;
@@ -1377,7 +1526,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     // advances the CB pointers in it.
     let interface = &module.iface_words;
     let args_words = module.args_words as usize;
-    if crate::runtime::debug_enabled() {
+    if debug {
         eprintln!(
             "launch: grid {}x{} cbs {} iface {} words at {:#x} (pristine {:#x}) args_words {} \
              reader {} writer {} cores {:?} program_end {:#x}",
@@ -1439,7 +1588,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     // that follows another installation is never refused.
     let ring = if ring_reuse {
         let ring = device.ring().expect("ring_reuse requires an installed ring");
-        if debug_enabled() {
+        if debug {
             eprintln!(
                 "[launch] ring cached: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} head {}",
                 ring.dispatcher.x(),
@@ -1456,7 +1605,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         if let Some(previous) = device.ring() {
             device.select(previous.dispatcher);
             let mb = mailbox::launch::Mailbox::b();
-            if debug_enabled() {
+            if debug {
                 eprintln!(
                     "[launch] previous ring: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} head {}",
                     previous.dispatcher.x(),
@@ -1484,7 +1633,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
                     continue;
                 };
                 let done = device.read32(u64::from(ring_done_at(previous, slot)))?;
-                if debug_enabled() {
+                if debug {
                     eprintln!(
                         "[launch] previous slot {slot}/{}: done_at {:#x} generation {generation} done {done}{}",
                         previous.depth,
@@ -1538,7 +1687,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
             args_words: args_words as u32,
             module: fingerprint,
         };
-        if debug_enabled() {
+        if debug {
             eprintln!(
                 "[launch] ring install: dispatcher ({}, {}) base {:#x} depth {} stride {} args_words {} grid {}x{}",
                 ring.dispatcher.x(),
@@ -1560,7 +1709,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     // The absolute address and length of each role program, so a traced pc is
     // looked up in the encoded listing (`SKAM_DEBUG=5`) as `(pc - base) / 4`, and
     // a pc window is read without grepping the instruction word.
-    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_RAW) {
+    if debug && crate::passes::debug::debug_at(crate::passes::debug::DEBUG_RAW) {
         let lengths = [
             module.reader().len(),
             module.writer().len(),
@@ -1612,8 +1761,9 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     // only the config beside them.
     // A reused ring over a grid whose every tile is already configured has no
     // tile to stage, so the per-tile walk is skipped whole rather than
-    // re-checked 120 times.
-    let skip_staging = ring_reuse && device.all_configured(&tiles);
+    // re-checked 120 times; `all_configured` remembers the grid it answered
+    // true for, so a repeat launch costs one comparison.
+    let skip_staging = ring_reuse && device.all_configured(grid, &tiles);
     let mark = timing.started();
     #[cfg(feature = "firmware")]
     if device.arch() == crate::device::Architecture::Blackhole && !skip_staging {
@@ -1896,12 +2046,12 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         // overwriting the cbs and the pristine interface table the firmware
         // does not re-read on a same-module relaunch.
         device.note_staging(module.staging_at, module.staging_bytes, module.program_end, module.hash);
-        return dispatch_launch(device, module, params, grid, dispatcher, record, ring);
+        return dispatch_launch(device, module, params, grid, dispatcher, record, ring, debug);
     }
     // Every tile is staged: start the grid from the root and join it through
     // the slot's done word.
     device.select(dispatcher);
-    if debug_enabled() {
+    if debug {
         eprintln!("libskamandros: staging launch from root ({}, {}): grid {}x{}", dispatcher.x(), dispatcher.y(), grid[0], grid[1],);
     }
     // Every program, argument word and descriptor of every tile is staged; the
@@ -1925,7 +2075,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
         }
         device.seed_generation(seen);
         let generation = device.next_generation();
-        if debug_enabled() {
+        if debug {
             eprintln!(
                 "[launch] install slot 0/{}: generation_at {:#x} done_at {:#x} -> generation {generation}",
                 ring.depth,
@@ -1957,7 +2107,7 @@ fn run_begin(device: &mut Device, module: &Module, params: &[u64], grid: [u32; 2
     // come from the module's DRAM record on the first generation.
     device.note_ring(ring);
     device.note_staging(module.staging_at, module.staging_bytes, module.program_end, module.hash);
-    if debug_enabled() {
+    if debug {
         eprintln!("[launch] install done: {} tiles, ring staged, head {}", tiles.len(), device.ring_head(),);
     }
     timing.finish("install submit");
@@ -1984,9 +2134,10 @@ fn dispatch_launch(
     dispatcher: NocCoord,
     record: crate::program_cache::Record,
     ring: crate::device::Ring,
+    debug: bool,
 ) -> Result<Pending, ttStatus> {
     device.select(dispatcher);
-    if debug_enabled() {
+    if debug {
         eprintln!("libskamandros: launch fanned out from tile ({}, {}) over {} tiles", dispatcher.x(), dispatcher.y(), grid[0] * grid[1]);
     }
     let mut timing = LaunchTiming::new(grid[0] * grid[1]);
@@ -1996,7 +2147,7 @@ fn dispatch_launch(
     let slot = device.ring_head() % depth;
     let tag_at = ring_header_at(ring, slot);
     let done_at = ring_done_at(ring, slot);
-    if debug_enabled() {
+    if debug {
         eprintln!(
             "[launch] ring slot {slot}/{depth}: tag_at {tag_at:#x} done_at {done_at:#x} head {} base {:#x} stride {}",
             device.ring_head(),
@@ -2073,7 +2224,10 @@ fn dispatch_launch(
             words.extend_from_slice(&args);
             words.resize(8 + writer as usize / 4, 0);
             words.extend_from_slice(&writer_args);
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            // The composed image goes to the cache as an `Arc` and to this
+            // launch's window write as the same shared bytes: a repeat launch
+            // of this tuple clones the refcount, not the record.
+            let bytes: Arc<[u8]> = Arc::from(words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
             device.note_slot_image(module.hash, params, grid, dispatcher, bytes.clone());
             bytes
         }

@@ -81,12 +81,16 @@ impl Event {
             }
         };
         if let Some(pending) = pending {
-            let result = runtime::await_pending(&pending);
-            let mut state = self.state();
-            *state = match result {
-                Ok(()) => State::Complete,
-                Err(status) => State::Failed(status),
-            };
+            match runtime::await_pending(&pending) {
+                Ok(()) => {
+                    *self.state() = State::Complete;
+                    return Ok(());
+                }
+                Err(status) => {
+                    *self.state() = State::Failed(status);
+                    return Err(status);
+                }
+            }
         }
         match &*self.state() {
             State::Complete => Ok(()),
