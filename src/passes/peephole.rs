@@ -97,6 +97,16 @@ fn move_source(op: &Op) -> Option<(u8, u8)> {
     }
 }
 
+/// A RoCC `cmdbuf_wr_reg` takes its operand in `rs1`, and the decoder does not
+/// implement `rs1 = x0`: the Quasar sim refuses the word with
+/// `UnimplementedFunctionality: rv64_rocc: funct3=2 r_src0=0` (the gather e2e,
+/// 2026-12-16), and the RoCC words in tt-isa were measured from SFPI compiler
+/// output, which never emits `rs1 = x0`. A copy-prop rename that would move
+/// such an op's source to x0 is refused, and the move stays.
+fn rocc_wr_reg_operand_zero(op: &Op) -> bool {
+    matches!(op, Op::CmdbufWrReg { value: reg::ZERO, .. })
+}
+
 fn op_words(op: &Op, fence: bool) -> Result<usize, ttStatus> {
     let n = match op {
         Op::Li { .. } => 2,
@@ -337,6 +347,10 @@ fn copy_prop_run(run: &mut Vec<(usize, Op)>) -> bool {
                 ok = false;
                 break;
             }
+            if rocc_wr_reg_operand_zero(&new_op) {
+                ok = false;
+                break;
+            }
             edits.push((j, new_op));
         }
         if !ok {
@@ -384,7 +398,17 @@ fn backward_dce_run(run: &mut Vec<(usize, Op)>) -> bool {
 }
 
 fn optimize_run(run: &mut Vec<(usize, Op)>) {
-    for _ in 0..64 {
+    // `copy_prop_run` deletes one move per call, and a large unrolled body can
+    // hold hundreds of them: q4_0_gate_block8's reader run (~9.4k ops) needs
+    // 337 iterations, far past a fixed 64 (the quasar e2e abort, 2026-12-16).
+    // The budget scales with the run: every iteration makes at least one unit
+    // of progress (a deletion or a fold) and there are at most `run.len()` of
+    // them, so a legitimate chain converges. The transforms are monotone (they
+    // only delete ops or rename reads to an equivalent source), so the cap is
+    // a safety net against a bug, not a bound on real work; a program that
+    // converges under the old 64 takes the identical path.
+    let budget = run.len() + 64;
+    for _ in 0..budget {
         let mut changed = false;
         if forward_run(run) {
             changed = true;
@@ -399,7 +423,7 @@ fn optimize_run(run: &mut Vec<(usize, Op)>) {
             return;
         }
     }
-    unreachable!("machine_peephole: a straight run did not converge in 64 iterations");
+    unreachable!("machine_peephole: a straight run did not converge in {budget} iterations");
 }
 
 fn is_barrier(op: &Op) -> bool {

@@ -14901,3 +14901,69 @@ pre-existing baseline (a_causal_mask, a_copy_index_page GRID,
 a_fused_matmul_transpose UNSUPPORTED x2, abort at a_gather
 `rv64_rocc: funct3=2 r_src0=0`; a_dynamic_row_copy now `ok` there — the LICM
 fix). LOC gate red, allowed: 30998 >= 30000 code lines in src.
+
+### The reader peephole renamed a RoCC cmdbuf_wr_reg source to x0; the quasar decoder refuses it (2026-12-16)
+
+`a_gather_is_pure_data_movement` aborted on the quasar sim with
+`UnimplementedFunctionality: rv64_rocc: funct3=2 r_src0=0` once the restored
+`machine_peephole` ran (commit 215ae5595); with the pass off the test passed.
+Root cause, from the op-level and encoded-stream diff (SKAM_DEBUG=5,
+`/tmp/opencode/gather_peep_{on,off}.txt`):
+
+- The reader prologue computes `Srl x7 = x15 >> 4` with x15 = 0; the peephole's
+  `forward_run` folds it to the register move `Addi x7, x0, 0`.
+- `copy_prop_run` then renames every read of x7 up to the next write to x0 and
+  deletes the move — including the read inside
+  `CmdbufWrReg { buffer: 1, register: 40, value: 7 }`, which became `value: 0`
+  (encoded `0xd000200b cmdbuf_wr_reg 1, 40, zero`, gather_peep_on.txt:634;
+  peephole-off: `cmdbuf_wr_reg 1, 40, x7`).
+- The rename is data-equivalent (x7 held 0) but not encoding-equivalent: a RoCC
+  `cmdbuf_wr_reg` takes its operand in `rs1` (`tt-isa` quasar issue.rs:82,
+  `funct3 = FN_WRITE_REG = 2`), and the decoder does not implement `rs1 = x0` —
+  the sim aborts on the word; the tt-isa RoCC words were measured from SFPI
+  compiler output (`-mcpu=tt-qsr64-rocc`), which never emits `rs1 = x0`.
+- The other peephole rewrites in the stream are sound: the deleted x27 chain
+  (`Srl x27 = x26 >> 7`, written twice, read nowhere) is dead, and the folded
+  constant chains feed only dead or folded ops.
+
+Fix (`src/passes/peephole.rs`): `copy_prop_run` refuses a rename whose result
+would put x0 in a RoCC wr-reg operand — `rocc_wr_reg_operand_zero` guard after
+`subst_reads`; the move stays and the op keeps its original source register.
+The pass stays enabled; no MirOp/encoding change. `subst_reads` has no other
+caller, so LICM cannot produce the word either. Datum: gather `ok` on quasar
+sim with the peephole on; BH sim e2e 145/0/49 unchanged.
+
+A second peephole failure surfaced once gather stopped aborting the quasar
+suite: `the_eight_page_nibble_block_compiles` (programs/q4_0_gate_block8.ir)
+panicked at the convergence `unreachable!` — the HEAD peephole panics on it
+too (peephole.rs:402 there, :416 with the guard), so it is a pre-existing
+peephole bug the gather abort had been hiding, not fallout of the ROCC guard.
+Root cause: `copy_prop_run` deletes one move per call, and the unrolled body
+of this kernel holds hundreds of `Add xD = xS + x0` copies (each consumed by
+the next op, so backward_dce's global liveness keeps them; only copy-prop
+removes them, renaming the consumer's read). The run (~9.4k ops) needs 337
+iterations; the fixed 64 cap was ~5x too small. Measured: converges at 337 in
+896 ms (debug). Fix: the iteration budget scales with the run
+(`run.len() + 64`) — every iteration makes at least one unit of progress and
+the transforms are monotone (deletions, or renames to an equivalent source),
+so the cap is a safety net, not a bound; a program converging under the old 64
+takes the identical path, which is why BH (all under 64) is byte-identical.
+Datum: `the_eight_page_nibble_block_compiles` `ok` on quasar sim; BH sim
+145/0/49 unchanged.
+
+Quasar baseline note: with the gather abort gone, the full quasar e2e shows 22
+failing tests that the abort had hidden (a_bfp8_prefill_field,
+a_block_matmuls_bf8, a_causal_mask, a_copy_index_page GRID,
+a_fused_matmul_transpose x2 UNSUPPORTED, a_loop_body, a_loop_carried_region,
+a_narrow_multiply, an_f32_transpose, a_page_copies_back, a_ring_returns,
+a_scale_loop, a_spilled_accumulator, a_striped_page x2, a_transposed_matmul,
+a_tt_metal_mcast, max_col, softmax, softmax_then_attention,
+sum_row_of_a_nested_fold). All 22 fail identically with the peephole disabled
+(`/tmp/opencode/quasar_nopeep_full.txt`: 118 passed / 27 failed there, a
+superset) — none is caused by the peephole or its fix. The quasar **sim**
+additionally wedges mid-run (`TT_ERROR_DEVICE_WEDGED`, a launch timeout
+stranding a tile) in both the peephole-off and the fixed runs — pre-existing
+sim instability, not the card (the card e2e runs clean, 145/0/49); it strands
+three more tests (`the_recorded_fused_body`, `two_live_values_pack`,
+`zz_expand_two_pages`, the last failing with the wedge in both runs). They are
+the quasar baseline, out of this task.
