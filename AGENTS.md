@@ -5,12 +5,10 @@
 Before any experiment, optimization or hypothesis, grep NOTES.md for the
 mechanism and its key words (`depth`, the op, the kernel, the shape) and quote
 the entry number beside the claim. A recorded rejection stays rejected unless
-the owner overrides it; re-running a recorded experiment is a failed session,
-not a measurement — the same depth experiment was re-run four days running
-because NOTES was not read. Record every result (command, clock, commit) in
-NOTES.md in the turn it lands; an unrecorded result does not exist next
-session. Card runs are free and are where timing comes from: spend as many as
-an unrecorded hypothesis needs, never one on a recorded rejection.
+the owner overrides it; re-running one is a failed session, not a measurement.
+Record every result (command, clock, commit) in NOTES.md in the turn it lands;
+an unrecorded result does not exist. Card runs are free and are the timing
+source: spend as many as a hypothesis needs, never one on a recorded rejection.
 
 ## Compression is a multi-criteria optimization
 
@@ -86,8 +84,8 @@ lane or L1 base writes the slab entry, never the ops.
 **No other compilation state exists.** A pass may have any number of private
 helpers and structs, but they are local to the call: built from the `Kernel`,
 dropped when the pass returns. Nothing between passes — no cache, no side table,
-no static, no "current program". Device and module state (`device.rs`,
-`runtime.rs`, `module.rs`, `kmd.rs`) is the host's, not the compiler's.
+no static, no "current program". Device/module state (`device.rs`, `runtime.rs`,
+`module.rs`, `kmd.rs`) is the host's, not the compiler's.
 
 **Every pass is a method on `Kernel` that mutates it**, one file per pass under
 `src/passes/`:
@@ -107,6 +105,9 @@ A read-only projection (the encoders, the printers) takes `&self`.
 
 1. **lowering** (`passes/lower.rs`) — every text op is rewritten into the
    machine ops that implement it, in place.
+**Lowering is naive and correct; optimization belongs in a pass** (owner, 2026-12-16):
+`lower.rs` emits the simple correct sequence; hoisting, strength reduction and
+fusion are later passes. A lowering branch is only for semantics, never speed.
 2. **allocation** (`passes/alloc.rs`) — every id is settled onto a physical
    slot.
 3. **fusion** (`passes/alloc.rs`, `passes/optimize.rs`) — the row bodies and the
@@ -117,9 +118,8 @@ A read-only projection (the encoders, the printers) takes `&self`.
    pack (`passes/optimize.rs::reg_sync`).
 5. **every other optimization**, then the deadlock model and the encoders.
 
-Placement is a decision about what a pass needs, not a fact about which type it
-takes. A pass that changes the op order belongs before the deadlock model, which
-walks the ops the launch actually runs.
+Placement depends on what a pass needs; an op-order change belongs before the
+deadlock model, which walks the ops the launch actually runs.
 
 ## The ISA op is the op, 1:1
 
