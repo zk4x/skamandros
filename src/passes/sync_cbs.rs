@@ -1550,7 +1550,7 @@ impl Kernel {
                     };
                     if s <= wait_at && wait_at <= e && pop_at > e {
                         // Anchor *inside* the body: the pop is applied with
-                        // `insert_after`, so the body's `endloop` would put it
+                        // `insert_op_after`, so the body's `endloop` would put it
                         // outside the branch. The branch's last op is inside.
                         let inside = self.ops().filter(|(id, _)| p.position.get(id).copied() == Some(e - 1)).map(|(id, _)| id).next();
                         let Some(inside) = inside else {
@@ -1976,9 +1976,9 @@ impl Kernel {
         // valid. A write is one page, so `n` is one throughout.
         for (at, op, before) in p.edits {
             if before {
-                self.insert_before(at, OpKind::Virtual, op);
+                self.insert_op_before(at, OpKind::Virtual, op);
             } else {
-                self.insert_after(at, OpKind::Virtual, op);
+                self.insert_op_after(at, OpKind::Virtual, op);
             }
         }
         dedup_pushes(self)?;

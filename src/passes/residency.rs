@@ -208,9 +208,9 @@ fn apply(k: &mut Kernel, plans: &[Resident]) -> Result<(), ttStatus> {
         let mut decl_at = plan.buffer;
         let mut store_at = plan.store;
         for load in plan.loads.iter().skip(1) {
-            let cb = k.insert_after(decl_at, OpKind::Virtual, Op::CbId { dtype, page, len });
+            let cb = k.insert_op_after(decl_at, OpKind::Virtual, Op::CbId { dtype, page, len });
             decl_at = cb;
-            store_at = k.insert_after(store_at, OpKind::Virtual, Op::store(src, cb, offset, shape, false));
+            store_at = k.insert_op_after(store_at, OpKind::Virtual, Op::store(src, cb, offset, shape, false));
             match &mut k.ops[*load].op {
                 Op::Load { buffer, .. } => *buffer = cb,
                 _ => {

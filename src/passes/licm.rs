@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::dtype::DType;
-use crate::kernel::{Core, Kernel, Op, PackMask};
+use crate::kernel::{Core, Kernel, Op, OpId, OpKind, PackMask};
 use crate::status::ttStatus;
 
 /// The configuration state a hoistable op writes.
@@ -467,7 +467,8 @@ impl Kernel {
     pub fn licm(&mut self) -> Result<(), ttStatus> {
         hoist_pack_config(self);
         let original = self.snapshot();
-        let mut inserts: HashMap<usize, Vec<(Core, Op)>> = HashMap::new();
+        let ids: Vec<OpId> = self.ops_with_kind().map(|(id, _, _)| id).collect();
+        let mut inserts: HashMap<usize, Vec<OpId>> = HashMap::new();
         let mut moved: HashSet<usize> = HashSet::new();
 
         for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
@@ -503,9 +504,10 @@ impl Kernel {
                 let Some(&anchor) = moves.get(&item.at) else {
                     continue;
                 };
+                let _ = core;
                 let global = positions[item.at];
                 let anchor = positions[anchor];
-                inserts.entry(anchor).or_default().push((core, item.op.clone()));
+                inserts.entry(anchor).or_default().push(ids[global]);
                 moved.insert(global);
             }
         }
@@ -513,17 +515,13 @@ impl Kernel {
         if moved.is_empty() {
             return Ok(());
         }
-        let mut out = Vec::with_capacity(original.len());
-        for (at, entry) in original.iter().enumerate() {
+        for (at, &anchor) in ids.iter().enumerate().take(original.len()) {
             if let Some(hoisted) = inserts.get(&at) {
-                out.extend(hoisted.iter().cloned());
+                for &id in hoisted {
+                    self.move_op_before(id, anchor);
+                }
             }
-            if moved.contains(&at) {
-                continue;
-            }
-            out.push(entry.clone());
         }
-        self.set_ops(out);
         Ok(())
     }
 }
@@ -539,39 +537,35 @@ impl Kernel {
 /// pack's first blocking op: the packer is then configured while math still
 /// owns `DstId`, instead of after the wait.
 pub(super) fn hoist_pack_config(m: &mut Kernel) {
+    let ids: Vec<OpId> = m.ops_with_kind().map(|(id, _, _)| id).collect();
     let mut current: Option<(DType, PackMask, bool)> = None;
-    let mut kept = 0usize;
-    let mut ops = Vec::with_capacity(m.len());
-    for (core, op) in m.take_ops() {
-        if core == Core::Pack {
-            if let Op::SetPackConfig { dtype, mask, l1_acc } = op {
+    let mut kept: Vec<OpId> = Vec::new();
+    for &id in &ids {
+        if m.ops[id].kind == OpKind::Pack {
+            if let Op::SetPackConfig { dtype, mask, l1_acc } = m.ops[id].op {
                 let key = (dtype, mask, l1_acc);
                 if current == Some(key) {
+                    m.unlink(id);
                     continue;
                 }
                 current = Some(key);
-                kept += 1;
-            }
-        }
-        ops.push((core, op));
-    }
-    if kept == 1 {
-        let src = ops.iter().position(|(core, op)| *core == Core::Pack && matches!(op, Op::SetPackConfig { .. }));
-        if let Some(src) = src {
-            let pos = ops[..src].iter().position(|(core, op)| {
-                *core == Core::Pack
-                    && matches!(
-                        op,
-                        Op::SemWait { .. } | Op::SemWaitNoGet { .. } | Op::SemWaitFree { .. } | Op::CbWait { .. } | Op::CbReserve { .. } | Op::WaitPacker
-                    )
-            });
-            if let Some(pos) = pos {
-                let cfg = ops.remove(src);
-                ops.insert(pos, cfg);
+                kept.push(id);
             }
         }
     }
-    m.set_ops(ops);
+    if kept.len() == 1 {
+        let src = kept[0];
+        let before = ids.iter().take_while(|&&id| id != src).copied().find(|&id| {
+            m.ops[id].kind == OpKind::Pack
+                && matches!(
+                    m.ops[id].op,
+                    Op::SemWait { .. } | Op::SemWaitNoGet { .. } | Op::SemWaitFree { .. } | Op::CbWait { .. } | Op::CbReserve { .. } | Op::WaitPacker
+                )
+        });
+        if let Some(target) = before {
+            m.move_op_before(src, target);
+        }
+    }
 }
 
 // Helper functions for peephole pass (extracted from 4a6c implementation)

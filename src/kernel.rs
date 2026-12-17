@@ -452,7 +452,7 @@ impl Kernel {
 
     /// Insert `op` before `at`, in the same phase and role as `at` unless
     /// `kind` says otherwise.
-    pub fn insert_before(&mut self, at: OpId, kind: impl Into<OpKind>, op: Op) -> OpId {
+    pub fn insert_op_before(&mut self, at: OpId, kind: impl Into<OpKind>, op: Op) -> OpId {
         let prev = self.ops[at].prev;
         let id = self.ops.push(OpLinked { prev, next: at, kind: kind.into(), op });
         self.ops[at].prev = id;
@@ -626,8 +626,35 @@ impl Kernel {
         out
     }
 
+    /// Move an existing op before `at`, preserving its id and slab entry.
+    pub(crate) fn move_op_before(&mut self, id: OpId, at: OpId) {
+        if id == at {
+            return;
+        }
+        let (prev, next) = (self.ops[id].prev, self.ops[id].next);
+        if prev.is_null() {
+            self.head = next;
+        } else {
+            self.ops[prev].next = next;
+        }
+        if next.is_null() {
+            self.tail = prev;
+        } else {
+            self.ops[next].prev = prev;
+        }
+        let prev = self.ops[at].prev;
+        self.ops[id].prev = prev;
+        self.ops[id].next = at;
+        self.ops[at].prev = id;
+        if prev.is_null() {
+            self.head = id;
+        } else {
+            self.ops[prev].next = id;
+        }
+    }
+
     /// Insert `op` after `at`.
-    pub fn insert_after(&mut self, at: OpId, kind: impl Into<OpKind>, op: Op) -> OpId {
+    pub fn insert_op_after(&mut self, at: OpId, kind: impl Into<OpKind>, op: Op) -> OpId {
         let next = self.ops[at].next;
         let id = self.ops.push(OpLinked { prev: at, next, kind: kind.into(), op });
         self.ops[at].next = id;

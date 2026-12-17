@@ -892,7 +892,7 @@ impl Kernel {
         if cur.is_null() {
             self.push(core, op);
         } else {
-            self.insert_before(cur, core, op);
+            self.insert_op_before(cur, core, op);
         }
     }
 
@@ -902,7 +902,7 @@ impl Kernel {
             self.push(core, op);
         } else {
             let head = self.head;
-            self.insert_before(head, core, op);
+            self.insert_op_before(head, core, op);
         }
     }
 }
@@ -1404,7 +1404,7 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
     }
     let mut rewritten = k.clone();
     for (at, slot) in edits {
-        let id = rewritten.insert_before(at, OpKind::Virtual, Op::const_op(DType::I32, slot));
+        let id = rewritten.insert_op_before(at, OpKind::Virtual, Op::const_op(DType::I32, slot));
         match &mut rewritten.ops[at].op {
             Op::Load { offset, .. } => *offset = id,
             Op::Store { offset, .. } => *offset = id,
@@ -1498,7 +1498,7 @@ impl Kernel {
         match anchor {
             Some(anchor) => {
                 for op in words {
-                    self.insert_before(anchor, Core::Math, op);
+                    self.insert_op_before(anchor, Core::Math, op);
                 }
             }
             None => {

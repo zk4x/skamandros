@@ -145,8 +145,8 @@ impl Kernel {
                 continue;
             };
             let dtype = self.dtype(src);
-            let cb = self.insert_before(self.head, OpKind::Virtual, Op::cb(dtype, shape, 1));
-            let zero = self.insert_before(self.head, OpKind::Virtual, Op::const_op(crate::dtype::INDEX, 0));
+            let cb = self.insert_op_before(self.head, OpKind::Virtual, Op::cb(dtype, shape, 1));
+            let zero = self.insert_op_before(self.head, OpKind::Virtual, Op::const_op(crate::dtype::INDEX, 0));
             if let Op::Store { buffer, offset, .. } = &mut self.ops[store].op {
                 *buffer = cb;
                 *offset = zero;
