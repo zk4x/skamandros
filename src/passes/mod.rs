@@ -26,7 +26,6 @@ pub(crate) mod encode;
 pub(crate) mod fuse;
 pub(crate) mod fuse_matmul_transpose;
 pub(crate) mod licm;
-pub(crate) mod lower;
 pub(crate) mod mover;
 pub(crate) mod peephole;
 pub(crate) mod reg_sync;

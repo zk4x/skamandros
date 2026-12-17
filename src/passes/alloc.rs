@@ -52,7 +52,7 @@ const VIRTUAL: u16 = 16;
 ///
 /// The list may be mixed: the early partial lowering emits machine `Math`
 /// row-body ops but keeps every original virtual op in the linked list as a
-/// marker ([`OpKind::Virtual`]). A marker [`crate::passes::lower::early_compute`]
+/// marker ([`OpKind::Virtual`]). A marker [`crate::lower::early_compute`]
 /// calls transparent has already been lowered into machine `Math` ops adjacent
 /// in the list, so a row sweep fuses across it and the markers of a fused region
 /// go before the fused body, in their original relative order. Every other
@@ -1222,7 +1222,7 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     // arena reserves the whole l1_semaphore here because the edges are not known
     // until after this plan.
     let l1_sems = arena_end.div_ceil(ALIGN) * ALIGN;
-    let l1_bytes = u32::from(crate::passes::lower::L1_SEMS) * 4;
+    let l1_bytes = u32::from(crate::lower::L1_SEMS) * 4;
     let l1_end = l1_sems.checked_add(l1_bytes).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     if u64::from(l1_end) > tt_isa::arch::blackhole::l1::DATA.end {
         let _ = (l1_sems, l1_end);
@@ -1255,7 +1255,7 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
 /// module's own bytes and the tile's free L1. L1 above it belongs to no module
 /// and is where a host-DMA transfer stages ([`staging_base`]).
 pub fn plan_end(m: &Kernel) -> u32 {
-    m.l1_sem_base + u32::from(crate::passes::lower::L1_SEMS) * 4
+    m.l1_sem_base + u32::from(crate::lower::L1_SEMS) * 4
 }
 
 /// The first byte a module's host-DMA staging may occupy: the plan's end,

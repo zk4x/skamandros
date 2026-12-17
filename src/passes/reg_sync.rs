@@ -288,7 +288,7 @@ fn select_l1_semaphore(
             carries.push(SemaphoreEntry { edge: entry.edge, post: post_at(entry.post), take: take_at(entry.take) });
         }
     }
-    let cap = crate::passes::lower::L1_SEMS.saturating_sub(crate::passes::lower::L1_SEMS_RESERVED);
+    let cap = crate::lower::L1_SEMS.saturating_sub(crate::lower::L1_SEMS_RESERVED);
     if carries.len() > usize::from(cap) {
         for (i, e) in edges.iter().enumerate() {
             eprintln!("reg_sync overflow sem{i} = {e:?}");
@@ -1000,7 +1000,7 @@ impl Kernel {
         edges.sort_unstable();
         // The lowering's fixed semaphores (`lower::FIXED_SEMS`) may not be
         // overlaid by a derived edge.
-        let reserved = crate::passes::lower::FIXED_SEMS;
+        let reserved = crate::lower::FIXED_SEMS;
         let mut free: Vec<u8> = Vec::new();
         for candidate in 0..tt_isa::arch::blackhole::sync::Semaphore::COUNT {
             if !reserved.iter().any(|(sem, _)| *sem == candidate) {

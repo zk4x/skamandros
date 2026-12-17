@@ -720,7 +720,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 Op::Loop { count } => {
                     let _ = count;
                     depth += 1;
-                    if depth > crate::passes::lower::COMPUTE_PAIRS.len() {
+                    if depth > crate::lower::COMPUTE_PAIRS.len() {
                         eprintln!("libskamandros: {name} {at}: depth {depth} > pairs");
                         return Err(ttStatus::TT_TODO_LOOP_DEPTH);
                     }
@@ -728,7 +728,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 Op::LoopReg { reg } => {
                     let _ = reg;
                     depth += 1;
-                    if depth > crate::passes::lower::COMPUTE_PAIRS.len() {
+                    if depth > crate::lower::COMPUTE_PAIRS.len() {
                         eprintln!("libskamandros: {name} {at}: depth {depth} > pairs");
                         return Err(ttStatus::TT_TODO_LOOP_DEPTH);
                     }

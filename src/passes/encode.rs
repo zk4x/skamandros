@@ -260,7 +260,7 @@ struct OpenLoop {
 /// the two can never disagree: the compute roles count in `t4`/`t5`, then
 /// `a7`/`a1`, then `s0`/`s1`; the movers in `a1`/`a2`, `a3`/`a4`, `s0`/`s1`
 /// (their `t5` is the NIU base).
-use crate::passes::lower::{COMPUTE_PAIRS, MOVER_PAIRS};
+use crate::lower::{COMPUTE_PAIRS, MOVER_PAIRS};
 
 /// Open a loop: `reg = count; if reg == 0 goto end; top:`.
 ///

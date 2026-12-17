@@ -28,7 +28,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::kernel::{Core, Kernel, Op};
+use crate::dtype::DType;
+use crate::kernel::{Core, Kernel, Op, PackMask};
 use crate::status::ttStatus;
 
 /// The configuration state a hoistable op writes.
@@ -394,8 +395,8 @@ fn transparent(op: &Op) -> bool {
 /// top level first, so the parent sees them when it takes its own prefix.
 ///
 /// `pairs` is the core's loop-counter table (the movers count in
-/// [`MOVER_PAIRS`](crate::passes::lower::MOVER_PAIRS), the compute roles in
-/// [`COMPUTE_PAIRS`](crate::passes::lower::COMPUTE_PAIRS)) and `depth` the
+/// [`MOVER_PAIRS`](crate::lower::MOVER_PAIRS), the compute roles in
+/// [`COMPUTE_PAIRS`](crate::lower::COMPUTE_PAIRS)) and `depth` the
 /// number of encoder loops already open around `nodes`: a `Loop`/`LoopReg`
 /// marker or a `Repeat` opens one ([`open_loop`](crate::passes::encode) and
 /// the `Repeat` arm both call it), an `IfNonZero` does not. The loop being
@@ -464,6 +465,7 @@ fn collect_items<'a>(nodes: &[Node<'a>], out: &mut Vec<Item<'a>>) {
 /// no other core's stream is touched.
 impl Kernel {
     pub fn licm(&mut self) -> Result<(), ttStatus> {
+        hoist_pack_config(self);
         let original = self.snapshot();
         let mut inserts: HashMap<usize, Vec<(Core, Op)>> = HashMap::new();
         let mut moved: HashSet<usize> = HashSet::new();
@@ -473,8 +475,8 @@ impl Kernel {
             // `MOVER_PAIRS` (`encode_mover`), the compute roles in
             // `COMPUTE_PAIRS` (`encode_unpack`/`encode_math`/`encode_pack`).
             let pairs: &[(u8, u8)] = match core {
-                Core::Reader | Core::Writer => &crate::passes::lower::MOVER_PAIRS,
-                Core::Unpack | Core::Math | Core::Pack => &crate::passes::lower::COMPUTE_PAIRS,
+                Core::Reader | Core::Writer => &crate::lower::MOVER_PAIRS,
+                Core::Unpack | Core::Math | Core::Pack => &crate::lower::COMPUTE_PAIRS,
             };
             // `Semset` is a table entry, not an instruction and not part of a
             // role's stream (`Kernel::stream` filters it), so it keeps its
@@ -524,6 +526,52 @@ impl Kernel {
         self.set_ops(out);
         Ok(())
     }
+}
+
+/// tt-metal programs the packer's config once, at init, and the per-tile body
+/// carries only the destination and the address: `pack_init` runs before the
+/// loop and `_llk_pack_` reconfigures the per-tile state (`llk_pack.h`).
+///
+/// The lowering emits `SetPackConfig` where the store is, i.e. behind the
+/// pack's wait, and once per output tile. Every repeat of the same config is
+/// dropped here (a config is write-only state and only another config changes
+/// it), and when one config is all the program uses it moves to just before the
+/// pack's first blocking op: the packer is then configured while math still
+/// owns `DstId`, instead of after the wait.
+pub(super) fn hoist_pack_config(m: &mut Kernel) {
+    let mut current: Option<(DType, PackMask, bool)> = None;
+    let mut kept = 0usize;
+    let mut ops = Vec::with_capacity(m.len());
+    for (core, op) in m.take_ops() {
+        if core == Core::Pack {
+            if let Op::SetPackConfig { dtype, mask, l1_acc } = op {
+                let key = (dtype, mask, l1_acc);
+                if current == Some(key) {
+                    continue;
+                }
+                current = Some(key);
+                kept += 1;
+            }
+        }
+        ops.push((core, op));
+    }
+    if kept == 1 {
+        let src = ops.iter().position(|(core, op)| *core == Core::Pack && matches!(op, Op::SetPackConfig { .. }));
+        if let Some(src) = src {
+            let pos = ops[..src].iter().position(|(core, op)| {
+                *core == Core::Pack
+                    && matches!(
+                        op,
+                        Op::SemWait { .. } | Op::SemWaitNoGet { .. } | Op::SemWaitFree { .. } | Op::CbWait { .. } | Op::CbReserve { .. } | Op::WaitPacker
+                    )
+            });
+            if let Some(pos) = pos {
+                let cfg = ops.remove(src);
+                ops.insert(pos, cfg);
+            }
+        }
+    }
+    m.set_ops(ops);
 }
 
 // Helper functions for peephole pass (extracted from 4a6c implementation)

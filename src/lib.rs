@@ -25,6 +25,7 @@ pub mod dtype;
 mod host_dma;
 pub mod kernel;
 mod kmd;
+mod lower;
 mod module;
 pub mod op;
 pub mod parse;

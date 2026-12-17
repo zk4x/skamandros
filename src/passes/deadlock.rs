@@ -196,8 +196,8 @@ impl Role {
     /// `lower::MOVER_PAIRS` for the movers).
     fn pair(&self, depth: usize) -> (Option<u8>, Option<u8>) {
         let pairs: &[(u8, u8)] = match self.core {
-            Core::Reader | Core::Writer => &crate::passes::lower::MOVER_PAIRS,
-            Core::Unpack | Core::Math | Core::Pack => &crate::passes::lower::COMPUTE_PAIRS,
+            Core::Reader | Core::Writer => &crate::lower::MOVER_PAIRS,
+            Core::Unpack | Core::Math | Core::Pack => &crate::lower::COMPUTE_PAIRS,
         };
         match pairs.get(depth) {
             Some(&(index, limit)) => (Some(index), Some(limit)),

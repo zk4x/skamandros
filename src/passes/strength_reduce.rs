@@ -425,8 +425,8 @@ fn max_open_loops(nodes: &[RNode]) -> usize {
 
 fn hidden_loop_pair_mask(core: Core, max_loops: usize) -> u32 {
     let pairs: &[(u8, u8)] = match core {
-        Core::Reader | Core::Writer => &crate::passes::lower::MOVER_PAIRS,
-        Core::Unpack | Core::Math | Core::Pack => &crate::passes::lower::COMPUTE_PAIRS,
+        Core::Reader | Core::Writer => &crate::lower::MOVER_PAIRS,
+        Core::Unpack | Core::Math | Core::Pack => &crate::lower::COMPUTE_PAIRS,
     };
     let mut m = 0;
     for (a, b) in pairs.iter().take(max_loops) {
