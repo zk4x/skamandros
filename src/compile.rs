@@ -62,6 +62,7 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     timed!("coalesce_copy_loops", k.len(), k.coalesce_copy_loops()?);
     timed!("unfold", k.len(), k.unfold()?);
     timed!("fuse_matmul_transpose", k.len(), k.fuse_matmul_transpose()?);
+    timed!("dce", k.len(), k.dce());
     timed!("check_param_pages", k.len(), k.check_param_pages()?);
     timed!("check_param_write_read", k.len(), k.check_param_write_read()?);
     timed!("add_movers", k.len(), k.add_movers()?);

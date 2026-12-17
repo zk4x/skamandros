@@ -18,6 +18,7 @@
 
 pub(crate) mod alloc;
 pub(crate) mod coalesce_copy_loops;
+pub(crate) mod dce;
 pub(crate) mod deadlock;
 pub(crate) mod debug;
 pub(crate) mod elide;
