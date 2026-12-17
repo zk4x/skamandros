@@ -1,7 +1,7 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::kernel::{Core, Kernel, Op};
+use crate::kernel::{Core, Kernel, Op, OpId, OpKind};
 
 /// Collapse every run of identical consecutive row triples into one body plus a
 /// [`Op::Repeat`].
@@ -11,31 +11,18 @@ use crate::kernel::{Core, Kernel, Op};
 /// repeat walks the rest.
 impl Kernel {
     pub fn fuse(&mut self) {
-        let entries: Vec<(Core, Op)> = self.snapshot();
-        let mut fused: Vec<(Core, Op)> = Vec::with_capacity(entries.len());
-        // The semaphore inits are not instructions and have no stream; they stay at
-        // the front, which is where `reg_sync` put them.
-        fused.extend(entries.iter().filter(|(_, op)| matches!(op, Op::Semset { .. })).cloned());
-        // The movers' segments are not row bodies: they stay as they are, on their
-        // own two cores.
-        for role in [Core::Reader, Core::Writer] {
-            fused.extend(entries.iter().filter(|(core, _)| *core == role).cloned());
-        }
+        // Collapse each compute role's runs in place, preserving every surviving
+        // op id. The inserted Repeat takes a fresh id before its body.
         for role in [Core::Unpack, Core::Math, Core::Pack] {
-            let ops: Vec<Op> = entries.iter().filter(|(core, op)| *core == role && !matches!(op, Op::Semset { .. })).map(|(_, op)| op.clone()).collect();
-            let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+            let ids: Vec<OpId> = self.ops_with_kind().filter(|(_, k, _)| *k == OpKind::from(role)).map(|(id, _, _)| id).collect();
+            let ops: Vec<Op> = ids.iter().map(|&id| self.at(id).clone()).collect();
             let mut i = 0usize;
             while i < ops.len() {
-                // A body the allocator already fused is one unit: its ops must not
-                // be wrapped in a second `Repeat` (the row deltas would compound).
                 if let Op::Repeat { len, .. } = ops[i] {
-                    let end = (i + 1 + len as usize).min(ops.len());
-                    out.extend_from_slice(&ops[i..end]);
-                    i = end;
+                    i += 1 + len as usize;
                     continue;
                 }
                 let Some(body) = triple(&ops, i) else {
-                    out.push(ops[i].clone());
                     i += 1;
                     continue;
                 };
@@ -51,16 +38,27 @@ impl Kernel {
                     next += 3;
                 }
                 if count > 1 {
-                    out.push(Op::Repeat { len: 3, count });
+                    self.insert_op_before(ids[i], OpKind::from(role), Op::Repeat { len: 3, count });
+                    for &id in &ids[i + 3..next] {
+                        self.unlink_op(id);
+                    }
                 }
-                out.extend_from_slice(&ops[i..i + 3]);
                 i = next;
             }
-            for op in out {
-                fused.push((role, op));
+        }
+        // Group the roles in the encoder's order, preserving ids and relative
+        // order inside each group.
+        let mut order: Vec<OpId> = Vec::new();
+        // Semset first.
+        order.extend(self.ops_with_kind().filter(|(_, _, op)| matches!(op, Op::Semset { .. })).map(|(id, _, _)| id));
+        for kind in [OpKind::Reader, OpKind::Writer, OpKind::Unpack, OpKind::Math, OpKind::Pack] {
+            order.extend(self.ops_with_kind().filter(|(_, k, op)| *k == kind && !matches!(op, Op::Semset { .. })).map(|(id, _, _)| id));
+        }
+        for id in order {
+            if self.tail != id {
+                self.move_op_after(id, self.tail);
             }
         }
-        self.set_ops(fused);
     }
 }
 
@@ -90,7 +88,7 @@ fn same_shifted(body: &[Op; 3], following: &[Op; 3]) -> bool {
                 op_b,
                 Op::Sfpstore { lreg: sb, reg: srb, at: sab, dtype: isb },
             ],
-        ) => la == lb && ra == rb && ia == ib && *ab == *aa + 2 && op_a == op_b && sa == sb && sra == srb && isa == isb && *sab == *saa + 2,
+        ) => la == lb && ra == rb && *ab == *aa + 2 && ia == ib && op_a == op_b && sa == sb && sra == srb && *sab == *saa + 2 && isa == isb,
         _ => false,
     }
 }
