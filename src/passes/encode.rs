@@ -793,8 +793,21 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
             Op::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
             // A Quasar mover's NoC: the command buffer is written through RoCC
             // instructions, and the completion test is the overlay's own counter.
-            Op::CmdbufWrReg { buffer, register, value } => out.rv(issue::cmdbuf_wr_reg(buffer, register, value)),
-            Op::CmdbufIssue { buffer } => out.rv(issue::cmdbuf_issue(buffer)),
+            // Buffer 2 is the simple command buffer (`OVERLAY_AT_CMD_BUF`): the
+            // one atomics and inline transfers use, programmed through the
+            // `scmdbuf_*` instruction family rather than a `cmdbuf_*` index
+            // (`noc_cmd_buf_common.h` `noc_cmd_buf_wr_reg`, which dispatches
+            // buffer 2 to `scmdbuf_wr_reg`).
+            Op::CmdbufWrReg { buffer, register, value } => out.rv(if buffer == crate::quasar_mover::SIMPLE_BUFFER {
+                issue::scmdbuf_wr_reg(register, value)
+            } else {
+                issue::cmdbuf_wr_reg(buffer, register, value)
+            }),
+            Op::CmdbufIssue { buffer } => out.rv(if buffer == crate::quasar_mover::SIMPLE_BUFFER {
+                issue::scmdbuf_issue()
+            } else {
+                issue::cmdbuf_issue(buffer)
+            }),
             Op::RoccPoll { write, reg } => {
                 let top = out.len();
                 out.rv(if write { issue::scmdbuf_wr_sent(reg) } else { issue::scmdbuf_tr_ack(reg) });

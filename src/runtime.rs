@@ -525,6 +525,18 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
             tiles.push(((x, y), device.tile_at(x, y)?));
         }
     }
+    // The logical-to-physical coordinate map, one packed endpoint per
+    // `(x, y)`, exactly as `program_cache` puts it in the DRAM record for
+    // Blackhole's dispatcher. On Quasar there is no dispatcher to load it, so
+    // the host stages it beside the arguments. A multicast expand reads
+    // `module.coords` to turn its logical rectangle into physical endpoints.
+    let mut coords_words = vec![0u32; crate::kernel::COORDS_WORDS];
+    for y in 0..device.rows() as u32 {
+        for x in 0..device.columns() as u32 {
+            let at = (y * crate::kernel::COORD_COLUMNS + x) as usize;
+            coords_words[at] = device.tile_at(x, y).map(|tile| u32::from(tile.packed())).unwrap_or(0);
+        }
+    }
     // Stage and start every tile before waiting for any of them: a tile's harts
     // are its own, and the grid is meant to run at once.
     let mut started: Vec<(NocCoord, u32)> = Vec::with_capacity(tiles.len());
@@ -536,6 +548,25 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
         device.stage_words(u64::from(crate::kernel::QUASAR_CORE_INFO), &[*x, *y])?;
         let args = args_for(device, module, params, grid, *tile, None)?[0].1.clone();
         device.stage_words(u64::from(module.program_area), &args)?;
+        // The multicast sites' protocol words, the same table the Blackhole
+        // launch stages, and the coordinate map the expand prologue reads to
+        // turn its logical rectangle into physical endpoints. Quasar has no
+        // dispatcher firmware to stage the module's tables, so the host writes
+        // them beside the arguments; a module with no `expand` site reads
+        // neither table.
+        if module.mcast_sites != 0 {
+            device.forget_staged(u64::from(module.coords), 4 * coords_words.len() as u64);
+            device.stage_words(u64::from(module.coords), &coords_words)?;
+            let site_words = (crate::kernel::McastSite::BYTES / 4) as usize;
+            let mut words = Vec::with_capacity(module.mcast_sites as usize * site_words);
+            for _ in 0..module.mcast_sites {
+                let mut site = vec![0u32; site_words];
+                site[(crate::kernel::McastSite { base: 0 }.one() / 4) as usize] = 1;
+                words.extend_from_slice(&site);
+            }
+            device.forget_staged(u64::from(module.mcast_base), 4 * words.len() as u64);
+            device.stage_words(u64::from(module.mcast_base), &words)?;
+        }
         // The last launch's harts advanced this table's counters and set the
         // ready flag, so the cached words for those ranges are not what is in L1
         // any more.
@@ -621,7 +652,16 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
     let mut result = Ok(());
     for (tile, generation) in started {
         device.select(tile);
-        let done = device.quasar_await(generation, Some((module.iface, module.cbs.len(), module.program_area, module.cbs.get(4).map(|cb| cb.base))));
+        let done = device.quasar_await(
+            generation,
+            Some(crate::device::QuasarDump {
+                iface: module.iface,
+                count: module.cbs.len(),
+                program_area: module.program_area,
+                cb4_base: module.cbs.get(4).map(|cb| cb.base),
+                mcast_base: (module.mcast_sites != 0).then_some(module.mcast_base),
+            }),
+        );
         for hart in 0..8u8 {
             let _ = device.quasar_set_reset(Core::Dm(hart), true);
         }

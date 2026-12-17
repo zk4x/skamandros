@@ -702,6 +702,18 @@ impl Link {
     }
 }
 
+/// What a Quasar launch timeout report reads before latching the device:
+/// the CB interface table's base and entry count, the argument block's base,
+/// cb4's base for the wr-at-base comparison, and the first multicast site's
+/// base for its protocol words and `SKAM_STAGES` step beacon.
+#[derive(Clone, Copy)]
+pub struct QuasarDump {
+    pub iface: u32,
+    pub count: usize,
+    pub program_area: u32,
+    pub cb4_base: Option<u32>,
+    pub mcast_base: Option<u32>,
+}
 impl Device {
     /// Is this device the simulator?
     ///
@@ -4064,9 +4076,10 @@ impl Device {
     ///
     /// `dump` names what the timeout report reads before it latches: the CB
     /// interface table's base and entry count, the argument block's base
-    /// (whose `ARG_IFACE` word is the iface pointer every role loads), and
-    /// cb4's base for the wr-at-base comparison.
-    pub fn quasar_await(&mut self, generation: u32, dump: Option<(u32, usize, u32, Option<u32>)>) -> Result<(), ttStatus> {
+    /// (whose `ARG_IFACE` word is the iface pointer every role loads), cb4's
+    /// base for the wr-at-base comparison, and the first multicast site's
+    /// base for its protocol words and `SKAM_STAGES` step beacon.
+    pub fn quasar_await(&mut self, generation: u32, dump: Option<QuasarDump>) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
         let limit = std::time::Duration::from_nanos(budget()).max(SILICON_MIN_WAIT);
@@ -4101,7 +4114,7 @@ impl Device {
                 let ready = self.read32(u64::from(crate::runtime::QUASAR_READY_AT)).unwrap_or(0);
                 let mut cbs = String::new();
                 let mut probe = String::new();
-                if let Some((iface, count, program_area, cb4_base)) = dump {
+                if let Some(QuasarDump { iface, count, program_area, cb4_base, mcast_base }) = dump {
                     for cb in 0..count {
                         let base = u64::from(iface) + 32 * cb as u64;
                         let rd = self.read32(base + 16).unwrap_or(0);
@@ -4133,6 +4146,13 @@ impl Device {
                         words.push(format!("{:#x}", self.read32(pristine + 4 * word).unwrap_or(0)));
                     }
                     probe.push_str(&format!(" pristine cb4: [{}]", words.join(", ")));
+                    if let Some(mbase) = mcast_base {
+                        let mut site = Vec::new();
+                        for w in 0..24 {
+                            site.push(format!("{:#x}", self.read32(u64::from(mbase) + 4 * w).unwrap_or(0xFFFF_FFFF)));
+                        }
+                        probe.push_str(&format!(" mcast0=[{}]", site.join(",")));
+                    }
                 }
                 self.wedged = true;
                 eprintln!(

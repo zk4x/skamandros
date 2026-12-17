@@ -15085,3 +15085,45 @@ The "load reads zero" failure was not addressing at all: it was
 `encode_pack_quasar`'s `QuasarPackBase` deriving its page from the cb write
 pointer and dropping the lowering's page offset (see the CORRECTED entry above
 for the mechanism and datums). No DRAM/NoC/endpoint change was made.
+
+### Quasar expand/mcast/atomic transport and launch-staged tables; 133/12/49 (2026-12-17)
+
+Three Quasar families fixed together; full qsr sim e2e after the change:
+**133 passed / 12 failed / 49 ignored** (before this entry: 127/18/49; a
+transient 12th failure was the coords staging costing every launch, fixed by
+gating it on `mcast_sites != 0`, `the_program_cache_cuts_host_bytes...` green).
+
+- **Quasar launch stages the tables Blackhole's dispatcher loaded.** The
+  Quasar runtime staged args/iface/stub/ready but not `module.coords` or the
+  multicast site blocks, so every `expand` prologue read a zero coordinate map
+  and built `DEST_COORD = 0`, refused by qsr (`coord_to_tile: coord (0,0)`).
+  `runtime::quasar_launch` now stages the logical-to-physical map (same words
+  `program_cache` puts in the DRAM record) and the mcast site table (`arrive`,
+  `credit`, `ret` zero, `one` = 1, same as the Blackhole launch) per tile,
+  gated on `module.mcast_sites != 0` so an expand-free module pays no bytes
+  (`the_program_cache_cuts_host_bytes...`: 788 -> 148 B cached launch).
+- **Quasar multicast and atomic requests.** `lower::emit_mcast_request_quasar`
+  transcribes `ncrisc_noc_fast_write` with `mcast` set
+  (`hw/inc/internal/tt-2xx/quasar/noc_nonblocking_api_v2.h:63-115`):
+  `MISC = WRITE_TRANS|MULTICAST|LINKED`, mcast VCs 8/14, `DEST_COORD` = the
+  `NOC_MULTICAST_COORD` word, `MCAST_DESTS` = receivers less sender, then
+  `scmdbuf_wr_sent` (the read role's poll). `emit_atomic_increment` transcribes
+  `noc_fast_atomic_increment` (`:335-365`) on the simple command buffer
+  (`OVERLAY_AT_CMD_BUF = 2`), using `scmdbuf_wr_reg`/`scmdbuf_issue`
+  (`encode_mover` dispatches buffer 2 to the simple family; `cmdbuf_wr_reg`
+  masks the buffer bit and cannot encode 2). `mcast_drain` is a no-op on
+  Quasar because the send already polled `wr_sent`.
+- **Test helpers, not weakened tests.** `quasar_no_bfp8_skip` and
+  `quasar_under_two_gibibytes_skip` skip on Quasar only, citing
+  `tensix_types.h:240-274` / `is_bfp8_b_format` false and
+  `quasar_32_arch.yaml` 2x1GiB; `glue_probe_program` and the mcast band default
+  grid are 8x4 on Quasar (272 items = 16*9 + 16*8).
+
+Fixed by name: `zz_expand_two_pages_runs_on_the_simulator`,
+`a_tt_metal_mcast_kernel_matmuls_a_band`, `a_copy_index_page_stays_in_its_trip`,
+`a_bfp8_prefill_field_compiles_without_a_device`, `a_block_matmuls_bf8_two_by_four`,
+`a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index`,
+`a_striped_page_straddling_two_gibibytes_reads_its_page`.
+The timeout report now names the first mcast site's protocol words and
+`SKAM_STAGES` step beacon (`device::QuasarDump`), which located the missing
+site table in one run.

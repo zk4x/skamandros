@@ -6988,10 +6988,17 @@ fn arrival_wait(m: &mut Kernel, site: usize, nest: usize, loop_at: &mut [usize])
 /// `noc_nonblocking_api.h:754`). It is a source-reuse barrier: the payload's
 /// landing is ordered by the linked sequence and paced by the receivers'
 /// credits, which is why no acknowledgement is counted here.
-fn mcast_drain(ops: &mut Vec<Op>, pool: &mut Pool) -> Result<(), ttStatus> {
-    let untagged = tt_isa::arch::blackhole::noc::niu::TxnId::new(0).expect("transaction id 0 exists");
-    niu_wait_zero(ops, pool, reg::T5, tt_isa::arch::blackhole::noc::niu::write_reqs_outgoing(untagged) as i32)?;
-    Ok(())
+fn mcast_drain(ops: &mut Vec<Op>, pool: &mut Pool, target: Target) -> Result<(), ttStatus> {
+    match target {
+        // The Quasar multicast polls its own write buffer to sent immediately
+        // after the issue (`emit_mcast_request_quasar`), so the payload is out
+        // of L1 before the flag is staged.
+        Target::Quasar => Ok(()),
+        Target::Blackhole => {
+            let untagged = tt_isa::arch::blackhole::noc::niu::TxnId::new(0).expect("transaction id 0 exists");
+            niu_wait_zero(ops, pool, reg::T5, tt_isa::arch::blackhole::noc::niu::write_reqs_outgoing(untagged) as i32)
+        }
+    }
 }
 
 /// Write a step number into the site's spare stage word, so a timed-out launch
@@ -7158,6 +7165,7 @@ fn expand_to(
     packer_fill: bool,
 ) -> Result<(), ttStatus> {
     use crate::passes::mover::{ARG_GRID_X, ARG_GRID_Y, ARG_MCAST_SITES};
+    let target = m.target;
     let cb = *plan.cb.get(&src).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
     let (dtype, page) = match *k.at(src) {
         Op::CbId { dtype, page, .. } => (dtype, page),
@@ -7451,7 +7459,7 @@ fn expand_to(
                 pool.give(at_reg);
             }
             let len = (count - chunk * per).min(per) * page_bytes;
-            emit_mcast_request(&mut ops, &mut pool, sbase, page_addr, page_addr, len, true)?;
+            emit_mcast_request(&mut ops, &mut pool, target, sbase, page_addr, page_addr, len, true)?;
         }
         pool.give(page_addr);
         stage_mark(&mut ops, &mut pool, sbase, 5)?;
@@ -7464,7 +7472,7 @@ fn expand_to(
     // terminator below is the ttnn `mcast_pipe` ordering; both now hold.
     // `SKAM_NO_MCAST_FENCE` is the test-only control that drops the flush.
     if std::env::var_os("SKAM_NO_MCAST_FENCE").is_none() {
-        mcast_drain(&mut ops, &mut pool)?;
+        mcast_drain(&mut ops, &mut pool, target)?;
     }
     stage_mark(&mut ops, &mut pool, sbase, 6)?;
     // The arrival flag: four bytes from this site's `one` to the same word in
@@ -7474,7 +7482,7 @@ fn expand_to(
         site_addr(&mut ops, one, sbase, SITE_ONE)?;
         let arrive = pool.take()?;
         site_addr(&mut ops, arrive, sbase, SITE_ARRIVE)?;
-        emit_mcast_request(&mut ops, &mut pool, sbase, one, arrive, 4, false)?;
+        emit_mcast_request(&mut ops, &mut pool, target, sbase, one, arrive, 4, false)?;
         pool.give(arrive);
         pool.give(one);
     }
@@ -7566,7 +7574,7 @@ fn expand_to(
         site_addr(&mut ops, credit, sbase, SITE_CREDIT)?;
         let ret = pool.take()?;
         site_addr(&mut ops, ret, sbase, SITE_RET)?;
-        emit_atomic_increment(&mut ops, &mut pool, credit, lead, ret, (SITE_CREDIT >> 2) & 3)?;
+        emit_atomic_increment(&mut ops, &mut pool, target, credit, lead, ret, (SITE_CREDIT >> 2) & 3)?;
         // `lead` stays live: a pull reads the page through it below.
         pool.give(ret);
         pool.give(credit);
@@ -7732,7 +7740,11 @@ fn niu_wait_zero(ops: &mut Vec<Op>, pool: &mut Pool, base: u8, at: i32) -> Resul
 /// receiver's flag poll can overtake the last rows of the page: measured as
 /// zero rows in the block's page on the card, one 32-element row per page in a
 /// few receivers, whenever the page's trip was the first one inside a loop.
-fn emit_mcast_request(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, src: u8, dest: u8, len: u32, linked: bool) -> Result<(), ttStatus> {
+fn emit_mcast_request(ops: &mut Vec<Op>, pool: &mut Pool, target: Target, sbase: u8, src: u8, dest: u8, len: u32, linked: bool) -> Result<(), ttStatus> {
+    match target {
+        Target::Quasar => return emit_mcast_request_quasar(ops, pool, sbase, src, dest, len, linked),
+        Target::Blackhole => {}
+    }
     use tt_isa::arch::blackhole::noc::niu::initiator;
     // `CMD_WR | RESP_MARKED | BRCST_PACKET | VC_STATIC | PATH_RESERVE |
     // STATIC_VC(4)`: tt-metal's multicast fast write (`noc_nonblocking_api.h`,
@@ -7786,6 +7798,54 @@ fn emit_mcast_request(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, src: u8, de
     niu_wait_zero(ops, pool, reg::T5, initiator::CMD_CTRL as i32)?;
     pool.give(word);
     pool.give(rect);
+    Ok(())
+}
+
+/// Quasar's multicast write: `ncrisc_noc_fast_write` with `mcast` set
+/// (`tt_metal/hw/inc/internal/tt-2xx/quasar/noc_nonblocking_api_v2.h:63-115`),
+/// called by `noc_async_write_multicast_impl` (`dataflow_api_raw.h:212-238`)
+/// with `NOC_MULTICAST_WRITE_VC = 8` (`dataflow_api_common.h:51`).
+///
+/// The multicast rectangle is Quasar's own `NOC_MULTICAST_COORD`:
+/// `x_end | y_end << 6 | x_start << 12 | y_start << 18`
+/// (`noc/noc_parameters.h:457-459`), the same word this lowering builds in
+/// `SITE_RECT`. The number of destination acks the NIU tracks is
+/// `MCAST_DESTS` = the rectangle less the sender (`SITE_REMOTE`).
+fn emit_mcast_request_quasar(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, src: u8, dest: u8, len: u32, linked: bool) -> Result<(), ttStatus> {
+    use crate::passes::mover::ARG_TILE;
+    use crate::quasar_mover::{MCAST_REQ_VC, MCAST_RESP_VC, MISC_LINKED, MISC_MULTICAST, MISC_WRITE_TRANS, WRITE_BUFFER, register};
+    // Test-only control, same meaning as the Blackhole arm.
+    let linked = linked && std::env::var_os("SKAM_NO_LINKED").is_none();
+    let scratch = pool.take()?;
+    let rect = pool.take()?;
+    load_at(ops, rect, sbase, SITE_RECT);
+    let dests = pool.take()?;
+    load_at(ops, dests, sbase, SITE_REMOTE);
+    // This tile's packed coordinate: a multicast names it as the source.
+    ops.push(Op::LoadArg { reg: reg::T3, arg: (ARG_TILE * 4) as i32 });
+    let staged = |ops: &mut Vec<Op>, register: u8, value: u32| {
+        ops.push(Op::li(scratch, value));
+        ops.push(Op::cmdbuf_wr_reg(WRITE_BUFFER, register, scratch));
+    };
+    staged(ops, register::MISC, MISC_WRITE_TRANS | MISC_MULTICAST | if linked { MISC_LINKED } else { 0 });
+    staged(ops, register::REQ_VC, MCAST_REQ_VC);
+    staged(ops, register::RESP_VC, MCAST_RESP_VC);
+    // SRC_ADDR / SRC_COORD / DEST_ADDR / DEST_COORD: the same tile-local page
+    // on both ends, the sender's coordinate and the rectangle.
+    ops.push(Op::cmdbuf_wr_reg(WRITE_BUFFER, register::SRC_ADDR, src));
+    ops.push(Op::cmdbuf_wr_reg(WRITE_BUFFER, register::SRC_COORD, reg::T3));
+    ops.push(Op::cmdbuf_wr_reg(WRITE_BUFFER, register::DEST_ADDR, dest));
+    ops.push(Op::cmdbuf_wr_reg(WRITE_BUFFER, register::DEST_COORD, rect));
+    staged(ops, register::LEN_BYTES, len);
+    ops.push(Op::cmdbuf_wr_reg(WRITE_BUFFER, register::MCAST_DESTS, dests));
+    ops.push(Op::CmdbufIssue { buffer: WRITE_BUFFER });
+    // `scmdbuf_wr_sent`: the write has left L1 (tt-metal's
+    // `ncrisc_noc_nonposted_writes_sent`, `noc_cmd_buf_common.h:501-503`), the
+    // ordering the Blackhole arm's accepted-stores wait gives.
+    ops.push(Op::RoccPoll { write: true, reg: scratch });
+    pool.give(dests);
+    pool.give(rect);
+    pool.give(scratch);
     Ok(())
 }
 
@@ -7850,7 +7910,40 @@ fn emit_pull_request(ops: &mut Vec<Op>, pool: &mut Pool, targ: u8, targ_hi: u8, 
 /// orders the credit against the page. Waiting on the ID's outstanding counter
 /// here was also wrong on its own terms: that counter is write completion, not
 /// an atomic's response, and it never returns to zero once it is stale.
-fn emit_atomic_increment(ops: &mut Vec<Op>, pool: &mut Pool, target: u8, target_hi: u8, ret: u8, ofs: u32) -> Result<(), ttStatus> {
+fn emit_atomic_increment(ops: &mut Vec<Op>, pool: &mut Pool, target: Target, target_addr: u8, target_hi: u8, ret: u8, ofs: u32) -> Result<(), ttStatus> {
+    match target {
+        Target::Quasar => {
+            // `noc_fast_atomic_increment` (`noc_nonblocking_api_v2.h:335-378`),
+            // called by `noc_semaphore_inc` (`dataflow_api.h:2449-2458`) with
+            // `vc = NOC_UNICAST_WRITE_VC` (1), `wrap = 31`, `posted = false`,
+            // `program_ret_addr = false`. The atomic uses the simple command
+            // buffer (`OVERLAY_AT_CMD_BUF = 2`), whose `INLINE_DATA` register
+            // carries the increment.
+            use crate::quasar_mover::{MISC_ATOMIC, RESP_VC_WRITE, SIMPLE_BUFFER, register};
+            let word = pool.take()?;
+            // `NOC_AT_INS(INCR_GET) | NOC_AT_WRAP(31) | NOC_AT_IND_32(ofs)`:
+            // the atomic opcode, its wrap and the word's place in the 16-byte unit
+            // (`noc_parameters.h:191-205`, identical on Quasar).
+            let at_len = (1u32 << 12) | (31 << 2) | (ofs & 3);
+            for (reg, value) in [
+                (register::MISC, MISC_ATOMIC),
+                (register::REQ_VC, 1),
+                (register::RESP_VC, RESP_VC_WRITE),
+                (register::LEN_BYTES, at_len),
+                (register::INLINE_DATA, 1),
+            ] {
+                ops.push(Op::li(word, value));
+                ops.push(Op::cmdbuf_wr_reg(SIMPLE_BUFFER, reg, word));
+            }
+            ops.push(Op::cmdbuf_wr_reg(SIMPLE_BUFFER, register::DEST_ADDR, target_addr));
+            ops.push(Op::cmdbuf_wr_reg(SIMPLE_BUFFER, register::DEST_COORD, target_hi));
+            ops.push(Op::CmdbufIssue { buffer: SIMPLE_BUFFER });
+            pool.give(word);
+            let _ = ret;
+            return Ok(());
+        }
+        Target::Blackhole => {}
+    }
     use tt_isa::arch::blackhole::noc::niu::{RESP_MARKED, STATIC_VC_1, initiator};
     let bias = cmd_buf_bias(CMD_BUF_AT);
     add_imm(ops, reg::T5, bias);
@@ -7858,7 +7951,7 @@ fn emit_atomic_increment(ops: &mut Vec<Op>, pool: &mut Pool, target: u8, target_
     const AT_INCREMENT: u32 = 1 << 12;
     let word = pool.take()?;
     for (at, value) in [
-        (initiator::TARG_ADDR_LO, target),
+        (initiator::TARG_ADDR_LO, target_addr),
         (initiator::TARG_ADDR_MID, reg::ZERO),
         (initiator::TARG_ADDR_HI, target_hi),
         (initiator::RET_ADDR_LO, ret),

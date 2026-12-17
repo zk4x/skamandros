@@ -2737,6 +2737,40 @@ fn bf16_to_dst_skip(what: &str) -> bool {
     )
 }
 
+/// Quasar's `DataFormat` enum has no `Bfp8_b` code point and tt-llk quasar
+/// has no bf8 unpack/matmul arm, so the block-float page cannot exist there:
+/// `tt_metal/hw/inc/internal/tt-2xx/quasar/tensix_types.h:240-274` (enum),
+/// `:277-279` (`is_bfp8_b_format` returns false), `tt_llk_quasar/common/inc/
+/// llk_math_common.h:28-30` (`kFp32DestCompatibleMask`); tt-metal's own
+/// heavyweight test says "Quasar has no block float".
+fn quasar_no_bfp8_skip(what: &str) -> bool {
+    if !on_quasar() {
+        return false;
+    }
+    eprintln!(
+        "{what}: SKIPPED on Quasar — the hardware has no Bfp8_b DataFormat \
+         (tensix_types.h:240-274, is_bfp8_b_format false) and tt-llk quasar \
+         has no bf8 unpack/matmul arm"
+    );
+    true
+}
+
+/// Quasar-32 holds 2 GiB of DRAM total (two 1 GiB channels:
+/// `tt_metal/soc_descriptors/quasar_32_arch.yaml` `dram: [[2-7],[4-0]]`,
+/// `dram_bank_size: 1073741824`), so a tensor at or past 2 GiB cannot be
+/// allocated; tt-metal's allocator refuses it the same way
+/// (`allocator.cpp:762-772`, `bank_manager.cpp:374-391`).
+fn quasar_under_two_gibibytes_skip(what: &str) -> bool {
+    if !on_quasar() {
+        return false;
+    }
+    eprintln!(
+        "{what}: SKIPPED on Quasar — the part holds 2 GiB total \
+         (2 x 1 GiB channels), so a tensor at/past 2 GiB cannot be allocated"
+    );
+    true
+}
+
 /// A bf16 pack whose conversion happens at the packer, which libttsim refuses
 /// (`tensix_pacr: intermediate_format=0 mismatches late_from_format=5`).
 fn bf16_late_pack_skip(what: &str) -> bool {
@@ -6657,6 +6691,9 @@ fn the_bfp8_prefill_body_has_no_dequant_ops() {
 /// architecture from it; this test itself never launches.)
 #[test]
 fn a_bfp8_prefill_field_compiles_without_a_device() {
+    if quasar_no_bfp8_skip("a_bfp8_prefill_field_compiles_without_a_device") {
+        return;
+    }
     let text = prefill_no_dequant_program(160, 544, 0, 32, 1, 4, "bfp8");
     let lib = library();
     let compile: Symbol<Compile> = unsafe { lib.get(b"ttCompile\0") }.expect("ttCompile");
@@ -7600,8 +7637,9 @@ fn a_tt_metal_mcast_kernel_matmuls_a_band() {
     // The grid: Blackhole's worker grid by default; SKAM_NX/SKAM_NY name a
     // smaller one (Quasar's is 8x4) so the same band verifies there.
     let env_grid = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
-    let nx = env_grid("SKAM_NX", 12);
-    let ny = env_grid("SKAM_NY", 10);
+    let default_grid = if on_quasar() { (8u64, 4u64) } else { (12u64, 10u64) };
+    let nx = env_grid("SKAM_NX", default_grid.0);
+    let ny = env_grid("SKAM_NY", default_grid.1);
     // The tiling. The defaults are the band's own; the benchmark's is
     // `SKAM_OBH=8 SKAM_OBW=8 SKAM_SBH=2 SKAM_SBW=4`, the 64x128 subblock
     // accumulator its K sweep runs.
@@ -8192,6 +8230,9 @@ grid 1,1
 /// accumulated.
 #[test]
 fn a_block_matmuls_bf8_two_by_four() {
+    if quasar_no_bfp8_skip("a_block_matmuls_bf8_two_by_four") {
+        return;
+    }
     let (obh, obw, kb, sbh, sbw) = (2u32, 4u32, 4u32, 2u32, 4u32);
     let (m, n) = (32 * obh as usize, 32 * obw as usize);
     let kt = 2 * kb as usize;
@@ -11232,6 +11273,9 @@ fn a_banded_multicast_matmul_is_the_same_product() {
 /// any product reaches 2^31.
 #[test]
 fn a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index() {
+    if quasar_under_two_gibibytes_skip("a_striped_page_past_two_gibibytes_is_addressed_by_its_page_index") {
+        return;
+    }
     // `P` is the weight's page count: a multiple of 840 = lcm(1..=8), so a
     // striped tensor allocated after it starts at page `P` whatever channels
     // the card reports (this part has seven, one fused).
@@ -11365,6 +11409,9 @@ copy 32,32 %out [0] = %bo [0]
 /// not.
 #[test]
 fn a_striped_page_straddling_two_gibibytes_reads_its_page() {
+    if quasar_under_two_gibibytes_skip("a_striped_page_straddling_two_gibibytes_reads_its_page") {
+        return;
+    }
     const L: usize = 524_160;
     const PAGE: usize = 4096;
     const NEXT_PAGES: usize = 130;
@@ -12648,10 +12695,14 @@ grid %nx,%ny
 /// source page in the output.
 fn glue_probe_program() -> String {
     const ITEMS: usize = 272;
-    const SITES: usize = 120;
-    const NX: usize = 12;
-    const BASE: usize = 2;
-    const REM: usize = 32;
+    // Quasar's worker grid is 8x4 (32 sites): the same 272 items split over
+    // 16 sites of 9 and 16 of 8 (16*9 + 16*8 = 272), instead of Blackhole's
+    // 120 sites (12x10: 32 of 3 and 88 of 2).
+    let (sites, nx, base, rem) = if on_quasar() {
+        (32usize, 8usize, 8usize, 16usize)
+    } else {
+        (120usize, 12usize, 2usize, 32usize)
+    };
     const SRC_PAGES: usize = 272;
     const REGIONS: usize = 11;
     let mut text = String::new();
@@ -12659,7 +12710,7 @@ fn glue_probe_program() -> String {
         text.push_str(&line);
         text.push('\n');
     };
-    w(format!("grid {NX},{}", SITES / NX));
+    w(format!("grid {nx},{}", sites / nx));
     w(format!("%pin = param f32 {}", SRC_PAGES * 1024));
     w(format!("%po = param f32 {}", REGIONS * ITEMS * 1024));
     for k in 0..REGIONS {
@@ -12680,8 +12731,8 @@ fn glue_probe_program() -> String {
     for k in 0..REGIONS {
         w(format!("%cbase{k} = const i32 {}", k * ITEMS));
     }
-    w(format!("%nx = const i32 {NX}"));
-    w(format!("%sites = const i32 {SITES}"));
+    w(format!("%nx = const i32 {nx}"));
+    w(format!("%sites = const i32 {sites}"));
     w("%one = const i32 1".into());
     w("%izero = const i32 0".into());
     w("%gx = grid.x".into());
@@ -12689,8 +12740,8 @@ fn glue_probe_program() -> String {
     w("%srow = mul %gy %nx".into());
     w("%site = add %srow %gx".into());
     w(format!("%nitems = const i32 {ITEMS}"));
-    w(format!("%base = const i32 {BASE}"));
-    w(format!("%rem = const i32 {REM}"));
+    w(format!("%base = const i32 {base}"));
+    w(format!("%rem = const i32 {rem}"));
     w("%lt = cmplt %site %rem".into());
     w("%binc = sel %lt %one %izero".into());
     w("%per = add %base %binc".into());
