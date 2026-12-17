@@ -555,6 +555,7 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                     }
                 }
                 Op::SfpEncc { .. } => {}
+                Op::TensixInsn { .. } | Op::RiscvWord { .. } => {}
                 Op::SetDmaReg { .. }
                 | Op::Wrcfg { .. }
                 | Op::Stallwait { .. }

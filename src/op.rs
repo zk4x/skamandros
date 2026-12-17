@@ -12,6 +12,7 @@
 use crate::dtype::{BOp, UOp};
 use crate::dtype::{DType, Dim, Span, span_operands};
 use crate::kernel::{CbId, DstId, LRegId, OpId};
+use tt_isa::isa::Instruction;
 
 /// Which part of `SrcB` the FPU broadcasts to every row of `SrcA`'s face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -665,6 +666,12 @@ pub enum Op {
     Cmov { cond: u8, a: u8, b: u8, d: u8 },
     /// The branch back to the matching [`Op::Loop`] or [`Op::LoopReg`].
     EndLoop,
+    /// One pre-encoded Tensix instruction from the word-lowering pass.
+    /// `variant` selects 0 shared, 1 simulator, 2 card (Blackhole's unpacker
+    /// tail has two encodings); `encode_both` filters by it.
+    TensixInsn { insn: Instruction, variant: u8 },
+    /// One pre-encoded RISC-V instruction word from the word-lowering pass.
+    RiscvWord { word: u32, variant: u8 },
 
     // ---- virtual half: the text program's, removed by the lowering ----
     /// A literal. `bits` holds the two's-complement `i32` or the `f32` bits.

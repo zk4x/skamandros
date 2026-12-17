@@ -107,13 +107,14 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     if dst_dump {
         print_sfp_dsts("after reg_sync", &machine);
     }
-    machine.sems.extend(crate::passes::lower::FIXED_SEMS);
+    machine.sems.extend(crate::lower::FIXED_SEMS);
     timed!("fuse", machine.len(), machine.fuse());
     if dst_dump {
         print_sfp_dsts("after fuse", &machine);
     }
     timed!("check_deadlock", machine.len(), machine.check_deadlock()?);
     timed!("verify_machine", machine.len(), machine.verify_machine()?);
+    timed!("word_lower", machine.len(), machine.lower_encode_ops()?);
     if dst_dump {
         print_sfp_dsts("after passes", &machine);
     }
@@ -458,7 +459,7 @@ pub fn parameter_kinds(k: &Kernel) -> Vec<ParamKind> {
 /// The bytes each parameter's launch argument must hold, in program order.
 ///
 /// The declaration is the element count the program wrote; the host allocates
-/// it in tile pages ([`crate::passes::lower::param_pages`], tt-metal's `ttMemAlloc`
+/// it in tile pages ([`crate::lower::param_pages`], tt-metal's `ttMemAlloc`
 /// page, one page of the parameter's dtype), so the capacity is
 /// `pages * dtype.tile_bytes()`. A scalar (`variable`) parameter's argument is
 /// its value, not an address, and holds no buffer: `0`.
@@ -472,7 +473,7 @@ impl Kernel {
         for (id, op) in self.ops() {
             match *op {
                 crate::op::Op::Param { dtype, .. } => {
-                    let Some(pages) = crate::passes::lower::param_pages(self, id) else {
+                    let Some(pages) = crate::lower::param_pages(self, id) else {
                         let status = ttStatus::TT_ERROR_ARGUMENT;
                         eprintln!(
                             "libskamandros: {status}: parameter {id} has a shape whose element count does not fold, so the bytes its launch argument must hold are unknown"
