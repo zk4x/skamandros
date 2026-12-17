@@ -685,7 +685,6 @@ pub(super) mod fpu;
 pub(super) mod loops;
 pub(super) mod scalar;
 pub(super) mod sfpu;
-pub(super) mod words;
 
 pub(crate) use effects::param_pages;
 use effects::{Strip, Strips, param_elements, strip_run, strip_slot};
