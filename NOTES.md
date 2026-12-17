@@ -15127,3 +15127,44 @@ Fixed by name: `zz_expand_two_pages_runs_on_the_simulator`,
 The timeout report now names the first mcast site's protocol words and
 `SKAM_STAGES` step beacon (`device::QuasarDump`), which located the missing
 site table in one run.
+
+### Quasar transpose: b_transpose face walk + `transpose_dst` MOVD2B/MOVB2D; 140/5/49 (2026-12-17)
+
+All six Quasar transpose-family tests now pass on qsr sim; full qsr e2e:
+**140 passed / 5 failed / 49 ignored** (was 133/12 + the program-cache test
+fixed at 03c6c662c; only the reduce/mask family remains). BH sim e2e stays
+**145 passed / 0 failed / 49 ignored**.
+
+- **Transposed `matmul` operand (`a_transposed_matmul_operand`,
+  `a_fused_matmul_transpose*`).** `matmul_tile_quasar` emitted a whole-tile
+  `UNPACR` with the unpacker transpose bit; Quasar has no whole-tile
+  transposing `UNPACR`. tt-metal's full-tile transposed `SrcA` is the
+  four-face walk `_llk_unpack_matmul_load_tile_replay_<UNP_A, true>`
+  (`tt_llk_quasar/llk_lib/llk_unpack_matmul.h:139-153`):
+  `UNPACR0_FACE(dst 0..3, src 0,2,1,3)`, dvalid only on the last face, with
+  `TRANSPOSE_RMW` set in UNPACKER0_REG0 (`unpack_config`'s `haloize`). The
+  lowering now emits that walk with `Op::UnpacrFace`.
+- **32-bit `transpose` (`an_f32_transpose`, `a_loop_body_...`,
+  `the_recorded_fused_body`).** `transpose_dst` was Blackhole's
+  `TRNSPSRCB` sequence. Quasar's arm is `transpose_dst_quasar`: unpack the
+  page whole into `DstId` (`UNPACR_DEST_TILE_INC(1,1)` —
+  `transpose.h:76-87`, no face permutation in the unpacker), dummy-publish
+  `SrcB` only (`_llk_unpack_set_srcb_dummy_valid_`, UNP_B), then tt-metal's
+  `_llk_math_transpose_dest_init_<true,true>` + `_llk_math_transpose_dest_`
+  (`llk_math_transpose_dest.h:17-39,146-178,209-263`): ADDR_MOD_0 dest +16,
+  ADDR_MOD_1 zero, ADDR_MOD_2 dest -16 (0x3f0); replay blocks A (F0, replayed
+  as F3), B (F1/F2 read-read-write-write swap), A again, expanded with
+  `MOVD2B`/`MOVB2D` (`MOV_8_ROWS`, `TRANSPOSE_ON`, `DEST_32B_LOW` on the
+  second half) and closed by SETRWC with `clear_ab_vld = CLR_B` (clears
+  `SRCB_VLD` and resets counters). `Op::Movd2b` gained `move8_rows`; the
+  Quasar `Mova2d`/`Movd2b`/`Movb2d` encoder arms now use the section-relative
+  `quasar_dst_row` (they used absolute `dst_row`, double-offsetting a
+  non-zero section base).
+- **CORRECTION of the 2026-12-15 `Trnspsrcb`/row-reduce entry above.** qsr v1.18.0 DOES model
+  `MOVD2B`'s transpose bit with 8-row moves: `an_f32_transpose` is bit-exact
+  on both the integer and full-mantissa pages. Disabling the
+  `quasar_row_reduce_skip` guard locally makes `max_row_runs_on_the_simulator`
+  fail on a wrong value (`element 0 at (0,0)`: got 0.013671875, want
+  0.07519531), not a simulator drop — the row-reduce Quasar lowering has a
+  value bug hidden by the skip. The skip was left as it was in this commit;
+  the row-reduce path needs its own fix and the skip removed.

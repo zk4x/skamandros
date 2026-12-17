@@ -308,6 +308,10 @@ pub enum Op {
         use_dst32b_lo: bool,
         src_row: u32,
         addr_mod: u32,
+        /// Eight rows (`MOVD2B`'s transfer size 2). Quasar's 8-row FPU uses
+        /// it; Blackhole's field is one bit (`Move4Rows`), so only Quasar
+        /// emits it.
+        move8_rows: bool,
         move4_rows: bool,
         /// Quasar's `transpose` bit: write the `DstId` rows into `SrcB` columns.
         /// Blackhole has no such field — it transposes with `TRNSPSRCB` — so
@@ -1174,8 +1178,17 @@ impl Op {
         Op::Movb2d { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, reg, at }
     }
 
-    pub(crate) const fn movd2b(use_dst32b_lo: bool, src_row: u32, addr_mod: u32, move4_rows: bool, transpose: bool, reg: DstId, at: u32) -> Op {
-        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move4_rows, transpose, reg, at }
+    pub(crate) const fn movd2b(
+        use_dst32b_lo: bool,
+        src_row: u32,
+        addr_mod: u32,
+        move8_rows: bool,
+        move4_rows: bool,
+        transpose: bool,
+        reg: DstId,
+        at: u32,
+    ) -> Op {
+        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, transpose, reg, at }
     }
 
     pub(crate) const fn mvmul(reg: DstId, at: u32, addr_mod: u32, flip_a: bool, flip_b: bool, b_transpose: bool, src_banks: u8) -> Op {

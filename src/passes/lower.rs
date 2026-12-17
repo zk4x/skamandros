@@ -2333,21 +2333,46 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     // `UNP0_ADDR_CTRL_ZW_REG_1_Zstride` (`llk_unpack_common.h`
                     // programs it to a face, which is why `UnpackConfig` here
                     // carries it to the `DstId` bank).
-                    let face_bytes = dtype.bytes() * 256;
-                    m.push(Core::Unpack, Op::Setdst { reg: out });
-                    for (src_face, dst_face) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)] {
-                        m.push(Core::Unpack, Op::setadczw(true, false, Some(0), Some(dst_face), None, None));
-                        m.push(Core::Unpack, Op::setadcx(0, 0, 256));
-                        m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, true, face_bytes));
-                        push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
-                        m.push(Core::Unpack, Op::unpacr(0, 256, false, 0));
+                    match m.target {
+                        Target::Quasar => {
+                            // Quasar's 32-bit arm (`hw/inc/api/compute/transpose.h:76-87`):
+                            // the unpacker writes the four faces straight into `DstId`
+                            // (`transpose_of_faces=false`, `within_face_16x16_transpose=false`;
+                            // `UNPACR_DEST` has no transpose), and the math thread's
+                            // `_llk_math_transpose_dest_init_<true, true>` transposes the whole
+                            // tile, faces included.
+                            m.push(Core::Unpack, Op::Setdst { reg: out });
+                            m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, false, 0));
+                            push_unpack_base(&mut m, cb, 0, page, page_extra)?;
+                            m.push(Core::Unpack, Op::unpacr(0, TILE_ELEMENTS, false, 0));
+                        }
+                        Target::Blackhole => {
+                            let face_bytes = dtype.bytes() * 256;
+                            m.push(Core::Unpack, Op::Setdst { reg: out });
+                            for (src_face, dst_face) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)] {
+                                m.push(Core::Unpack, Op::setadczw(true, false, Some(0), Some(dst_face), None, None));
+                                m.push(Core::Unpack, Op::setadcx(0, 0, 256));
+                                m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, true, face_bytes));
+                                push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
+                                m.push(Core::Unpack, Op::unpacr(0, 256, false, 0));
+                            }
+                        }
                     }
                     // `_llk_unpack_set_srcb_dummy_valid_`
                     // (`llk_unpack_common.h:339`): both banks are published
                     // valid (zerosrc), because `transpose_dst` reads `SrcB`
                     // and `SrcA` and no unpack filled either.
+                    // `_llk_unpack_set_srcb_dummy_valid_`
+                    // (`llk_unpack_common.h:339`): both banks are published
+                    // valid (zerosrc) on Blackhole, because `transpose_dst`
+                    // reads `SrcB` and `SrcA` and no unpack filled either.
+                    // Quasar's `_llk_unpack_set_srcb_dummy_valid_` publishes
+                    // only `SrcB` (UNP_B), the bank `MOVD2B` writes; the
+                    // math there never reads `SrcA`.
                     m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 1 });
-                    m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 0 });
+                    if m.target == Target::Blackhole {
+                        m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 0 });
+                    }
                     transpose_dst(&mut m, out)?;
                 } else if dtype == crate::dtype::DType::Bf16 {
                     // A bf16 page cannot enter a 32-bit `DstId` through the
@@ -2931,7 +2956,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                 // `TENSIX_EXECUTE_MOVD2B`), so a row reduce is
                                 // skipped there rather than
                                 // compared (`tests/e2e.rs`, `quasar_row_reduce_skip`).
-                                m.push(Core::Math, Op::movd2b(false, 32, 0, false, true, base, dst_off));
+                                m.push(Core::Math, Op::movd2b(false, 32, 0, false, false, true, base, dst_off));
                                 for chunk in 0..2u32 {
                                     m.push(Core::Math, Op::movb2d(false, 32 + 8 * chunk, 0, true, false, base, dst_off + 8 * chunk));
                                 }
@@ -2947,9 +2972,9 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                     // instead of merging into its low half, so the
                                     // low-half pass is not emitted at all: the values
                                     // arrive rounded to their high 16 bits.
-                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, base, dst_off));
+                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
                                     m.push(Core::Math, Op::Trnspsrcb);
-                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, base, dst_off));
+                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
                                     for chunk in 0..4u32 {
                                         m.push(Core::Math, Op::movb2d(false, 16 + 4 * chunk, 0, false, true, base, dst_off + 4 * chunk));
                                     }
@@ -2962,14 +2987,14 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                     // row is moved whole, transposed, and added back
                                     // over a zeroed `SrcA` — no half split and no
                                     // format switch.
-                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, base, dst_off));
+                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
                                     m.push(Core::Math, Op::Trnspsrcb);
                                     // tt-metal moves the row again after the transpose
                                     // (its multi-tile accumulation). Row 16's column 0
                                     // is the same element before and after the move, and
                                     // the pack keeps column 0, so the fold's values
                                     // survive.
-                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, base, dst_off));
+                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
                                     // The two `SETRWC(CR_B, +8)`s: the transposed block
                                     // is `SrcB` rows 16..31, which is where the adds
                                     // read from. A counter value is four bits, so the
@@ -3503,6 +3528,9 @@ const MOP_CFG_BASE: u32 = 0xFFB8_0000;
 /// which tt-metal runs and tests on Blackhole
 /// (`tt_llk/tests/python_tests/test_transpose_dest.py:36,55-56`).
 fn transpose_dst(m: &mut Kernel, reg: DstId) -> Result<(), ttStatus> {
+    if m.target == Target::Quasar {
+        return transpose_dst_quasar(m, reg);
+    }
     // `ADDR_MOD_1`: nothing moves. Both `Config` words go out whole, because
     // `Config` outlives the program that wrote it.
     m.push(Core::Math, Op::thread_word(thread::ADDR_MOD_AB_SEC0_SrcAIncr.addr32() + 1, 0));
@@ -3528,7 +3556,7 @@ fn transpose_dst(m: &mut Kernel, reg: DstId) -> Result<(), ttStatus> {
     m.push(Core::Math, Op::SrcAFormat { format: 5 });
     for face in 0..4u32 {
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
-            m.push(Core::Math, Op::movd2b(true, src, hold, true, false, reg, face * 16 + 4 * i as u32));
+            m.push(Core::Math, Op::movd2b(true, src, hold, false, true, false, reg, face * 16 + 4 * i as u32));
         }
         m.push(Core::Math, Op::Trnspsrcb);
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
@@ -3543,7 +3571,7 @@ fn transpose_dst(m: &mut Kernel, reg: DstId) -> Result<(), ttStatus> {
     m.push(Core::Math, Op::SrcAFormat { format: 4 });
     for face in 0..4u32 {
         for (i, src) in [16u32, 20, 24, 28].into_iter().enumerate() {
-            m.push(Core::Math, Op::movd2b(false, src, hold, true, false, reg, face * 16 + 4 * i as u32));
+            m.push(Core::Math, Op::movd2b(false, src, hold, false, true, false, reg, face * 16 + 4 * i as u32));
         }
         m.push(Core::Math, Op::Trnspsrcb);
         for (i, src) in [16u32, 20, 24].into_iter().enumerate() {
@@ -3562,6 +3590,71 @@ fn transpose_dst(m: &mut Kernel, reg: DstId) -> Result<(), ttStatus> {
     m.push(Core::Math, Op::alu_acc_ctrl(true, false));
     // `SETRWC(CLR_AB, SET_ABD)`: hand both source banks back.
     m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
+    Ok(())
+}
+
+/// tt-metal's Quasar 32-bit transpose in place:
+/// `_llk_math_transpose_dest_init_<true, true>` and
+/// `_llk_math_transpose_dest_` on the eight-row arch
+/// (`tt_llk_quasar/llk_lib/llk_math_transpose_dest.h:17-39, 146-178,
+/// 209-263`). The unpacker wrote the four faces straight into `DstId`; the
+/// math thread transposes the whole tile and swaps faces F1/F2, using
+/// `MOVD2B`'s transpose bit (`TRANSPOSE_ON`) and `MOVB2D` to write back.
+///
+/// The template's three replay blocks run here expanded: block A (F0, and
+/// again as F3), block B (the F1/F2 read-read-write-write swap), then block A
+/// again, and the `CLEARDVALID(CLR_SRCB_VLD)` + `_reset_counters_` close. The
+/// destination row is `section_base + dest_counter + operand`; the address
+/// modifiers step that counter by a face (`ADDR_MOD_0` +16, `ADDR_MOD_2`
+/// -16, `ADDR_MOD_1` 0).
+fn transpose_dst_quasar(m: &mut Kernel, reg: DstId) -> Result<(), ttStatus> {
+    for entry in [
+        vec![(thread::ADDR_MOD_AB_SEC0_SrcAIncr, 0), (thread::ADDR_MOD_AB_SEC0_SrcBIncr, 0)],
+        vec![(thread::ADDR_MOD_DST_SEC0_DestIncr, 16)],
+        vec![(thread::ADDR_MOD_AB_SEC1_SrcAIncr, 0), (thread::ADDR_MOD_AB_SEC1_SrcBIncr, 0)],
+        vec![(thread::ADDR_MOD_DST_SEC1_DestIncr, 0)],
+        vec![(thread::ADDR_MOD_AB_SEC2_SrcAIncr, 0), (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 0)],
+        vec![(thread::ADDR_MOD_DST_SEC2_DestIncr, 0x3f0)],
+    ] {
+        m.push(Core::Math, thread_word(&entry)?);
+    }
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
+    m.push(Core::Math, Op::SetDstTarget { reg });
+    m.push(Core::Math, Op::WaitSrcValid);
+    let face_read = |m: &mut Kernel, srcb_base: u32, low_final: u32| {
+        for row in [0u32, 8] {
+            m.push(Core::Math, Op::movd2b(false, srcb_base + row, 1, true, false, true, reg, row));
+        }
+        for row in [0u32, 8] {
+            let addr_mod = if row == 8 { low_final } else { 1 };
+            m.push(Core::Math, Op::movd2b(true, srcb_base + 16 + row, addr_mod, true, false, true, reg, row));
+        }
+    };
+    let face_write = |m: &mut Kernel, srcb_base: u32, final_mod: u32| {
+        for row in [0u32, 8] {
+            m.push(Core::Math, Op::movb2d(false, srcb_base + row, 1, true, false, reg, row));
+        }
+        for row in [0u32, 8] {
+            let addr_mod = if row == 8 { final_mod } else { 1 };
+            m.push(Core::Math, Op::movb2d(true, srcb_base + 16 + row, addr_mod, true, false, reg, row));
+        }
+    };
+    // Block A: F0's transpose, replayed for F3 at the end.
+    face_read(m, 0, 1);
+    face_write(m, 0, 0);
+    // Block B: F1/F2 swap (read F1, read F2, write F2 back to F1, write F1
+    // back to F2).
+    face_read(m, 0, 0);
+    face_read(m, 32, 2);
+    face_write(m, 32, 0);
+    face_write(m, 0, 0);
+    // Block A again, for F3.
+    face_read(m, 0, 1);
+    face_write(m, 0, 0);
+    // `CLEARDVALID(CLR_SRCB_VLD)` then `_reset_counters_<SET_ABD_F>`: the
+    // SETRWC's `clear_ab_vld = CLR_B` releases SrcB's valid and returns every
+    // counter to 0.
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, true, false));
     Ok(())
 }
 
@@ -9226,11 +9319,23 @@ fn matmul_tile_quasar(
     // `cb_api.h:143-151`), and the two whole-tile unpacks publish both banks.
     // The transpose of a `matmulT` `SrcA` lives in the unpacker's format word
     // (`_llk_unpack_matmul_init_`, `llk_unpack_matmul.h:269`), never in the
-    // math image; the encoder refuses the whole-tile transposing form by name.
+    // math image. A full-tile transposed `SrcA` is the face-permuting unpack
+    // `_llk_unpack_matmul_load_tile_replay_` records
+    // (`llk_unpack_matmul.h:139-153`): `UNPACR0_FACE` walks the source faces
+    // `0,2,1,3` into destination faces `0,1,2,3`, publishing the bank only on
+    // the last face; the unpacker's `TRANSPOSE` bit does the within-face
+    // transpose. Quasar has no whole-tile transposing `UNPACR`.
     for (unit, cb, dtype, page, extra) in [(1u8, cb_a, dt_a, page_a, extra_a), (0u8, cb_b, dt_b, page_b, extra_b)] {
-        m.push(Core::Unpack, Op::unpack_config(unit, true, dtype, b_transpose && unit == 0, false, 0));
+        let transpose = b_transpose && unit == 0;
+        m.push(Core::Unpack, Op::unpack_config(unit, true, dtype, transpose, false, 0));
         push_unpack_base(m, cb, unit, page, extra)?;
-        m.push(Core::Unpack, Op::unpacr(unit, TILE_ELEMENTS, true, 0));
+        if transpose {
+            for (i, (src_face, dst_face)) in [(0u8, 0u8), (2, 1), (1, 2), (3, 3)].into_iter().enumerate() {
+                m.push(Core::Unpack, Op::UnpacrFace { unit, dst_face, src_face, dvalid: i == 3 });
+            }
+        } else {
+            m.push(Core::Unpack, Op::unpacr(unit, TILE_ELEMENTS, true, 0));
+        }
     }
     // `_reset_counters_<SET_ABD_F>` (`_llk_math_matmul_init_`'s last line,
     // `llk_math_matmul.h:658`): the image starts from the counters' base.

@@ -2354,6 +2354,8 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
             use_dst32b_lo,
             src_row,
             addr_mod,
+            // Blackhole's move is one row or four; eight is Quasar's.
+            move8_rows: _,
             move4_rows,
             // Blackhole transposes with `TRNSPSRCB`, not on the move.
             transpose: _,
@@ -4358,31 +4360,34 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             out.push(qencode::Gmpool::ZERO.clear_dvalid(clear).instr_mod19(1).pool_addr_mode(addr_mod).rsvd(0).dst(row).encode().map_err(quasar_unusable)?);
         }
         Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at } => {
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
             out.push(
                 qencode::Mova2D::ZERO
                     .dest_32b_lo(u32::from(use_dst32b_lo))
                     .src(src_row)
                     .addr_mode(addr_mod)
                     .instr_mod(quasar_move(MoveKind::EightOrNone, move8_rows))
-                    .dst(dst_row(reg, at, row_delta))
+                    .dst(row)
                     .encode()
                     .map_err(quasar_unusable)?,
             );
         }
-        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move4_rows, transpose, reg, at } => {
+        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, transpose, reg, at } => {
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
             out.push(
                 qencode::Movd2B::ZERO
                     .dest_32b_lo(u32::from(use_dst32b_lo))
                     .src(src_row)
                     .addr_mode(addr_mod)
-                    .instr_mod(quasar_move(MoveKind::FourOrNone, move4_rows))
+                    .instr_mod(if move8_rows { 2 } else { quasar_move(MoveKind::FourOrNone, move4_rows) })
                     .transpose(u32::from(transpose))
-                    .dst(dst_row(reg, at, row_delta))
+                    .dst(row)
                     .encode()
                     .map_err(quasar_unusable)?,
             );
         }
         Op::Movb2d { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, reg, at } => {
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
             out.push(
                 qencode::Movb2D::ZERO
                     .dest_32b_lo(u32::from(use_dst32b_lo))
@@ -4390,7 +4395,7 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
                     .addr_mode(addr_mod)
                     .transfer_sz(if move8_rows { 2 } else { quasar_move(MoveKind::FourOrNone, move4_rows) })
                     .bcast_datum0(0)
-                    .dst(dst_row(reg, at, row_delta))
+                    .dst(row)
                     .encode()
                     .map_err(quasar_unusable)?,
             );

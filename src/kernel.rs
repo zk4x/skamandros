@@ -1071,10 +1071,11 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
                 if flip_src_b { " flip_b" } else { "" }
             )
         }
-        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move4_rows, transpose, reg, at } => write!(
+        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, transpose, reg, at } => write!(
             f,
-            "movd2b {} -> srcb[{src_row}], am{addr_mod}{}{}{}",
+            "movd2b {} -> srcb[{src_row}], am{addr_mod}{}{}{}{}",
             dst_addr(reg, at),
+            if move8_rows { " 8rows" } else { "" },
             if move4_rows { " 4rows" } else { "" },
             if use_dst32b_lo { " lo" } else { "" },
             if transpose { " transpose" } else { "" }
