@@ -52,21 +52,20 @@ impl Kernel {
                 }
                 *self.at_mut(at) = Op::const_op(INDEX, 0);
                 let last = self.ops[end].prev;
+                assert_ne!(last, at, "loop {at} has an empty body");
                 for trip in 1..trips {
                     let value = self.insert_before(end, OpKind::Virtual, Op::const_op(INDEX, trip as u32));
                     let mut map = BTreeMap::from([(at, value)]);
-                    if last != at {
-                        let mut cur = self.ops[at].next;
-                        loop {
-                            let mut op = self.at(cur).clone();
-                            op.parameters_mut().for_each(|param| *param = map.get(param).copied().unwrap_or(*param));
-                            let new = self.insert_before(end, OpKind::Virtual, op);
-                            map.insert(cur, new);
-                            if cur == last {
-                                break;
-                            }
-                            cur = self.ops[cur].next;
+                    let mut cur = self.ops[at].next;
+                    loop {
+                        let mut op = self.at(cur).clone();
+                        op.parameters_mut().for_each(|param| *param = map.get(param).copied().unwrap_or(*param));
+                        let new = self.insert_before(end, OpKind::Virtual, op);
+                        map.insert(cur, new);
+                        if cur == last {
+                            break;
                         }
+                        cur = self.ops[cur].next;
                     }
                 }
                 self.unlink(end);
