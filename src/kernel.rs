@@ -626,6 +626,39 @@ impl Kernel {
         out
     }
 
+    /// Move an existing op after `at`, preserving its id and slab entry.
+    #[allow(dead_code)]
+    pub(crate) fn move_op_after(&mut self, id: OpId, at: OpId) {
+        if id == at {
+            return;
+        }
+        let (prev, next) = (self.ops[id].prev, self.ops[id].next);
+        if prev.is_null() {
+            self.head = next;
+        } else {
+            self.ops[prev].next = next;
+        }
+        if next.is_null() {
+            self.tail = prev;
+        } else {
+            self.ops[next].prev = prev;
+        }
+        let next = self.ops[at].next;
+        self.ops[id].prev = at;
+        self.ops[id].next = next;
+        self.ops[at].next = id;
+        if next.is_null() {
+            self.tail = id;
+        } else {
+            self.ops[next].prev = id;
+        }
+    }
+
+    /// Remove an op from the program order, keeping its slab entry.
+    pub(crate) fn remove_op(&mut self, id: OpId) {
+        self.unlink(id);
+    }
+
     /// Move an existing op before `at`, preserving its id and slab entry.
     pub(crate) fn move_op_before(&mut self, id: OpId, at: OpId) {
         if id == at {
