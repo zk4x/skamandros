@@ -34,9 +34,10 @@ use std::fmt;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::dtype::{BOp, DType, Dim, Extent, INDEX, ReduceDim, RegShape, access_shape, broadcast_pair, tf32_cast_is_alias, unit_of};
-
-use crate::dtype::{acc_reg_shape, acc_reg_shape_checked, is_value};
+use crate::dtype::{
+    BOp, DType, Dim, Extent, INDEX, ReduceDim, RegShape, acc_reg_shape, acc_reg_shape_checked, access_shape, broadcast_pair, is_value, tf32_cast_is_alias,
+    unit_of,
+};
 pub use crate::op::{Bcast, BinarySfpOp, ElwOp, IOp, Op, PackMask, UnarySfpOp};
 use crate::slab::{Slab, SlabId};
 use crate::status::ttStatus;
@@ -174,10 +175,7 @@ pub enum Core {
 }
 
 impl Core {
-    /// The five cores, in the order the streams are laid out.
-    pub const ALL: [Core; 5] = [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer];
-
-    /// The core's slot in [`Core::ALL`].
+    /// The core's slot in the order the streams are laid out.
     pub const fn slot(self) -> usize {
         match self {
             Core::Reader => 0,
@@ -218,17 +216,6 @@ pub enum OpKind {
 }
 
 impl OpKind {
-    /// The phase and role of an op `core` runs.
-    pub const fn of(core: Core) -> Self {
-        match core {
-            Core::Reader => OpKind::Reader,
-            Core::Unpack => OpKind::Unpack,
-            Core::Math => OpKind::Math,
-            Core::Pack => OpKind::Pack,
-            Core::Writer => OpKind::Writer,
-        }
-    }
-
     /// The core, or `None` for a virtual op.
     pub const fn core(self) -> Option<Core> {
         Some(match self {
@@ -244,7 +231,13 @@ impl OpKind {
 
 impl From<Core> for OpKind {
     fn from(core: Core) -> Self {
-        OpKind::of(core)
+        match core {
+            Core::Reader => OpKind::Reader,
+            Core::Unpack => OpKind::Unpack,
+            Core::Math => OpKind::Math,
+            Core::Pack => OpKind::Pack,
+            Core::Writer => OpKind::Writer,
+        }
     }
 }
 
@@ -378,11 +371,6 @@ impl Kernel {
         self.ops.get(id).map(|linked| &linked.op)
     }
 
-    /// The phase and role of the op `id`.
-    pub fn kind(&self, id: OpId) -> OpKind {
-        self.ops[id].kind
-    }
-
     /// Every op, in program order. The order is the linked list, not the
     /// slab's storage order: ids are names, never positions.
     pub fn ops(&self) -> impl Iterator<Item = (OpId, &Op)> + '_ {
@@ -482,16 +470,6 @@ impl Kernel {
         self.positional()
     }
 
-    /// The op at program position `i`, copied.
-    pub fn op_at(&self, i: usize) -> Op {
-        self.at_index(i).1.clone()
-    }
-
-    /// The op at program position `i`, if there is one.
-    pub fn entry_at(&self, i: usize) -> Option<(Core, Op)> {
-        self.get_index(i).map(|(core, op)| (core, op.clone()))
-    }
-
     /// Take the whole program out, as `(core, op)` pairs, leaving it empty.
     pub fn take_ops(&mut self) -> Vec<(Core, Op)> {
         let ops = self.snapshot();
@@ -529,24 +507,6 @@ impl Kernel {
             self.ops[next].prev = id;
             prev = id;
         }
-    }
-
-    /// The op at program position `i`, with the core that runs it.
-    pub fn at_index(&self, i: usize) -> (Core, &Op) {
-        let id = self.nth_id(i);
-        (self.core_of(id), &self.ops[id].op)
-    }
-
-    /// The op at program position `i`, if there is one.
-    pub fn get_index(&self, i: usize) -> Option<(Core, &Op)> {
-        let mut id = self.head;
-        for _ in 0..i {
-            if id.is_null() {
-                return None;
-            }
-            id = self.ops[id].next;
-        }
-        if id.is_null() { None } else { Some((self.core_of(id), &self.ops[id].op)) }
     }
 
     /// The core that runs the op `id`.
@@ -999,11 +959,9 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             write!(f, "sfpstochrnd {mod1} {} -> {}", lane(a), lane(d))
         }
         Op::SfpMad { mod1, a, b, c, d } => write!(f, "sfpmad {mod1}, {} * {} + {} -> {}", lane(a), lane(b), lane(c), lane(d)),
-        Op::SfpGt { mod1, fp32, vc, vd } => {
-            write!(f, "sfpgt {mod1}{}, {} > {} -> {}", if fp32 { " fp32" } else { "" }, lane(vd), lane(vc), lane(vd))
-        }
-        Op::SfpLe { mod1, fp32, vc, vd } => {
-            write!(f, "sfple {mod1}{}, {} <= {} -> {}", if fp32 { " fp32" } else { "" }, lane(vd), lane(vc), lane(vd))
+        Op::SfpGt { mod1, fp32, vc, vd } | Op::SfpLe { mod1, fp32, vc, vd } => {
+            let (mn, cmp) = if matches!(op, Op::SfpGt { .. }) { ("sfpgt", ">") } else { ("sfple", "<=") };
+            write!(f, "{mn} {mod1}{}, {} {cmp} {} -> {}", if fp32 { " fp32" } else { "" }, lane(vd), lane(vc), lane(vd))
         }
         Op::UnpackConfig { unit, to_src, dtype, haloize, add_dest_cntr, ch1_z_stride } => write!(
             f,
@@ -1021,8 +979,9 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
                 if addr_mode == 0 { String::new() } else { format!(" inc{addr_mode:#04x}") }
             )
         }
-        Op::SetadcxWord { unit, first, count } => {
-            write!(f, "setadcxx u{unit} {first}..{}", first + count)
+        Op::Setadcx { unit, first, count } | Op::SetadcxWord { unit, first, count } => {
+            let mn = if matches!(op, Op::Setadcx { .. }) { "setadcx" } else { "setadcxx" };
+            write!(f, "{mn} u{unit} {first}..{}", first + count)
         }
         Op::UnpacrWord { unit, flip, .. } => {
             write!(f, "unpacr-word u{unit}{}", if flip { " flip" } else { "" })
@@ -1046,9 +1005,6 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
             z0,
             z1
         ),
-        Op::Setadcx { unit, first, count } => {
-            write!(f, "setadcx u{unit} {first}..{}", first + count)
-        }
         Op::Mvmul { reg, at, addr_mod, flip_a, flip_b, b_transpose, .. } => write!(
             f,
             "mvmul {}, am{addr_mod}{}{}{}",
@@ -1312,29 +1268,6 @@ fn iop_name(op: IOp) -> &'static str {
     }
 }
 
-/// The machine kernel in the order its synchronization allows.
-///
-/// One line per op: each role's ops keep program order, and every wait comes
-/// after the post (semaphore) or push (circular buffer) it can consume, so the
-/// role interleaving is read off instead of inferred. `SKAM_DEBUG=4` prints it
-/// beside the machine kernel.
-///
-/// The order is one linear extension; a pair the synchronization leaves free
-/// keeps the lowering order, so an unconstrained sequence reads as written. A
-/// take names the post or push it pairs with: the k-th take of a semaphore
-/// takes the earliest post still available (first in, first out), which is the
-/// order a counting credit moves in.
-pub struct Scheduled<'a> {
-    m: &'a Kernel,
-}
-
-impl Kernel {
-    /// The kernel in its synchronization order; see [`Scheduled`].
-    pub fn scheduled(&self) -> Scheduled<'_> {
-        Scheduled { m: self }
-    }
-}
-
 /// One node of the scheduled order: the role, the op's index in its role's
 /// stream, the op, and its position in the lowering order.
 type Node = (Core, usize, Op, usize);
@@ -1359,7 +1292,7 @@ impl Order {
     }
 }
 
-/// Compute the scheduled order; see [`Scheduled`].
+/// Compute the scheduled order; [`MachineListing`] prints it.
 pub(crate) fn order(m: &Kernel) -> Order {
     use std::cmp::Reverse;
     use std::collections::{BTreeMap, BinaryHeap, VecDeque};
@@ -1448,46 +1381,6 @@ pub(crate) fn order(m: &Kernel) -> Order {
     }
     let cycles = (0..n).filter(|id| indeg[*id] != 0).collect();
     Order { nodes, order, paired, cycles }
-}
-
-impl fmt::Display for Scheduled<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let o = order(self.m);
-        // Loop nesting depth per core slot, for indentation only.
-        let mut depths = [0usize; 5];
-        for &id in &o.order {
-            let (core, local, op, _) = o.nodes[id].clone();
-            let slot = core as usize;
-            let mut depth = depths[slot];
-            if let Op::EndLoop = op {
-                depth = depth.saturating_sub(1);
-                depths[slot] = depth;
-            }
-            let indent = " ".repeat(depth * 2);
-            write!(f, "{indent}{:<6} #{:<5} ", core.name(), local)?;
-            write_op(f, &op)?;
-            writeln!(f)?;
-            if let Some(from) = o.paired.get(&id) {
-                let (p_core, p_local, p_op, _) = o.nodes[*from].clone();
-                write!(f, "{}{:<6} #{:<5} ^ pairs {} #{} ", " ".repeat(depth * 2 + 2), "", "", p_core.name(), p_local)?;
-                write_op(f, &p_op)?;
-                writeln!(f)?;
-            }
-            if let Op::Loop { .. } = op {
-                depths[slot] += 1;
-            }
-        }
-        if !o.cycles.is_empty() {
-            writeln!(f, "--- {} ops are not reachable: their synchronization is a cycle ---", o.cycles.len())?;
-            for &id in &o.cycles {
-                let (core, local, op, _) = o.nodes[id].clone();
-                write!(f, "{:<6} #{:<5} ", core.name(), local)?;
-                write_op(f, &op)?;
-                writeln!(f, "   [cycle]")?;
-            }
-        }
-        Ok(())
-    }
 }
 
 // ---- the value semantics of the one op list ----
@@ -1670,7 +1563,6 @@ impl Kernel {
                             continue;
                         }
                     }
-                    let _ = op;
                     let sa = self.shape_of(a, memo);
                     let sb = self.shape_of(b, memo);
                     break if sa == sb || sb == RegShape::Scalar {
@@ -1978,8 +1870,8 @@ impl Kernel {
                         eprintln!("libskamandros: copy {id} buffer offset names {page} lanes");
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
-                    let (page, len) = match *self.at(buffer) {
-                        Op::CbId { page, len, .. } => (page, len),
+                    let page = match *self.at(buffer) {
+                        Op::CbId { page, .. } => page,
                         _ => {
                             eprintln!("libskamandros: copy {id} buffer {buffer} is not a cb");
                             return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
@@ -2004,8 +1896,6 @@ impl Kernel {
                         eprintln!("libskamandros: copy {id} {moved}/{held} {unit:?}/{unit_shape:?}");
                         return Err(ttStatus::TT_ERROR_COPY_LANES);
                     }
-                    let _ = len;
-                    let _ = unit;
                 }
                 Op::Load { buffer, offset, shape, into } => {
                     // A bf8 page is read by the Matrix Unit's unpacker only:
@@ -2026,7 +1916,6 @@ impl Kernel {
                         eprintln!("libskamandros: load {id} offset {offset} spans multiple lanes");
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
-                    let elements = shape[0] * shape[1];
                     if self.is_param(buffer) {
                         // A parameter is a tiled plane; the unit may be narrower
                         // than its page, and the staging cb holds one unit per
@@ -2060,7 +1949,6 @@ impl Kernel {
                         }
                         if pages > len {
                             eprintln!("libskamandros: load {id} {pages} pages, cb {buffer} holds {len}");
-                            let _ = elements;
                             return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                         }
                     }
@@ -2092,7 +1980,6 @@ impl Kernel {
                         eprintln!("libskamandros: store {id} offset {offset} spans multiple lanes");
                         return Err(ttStatus::TT_TODO_MULTI_LANE);
                     }
-                    let elements = shape[0] * shape[1];
                     if self.is_acc(buffer) {
                         // A narrow accumulator still occupies a whole `DstId` tile
                         // region, and a block names its tiles: a block `m x n`
@@ -2171,7 +2058,6 @@ impl Kernel {
                     }
                     if pages > len {
                         eprintln!("libskamandros: store {id} {pages} pages, cb {buffer} holds {len}");
-                        let _ = elements;
                         return Err(ttStatus::TT_ERROR_ACCESS_SHAPE);
                     }
                     // A narrow accumulator is a whole tile's region, so it
@@ -2391,18 +2277,15 @@ impl Kernel {
                         return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
                     }
                 }
-                Op::Sum { acc, x, s } => {
+                Op::Sum { acc, x, .. } => {
                     self.expect_reduce(acc, x, at)?;
-                    let _ = s;
                 }
-                Op::Max { acc, x, s } => {
+                Op::Max { acc, x, .. } => {
                     self.expect_reduce(acc, x, at)?;
-                    let _ = s;
                 }
-                Op::Expand { src, offset, pages, ref span, ref from } | Op::ExpandPull { src, offset, pages, ref span, ref from } => {
+                Op::Expand { src, ref span, ref from, .. } | Op::ExpandPull { src, ref span, ref from, .. } => {
                     // The index and the count are plain scalars, like a
                     // `copy`'s cb side: pages of the buffer, not buffers.
-                    let _ = (offset, pages);
                     if !matches!(*self.at(src), Op::CbId { .. }) {
                         eprintln!("libskamandros: expand {id} source {src}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
@@ -2438,12 +2321,11 @@ impl Kernel {
                         }
                     }
                 }
-                Op::Roll { src, ref span, by } => {
+                Op::Roll { src, by, .. } => {
                     if !matches!(*self.at(src), Op::CbId { .. }) {
                         eprintln!("libskamandros: roll {id} source {src}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
                     }
-                    let _ = span;
                     if let (Some(dx), Some(dy)) = (self.const_i32(by[0]), self.const_i32(by[1])) {
                         if dx == 0 && dy == 0 {
                             eprintln!("libskamandros: roll {id} shifts by [0, 0]");
@@ -2524,7 +2406,6 @@ impl Kernel {
 
     /// A shape term must be a scalar of the index dtype.
     fn expect_index_scalar(&self, value: OpId, at: usize) -> Result<(), ttStatus> {
-        let _ = at;
         let (dtype, shape) = (self.dtype(value), self.shape(value));
         if dtype != INDEX || shape != RegShape::Scalar {
             eprintln!("libskamandros: term {value} at {at}: {dtype:?} {shape:?}");
