@@ -287,6 +287,7 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
 pub extern "Rust" fn firmware_main() -> ! {
     // Gathering off, as on every role (`tt_firmware::disable_gathering`).
     tt_firmware::disable_gathering();
+    tt_firmware::configure_l1_data_cache();
     // What this image was built to do, before the host's first list.
     wr(M.at(dm::CAPS), CAPS);
     let me = (rd(M.at(dm::MY_X)) as u8, rd(M.at(dm::MY_Y)) as u8);

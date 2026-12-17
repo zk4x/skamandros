@@ -19,7 +19,7 @@
 #![no_std]
 #![no_main]
 
-use tt_firmware::{disable_gathering, finish, l1_read32, l1_write32, noc, publish, spin};
+use tt_firmware::{configure_l1_data_cache, disable_gathering, finish, l1_read32, l1_write32, noc, publish, spin};
 use tt_isa::arch::blackhole::dm::Entry;
 use tt_isa::arch::blackhole::noc::niu::{DramMove, Niu, TxnId};
 use tt_isa::arch::blackhole::noc::read_loop::{self as rl, mode};
@@ -120,6 +120,7 @@ fn repetition(m: u32, count: u32, txn: TxnId) {
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
     disable_gathering();
+    configure_l1_data_cache();
     loop {
         publish();
         let seq = rd(rl::SEQ);

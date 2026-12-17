@@ -15168,3 +15168,34 @@ fixed at 03c6c662c; only the reduce/mask family remains). BH sim e2e stays
   0.07519531), not a simulator drop — the row-reduce Quasar lowering has a
   value bug hidden by the skip. The skip was left as it was in this commit;
   the row-reduce path needs its own fix and the skip removed.
+
+### Quasar reduce/mask: unpacks every face to SrcA face 0 (pool reads src_a_rwc); 145/0/49 (2026-12-17)
+
+All five remaining Quasar failures (`max_col`, `max_row`,
+`softmax`, `softmax_then_attention_times_v`, `a_causal_mask`) and the hidden
+row-reduce skip were one seam: the column/row reduce arm unpacked data face
+`f` into SrcA face `f` (`Setadczw z0 = f`, encoded `dst_face = f` on Quasar),
+while qsr's `GMPOOL`/`GAPOOL` reads 16 SrcA rows from `src_a_rwc` (rows 0..15,
+which tt-metal's `_llk_unpack_reduce_mop_config_` always writes:
+`UNPACR0_FACE_INC(0, 1, ...)`, `Dst_Face_Idx_Inc = 0` — see
+`tt_llk_quasar/llk_lib/llk_unpack_reduce.h:47-55` and the comment in
+`llk_unpack_unary_operand.h:257` "always write to face 0 position (FPU reads
+from 0 after CLR_AB)"). So every pool folded SrcA face 0 only and faces 1..3
+read zeros/stale rows; `max_col` returned face 0's max (10 for col 1 instead
+of 11), `max_row` read face 0 for all four faces, and softmax/mask inherited
+it. The same root caused the row-reduce skip: qsr's `MOVD2B` transpose bit is
+fine (the transpose tests pass), only the unpack destination was wrong.
+
+- **Fix.** For `Target::Quasar`, both reduce arms emit
+  `Op::UnpacrFace { unit: 0, dst_face: 0, src_face: face, dvalid: true }` after
+  the unscaled data face's `QuasarUnpackBase`, instead of `Setadczw` +
+  `unpacr` (which leaves the destination face equal to the source face). The
+  scaler row keeps its existing `UNPACR1_ROW` at destination face 0; Blackhole
+  keeps `Setadczw z0 = face`. No encoding or MirOp change.
+- **Tests unskipped.** Removed `quasar_row_reduce_skip` and its two callers
+  (`max_row_runs_on_the_simulator`, `bf16_reduces_run_on_the_simulator`); the
+  row-max gate is bit-exact on qsr v1.18.0.
+- **Datums.** Full qsr sim e2e (serial): **145 passed / 0 failed / 49
+  ignored** (was 140/5/49); full BH sim e2e (serial): **145 passed / 0 failed /
+  49 ignored**. `cargo fmt --check` and clippy clean; `./run_ci.sh` run before
+  commit.

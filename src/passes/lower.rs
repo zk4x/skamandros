@@ -2885,22 +2885,33 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                             // One face into `SrcA` and one row of the scaler
                             // into `SrcB` (16 elements): tt-metal's AB-reduce
                             // unpack.
-                            m.push(
-                                Core::Unpack,
-                                Op::Setadczw {
-                                    w0: None,
-                                    w1: None,
-                                    u0: true,
-                                    u1: false,
-                                    z0: Some(face),
-                                    // The face the fold reads is the bank's
-                                    // face 0: the fold's counter is reset after
-                                    // every face (see the scaler below).
-                                    z1: Some(0),
-                                },
-                            );
+                            if target == Target::Blackhole {
+                                m.push(
+                                    Core::Unpack,
+                                    Op::Setadczw {
+                                        w0: None,
+                                        w1: None,
+                                        u0: true,
+                                        u1: false,
+                                        z0: Some(face),
+                                        // The face the fold reads is the bank's
+                                        // face 0: the fold's counter is reset after
+                                        // every face (see the scaler below).
+                                        z1: Some(0),
+                                    },
+                                );
+                            }
                             push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
-                            m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
+                            if target == Target::Quasar {
+                                // The Quasar pool reads SrcA rows 0..15
+                                // (`src_a_rwc` is zero), so every transposed
+                                // face unpacks to SrcA face 0, as tt-metal's
+                                // `_llk_unpack_reduce_mop_config_` does
+                                // (`UNPACR0_FACE_INC(0, 1, ...)`).
+                                m.push(Core::Unpack, Op::UnpacrFace { unit: 0, dst_face: 0, src_face: face as u8, dvalid: true });
+                            } else {
+                                m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
+                            }
                             m.push(
                                 Core::Unpack,
                                 Op::Setadczw {
@@ -2950,12 +2961,8 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                 // transpose with an untransposed `MOVD2B` for its
                                 // multi-tile accumulation; this lowering accumulates
                                 // in `DstId` itself, so only the transpose is needed.
-                                //
-                                // `MEASURED` on qsr: the simulator drops the
-                                // transpose bit (`ttsim/src/tensix.cpp`,
-                                // `TENSIX_EXECUTE_MOVD2B`), so a row reduce is
-                                // skipped there rather than
-                                // compared (`tests/e2e.rs`, `quasar_row_reduce_skip`).
+                                // qsr v1.18.0 models the transpose bit: the row-max
+                                // gate is bit-exact on the simulator.
                                 m.push(Core::Math, Op::movd2b(false, 32, 0, false, false, true, base, dst_off));
                                 for chunk in 0..2u32 {
                                     m.push(Core::Math, Op::movb2d(false, 32 + 8 * chunk, 0, true, false, base, dst_off + 8 * chunk));
@@ -3035,23 +3042,33 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                     for face in 0..4u32 {
                         // One face into `SrcA` and one row of the scaler into
                         // `SrcB` (16 elements): tt-metal's AB-reduce unpack.
-                        m.push(
-                            Core::Unpack,
-                            Op::Setadczw {
-                                w0: None,
-                                w1: None,
-                                u0: true,
-                                u1: false,
-                                z0: Some(face),
-                                // Face 0 of the bank: the fold resets its
-                                // counters after every face, so each face's
-                                // data is written where the fold reads it.
-                                z1: Some(0),
-                            },
-                        );
+                        if target == Target::Blackhole {
+                            m.push(
+                                Core::Unpack,
+                                Op::Setadczw {
+                                    w0: None,
+                                    w1: None,
+                                    u0: true,
+                                    u1: false,
+                                    z0: Some(face),
+                                    // Face 0 of the bank: the fold resets its
+                                    // counters after every face, so each face's
+                                    // data is written where the fold reads it.
+                                    z1: Some(0),
+                                },
+                            );
+                        }
                         m.push(Core::Unpack, Op::unpack_config(0, true, dt_x, false, false, 0));
                         push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
-                        m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
+                        if target == Target::Quasar {
+                            // tt-metal's `_llk_unpack_reduce_mop_config_`
+                            // (`llk_unpack_reduce.h:47-55`): each data face goes
+                            // to SrcA face 0 with `Dst_Face_Idx_Inc = 0`, and the
+                            // math pool reads `src_a_rwc` (rows 0..15).
+                            m.push(Core::Unpack, Op::UnpacrFace { unit: 0, dst_face: 0, src_face: face as u8, dvalid: true });
+                        } else {
+                            m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
+                        }
                         m.push(
                             Core::Unpack,
                             Op::Setadczw {

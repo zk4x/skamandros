@@ -325,12 +325,27 @@ fn simulated() -> bool {
     std::env::var_os("TT_METAL_SIMULATOR").is_some()
 }
 
+/// Quasar's `DataFormat` enum has no `Bfp8_b` code point (`tensix_types.h:240-274`,
+/// `is_bfp8_b_format` false at `:277-279`) and tt-llk quasar has no bf8 unpack
+/// arm, so this bf8 GEMM cannot compile there.
+fn quasar_no_bfp8_skip(what: &str) -> bool {
+    let quasar = std::env::var_os("TT_METAL_SIMULATOR").map(|p| p.to_string_lossy().contains("qsr")).unwrap_or(false);
+    if !quasar {
+        return false;
+    }
+    eprintln!("{what}: SKIPPED on Quasar — the hardware has no Bfp8_b DataFormat (tensix_types.h:240-279)");
+    true
+}
+
 #[test]
 fn the_loop_gemm_compiles_and_runs_at_scale() {
     // No device requested: `ttInit` refuses with neither `TT_HARDWARE` nor
     // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
     if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
         eprintln!("skipping the_loop_gemm_compiles_and_runs_at_scale: no device requested");
+        return;
+    }
+    if quasar_no_bfp8_skip("the_loop_gemm_compiles_and_runs_at_scale") {
         return;
     }
     close_at_exit();
@@ -367,6 +382,9 @@ fn the_between_generation_download_scale_ladder() {
     // `TT_METAL_SIMULATOR` set, so the test skips instead of failing.
     if std::env::var_os("TT_HARDWARE").is_none() && std::env::var_os("TT_METAL_SIMULATOR").is_none() {
         eprintln!("skipping the_between_generation_download_scale_ladder: no device requested");
+        return;
+    }
+    if quasar_no_bfp8_skip("the_between_generation_download_scale_ladder") {
         return;
     }
     if simulated() {

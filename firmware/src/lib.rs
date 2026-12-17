@@ -121,6 +121,27 @@ const CFG0_DIS_BP: u32 = 1 << 1;
 /// macro-fused into one push of up to four Tensix instructions.
 const CFG0_DIS_TRISC_CACHE: u32 = 1 << 18;
 
+/// `cfg0.DisTriscCache`-adjacent core chicken bit for the L1 data cache:
+/// `cfg0` bit 3 disables the Blackhole L1 read cache. tt-metal's firmware
+/// disables it on every RISC at boot (`set_l1_data_cache<false>` in
+/// `configure_l1_data_cache`, `internal/tt-1xx/firmware_common.h:349-378`,
+/// `internal/tt-1xx/risc_common.h:174-182`): the cache is not coherent with
+/// NoC or other cores' stores, and a kernel whose CB polls or interface reads
+/// hit a stale line from the previous launch can run on the wrong page.
+pub fn configure_l1_data_cache() {
+    const CFG0_DIS_L1_DATA_CACHE: u32 = 1 << 3;
+    // SAFETY: `cfg0` CSR 0x7c0, bit 3; the fence orders prior loads before
+    // disabling the cache, as tt-metal's `set_l1_data_cache<false>` does.
+    unsafe {
+        core::arch::asm!(
+            "fence",
+            "csrrs zero, 0x7c0, {dis_cache}",
+            dis_cache = in(reg) CFG0_DIS_L1_DATA_CACHE,
+            options(nostack),
+        );
+    }
+}
+
 /// Turn instruction gathering off on this core, as tt-metal's firmware does on
 /// every RISC (`configure_gathering`, tt-metal#16439: a `REPLAY` record window
 /// can be corrupted while its instructions are gathered).

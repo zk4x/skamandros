@@ -66,6 +66,7 @@ where
 pub fn run_exec(mb: Mailbox, icache_mask: u32) -> ! {
     let dispatch = mb == Mailbox::b();
     crate::disable_gathering();
+    crate::configure_l1_data_cache();
     // The executor images are already here; every other tile's are not. The
     // host staged them once with this tile's plan, and the tiles it names hold
     // their cores until the acknowledgement count proves the copy landed
