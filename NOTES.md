@@ -15018,3 +15018,102 @@ authorizes an unconditional-branch MirOp / lowering-guard change for the
 units==1 path, a lowering-plan redesign making the bank count compile-time
 (device-bound module), both, or clock-level stall attribution on the traced
 sim first.
+
+### The Quasar eltwise-mul fidelity phase schedule rests on a function that does not exist; no phase count is correct (2026-12-17)
+
+The 12 Quasar wrong-values split into an eltwise-multiply fidelity family
+(`a_narrow_multiply` 0.25 vs 0.25097656, `a_scale_loop` -0 vs 6, softmax,
+softmax_then_attention, max_col, sum_row, a_causal_mask) and the rest. This
+entry records the eltwise-multiply family as a **lowering-plan conflict**, not
+a one-line fix.
+
+**The current schedule is fabricated.** `lower.rs` `fpu_broadcast` (4110-4120)
+gives Quasar mul a format-based phase count — F32×F32→4, one wide→2, else→1 —
+justified in-comment by `math_fidelity_schedule` (`cmath_common.h:45-78`) and a
+qsr check `check_fidelity_phase: fidelity_phase=1 src_a_fmt=5 ... one phase
+covers SrcA`. **Neither exists.** Grepped: `math_fidelity_schedule` is in no
+tt-metal file; `check_fidelity_phase` is in neither the sim nor tt_llk_quasar.
+The nearest real function is `get_math_num_fidelity_phases`
+(`tt_llk_blackhole/llk_lib/experimental/llk_math_matmul_custom_no_mop.h:19`),
+which takes **only a `MathFidelity` arg** (returns `to_underlying`, HiFi4→3) —
+no format parameters, no `phase_count` member — and exists only in the
+blackhole/wormhole **matmul** path; `tt_llk_quasar` has **no variant**. The
+NOTES §7939/§8042 citation `math_fidelity_schedule<HiFi4>(Float16_b,
+Float16_b).phase_count == 1` is the same fabrication, carried from the matmul
+thread.
+
+**The real hardware model.** Quasar eltwise fidelity is the **requested**
+`MathFIDELITY_TYPE` (LoFi/HiFi2/HiFi3/HiFi4), not a format-derived count
+(`tt_llk_quasar/llk_lib/llk_math_eltwise_binary_broadcast.h:38-48`:
+`EN_DST_ACC = fidelity != LoFi`, `replay_buf_len = fidelity - 1`). The sim
+models a sliced multiply: `fpu_mul_man` (tensix.cpp:1866) reads SrcA's mantissa
+slice on fidelity-phase **bit 0** and SrcB's on **bit 1**, so a full product is
+the four partial products (SrcA hi/lo × SrcB hi/lo) accumulated over all four
+phases; one phase is a five-bit product. `ELWMUL` **forces** destination
+accumulation independent of the instruction bit (tensix.cpp:2239
+`dest_accum_en = true`) and the instruction word must carry the bit **clear**
+(tensix.cpp:2237 `TTSIM_VERIFY(!dest_accum_en, UndefinedBehavior)`).
+
+**No phase count is correct today.** Baseline (format heuristic) fails
+`a_narrow_multiply` (0.25 = the one-phase five-bit product) and the
+`a_scale_loop`/softmax family (-0). I set Quasar mul to 4 phases with
+`accum:false` (the hardware-forced-correct encoding) as a probe: it **broke 3
+previously-green tests** (`a_broadcast_reads_its_narrow_page`,
+`a_broadcast_reads_a_packed_narrow_page`, `a_scale_straight_line_keeps_every_element`
+— f32/tf32 row-mul now returns 0, e2e.rs:4859 "got 0 want 6") and **fixed
+none** (117 passed / 28 failed vs baseline 120/25). Both edits reverted; tree
+clean. The 8-row-half face loop matches tt-metal (`ELTWISE_MATH_ROWS = 8`,
+`cmath_common.h:14`; `num_eltwise_instrn_per_face = 2`), so the phases=4→0 is
+**not** a face-size mismatch; its cause is unproven (the fidelity counter steps
+0→3 via `ADDR_MOD_3` and clears via `ADDR_MOD_0`, accumulation is hardware-
+forced, and all phases target the same `at: 16*face + 8*half` rows — yet the
+product is 0). A correct four-phase accumulation therefore is not reachable by
+changing the phase count; it needs the multi-phase destination accumulation
+diagnosed against the sim's `fpu_accumulate`/`fpu_dst_read_row` path and
+tt-metal's replay buffer (`replay_buf_len` ELWMULs of `ADDR_MOD_3` then one
+`ADDR_MOD_0`, `llk_math_eltwise_binary_broadcast.h:48-69`). That diagnosis and
+any resulting schedule rewrite is a **lowering-plan change** the task's STOP
+list names ("lowering-plan redesign"); I will not invent a variant to get
+green.
+
+The decision needed: whether the owner authorizes diagnosing and rewriting the
+Quasar eltwise-mul multi-phase accumulation to tt-metal's replay-buffer
+schedule (`llk_math_eltwise_binary_broadcast.h:28-123`, four-phase
+accumulation over the requested `MathFIDELITY_TYPE`), or the eltwise-mul
+fidelity family (`a_narrow_multiply`, `a_scale_loop`, softmax,
+softmax_then_attention, max_col, sum_row, a_causal_mask) stays red.
+
+### The Quasar DRAM endpoint table names (2,7)/(4,0); the descriptor names (2,7)/(3,7) — a device-geometry conflict (2026-12-17)
+
+The "load reads zero" family (`two_live_values_pack_from_their_own_dst_rows`
+got -0.0 want 256.0, e2e.rs:615; `a_page_copies_back_into_the_accumulator` got
+0.0 want 256.0, :7450; `a_ring_returns_each_page_for_a_constant_index` all 4096
+wrong, :814) is a Quasar copy whose reader resolves a DRAM page address and
+reads zero, while the same program passes on BH. The address arithmetic
+(`interleaved_address`, lower.rs:8140) and the Quasar NoC transaction
+(`emit_request_quasar`, lower.rs:8472, coordinate `x | y << 6` per
+`NOC_XY_ENCODING`, `NOC_ADDR_NODE_ID_BITS = 6`) are correct and arch-shared;
+the divergence is the **DRAM channel endpoint** the reader targets.
+
+`tt-isa/src/arch/quasar/dram.rs:40` hardcodes
+`ENDPOINTS: [(u8, u8); 2] = [(2, 7), (4, 0)]`. The Quasar soc_descriptor
+(`ttnn/tt_metal/soc_descriptors/quasar_32_arch.yaml:12-14`, the file the qsr
+sim loads as `soc_descriptor.yaml`) names the two DRAM channels
+`dram: [[2-7], [3-7]]` — in the descriptor's `x-y` form (the same form as
+`functional_workers: [2-2, 3-2, ...]`), that is **(2,7) and (3,7)**. The first
+endpoint matches; the second does not: skamandros names **(4,0)**, the
+descriptor **(3,7)**, and (4,0) is outside the worker grid (workers are x=2-9,
+y=2-5; `quasar_32_arch.yaml:38-42`). A reader that lands a page on channel 1
+reads from (4,0) — a non-DRAM coordinate — and gets zero.
+
+This is a **device-geometry change** (the endpoint table is the device's DRAM
+map), which the task's STOP list names ("device-geometry/cache-key change").
+The local ttsim source builds only Wormhole/Blackhole (`rules.py:5-18`), so the
+qsr sim's own DRAM coordinate map is a prebuilt binary I cannot read to confirm
+which endpoint is authoritative; the descriptor is the only Quasar source here
+and it contradicts the hardcoded table. I will not change the geometry to get
+green.
+
+The decision needed: whether the owner confirms the Quasar DRAM endpoints are
+(2,7)/(3,7) (authorizing the `tt-isa` `ENDPOINTS` fix) or (2,7)/(4,0) (the
+descriptor being wrong), or whether the load-reads-zero family stays red.
