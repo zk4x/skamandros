@@ -1079,8 +1079,6 @@ pub struct LaunchRecord {
     pub reuse: bool,
 }
 
-/// The launch trail: the last [`LAUNCH_TRAIL`] launches, oldest first.
-static TRAIL: std::sync::Mutex<std::collections::VecDeque<LaunchRecord>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 static LAUNCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether `SKAM_LOG_LAUNCH_TRAIL` names a launch log. Read once, like
@@ -1089,21 +1087,11 @@ static LAUNCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// startup switch -- nothing in the process sets it while running.
 static TRAIL_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// How many launches the trail keeps: enough to cover a ring's depth and the
-/// few launches around it.
-pub const TRAIL_LEN: usize = 24;
-
 /// Record one launch, returning its sequence number. One lock and a push per
 /// launch: the launch path already does device I/O, and this is what makes a
 /// stall name its kernel.
 pub fn note_launch(mut record: LaunchRecord) -> u64 {
     record.seq = LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut trail) = TRAIL.lock() {
-        if trail.len() == TRAIL_LEN {
-            trail.pop_front();
-        }
-        trail.push_back(record);
-    }
     if *TRAIL_LOG.get_or_init(|| std::env::var_os("SKAM_LOG_LAUNCH_TRAIL").is_some()) {
         eprintln!(
             "libskamandros: launch #{} module {:#x} grid {}x{} tile ({}, {}) slot {} generation {} reuse {}",
@@ -1224,14 +1212,6 @@ pub struct Device {
     /// First byte of each channel this device has not handed out, in logical
     /// channel order.
     dram_used: Vec<u64>,
-    /// Freed single-channel DRAM extents, `(first byte, length)`, in the same
-    /// order as [`Device::dram_used`]. A striped allocation's base is the
-    /// highest cursor, and every channel's gap up to it is returned here, so a
-    /// single-channel allocation still uses it. [`Device::free_tensor`] does
-    /// not add to these: a striped tensor's one uniform extent goes to
-    /// [`Device::striped_free`]. The cursors never rewind, so an extent is the
-    /// only form a freed byte takes.
-    dram_free: Vec<Vec<(u64, u64)>>,
     /// Freed striped extents, `(base, length)`: one base and one length valid
     /// in every channel, the shape [`Device::alloc_interleaved`] reserves and
     /// [`Device::free_tensor`] returns. They are kept apart from the
@@ -1416,7 +1396,6 @@ impl Device {
             columns: 0,
             dram: None,
             dram_used: Vec::new(),
-            dram_free: Vec::new(),
             striped_free: Vec::new(),
             interleaved: Vec::new(),
             exec_started: HashSet::new(),
@@ -1485,7 +1464,6 @@ impl Device {
     /// cursors and the free lists always have one entry per channel.
     fn reset_dram(&mut self, channels: usize) {
         self.dram_used = vec![DRAM_FIRST; channels];
-        self.dram_free = vec![Vec::new(); channels];
         self.striped_free = Vec::new();
     }
 
@@ -1770,53 +1748,9 @@ impl Device {
     /// must not invert it again.
     fn probe_dram(&mut self) -> Result<BlackholeDram, ttStatus> {
         use tt_isa::arch::blackhole::arc;
-        let arc_tile = arc::arc_tile();
-        let table = u64::from(self.arc_word(arc_tile, arc::TELEMETRY_PTR)?);
-        let values = u64::from(self.arc_word(arc_tile, arc::TELEMETRY_DATA)?);
-        if !arc::is_within_csm(table, 8) || !arc::is_within_csm(values, 4) {
-            fail!(
-                ttStatus::TT_ERROR_TELEMETRY,
-                "the ARC's telemetry table pointer {table:#x} (8 bytes) or value pointer {values:#x} (4 bytes) is outside its CSM"
-            )
-        }
-        let version = self.arc_word(arc_tile, table)?;
-        let entries = self.arc_word(arc_tile, table + 4)?;
-        let tag_table = 8 + 4 * u64::from(entries);
-        // The header word is `major << 16 | minor << 8 | patch`, so the major
-        // version is its top byte, exactly as the driver reads it
-        // (`blackhole.c:485-497`). Comparing the whole word would refuse every
-        // firmware whose version is not literally 1.
-        if ((version >> 16) & 0xFF) > arc::TELEMETRY_MAX_MAJOR_VERSION || entries > arc::TELEMETRY_MAX_ENTRIES || !arc::is_within_csm(table, tag_table) {
-            fail!(
-                ttStatus::TT_ERROR_TELEMETRY,
-                "the ARC's telemetry header {version:#010x} names major {} (at most {}), {entries} entries (at most {}) and a {tag_table} byte table, which the CSM at {table:#x} cannot hold",
-                (version >> 16) & 0xFF,
-                arc::TELEMETRY_MAX_MAJOR_VERSION,
-                arc::TELEMETRY_MAX_ENTRIES
-            )
-        }
-        let mut enabled = None;
-        for i in 0..u64::from(entries) {
-            let entry = self.arc_word(arc_tile, table + 8 + 4 * i)?;
-            if entry & 0xFFFF != u32::from(arc::tag::ENABLED_GDDR) {
-                continue;
-            }
-            let at = values + 4 * u64::from(entry >> 16);
-            if !arc::is_within_csm(at, 4) {
-                fail!(
-                    ttStatus::TT_ERROR_TELEMETRY,
-                    "the ENABLED_GDDR value at {at:#x} (entry {entry:#010x} of the table at {table:#x}) is outside the ARC's CSM"
-                )
-            }
-            enabled = Some(self.arc_word(arc_tile, at)?);
-        }
-        // An absent tag names nothing, and guessing a full part from firmware
-        // that does not publish it is the mistake this walk exists to avoid. The
-        // word is the *enabled* mask, which is the shape `Dram` is built from;
-        // tt-metal's inversion to a harvested mask
-        // (`blackhole_tt_device.cpp:146-149`) is its own bookkeeping, not this
-        // one's.
-        let mask = enabled.ok_or_else(|| failv!(ttStatus::TT_ERROR_TELEMETRY, "none of the ARC's {entries} telemetry entries carries tag ENABLED_GDDR"))?;
+        let Some(mask) = self.arc_tag(arc::tag::ENABLED_GDDR)? else {
+            fail!(ttStatus::TT_ERROR_TELEMETRY, "none of the ARC's telemetry entries carries tag ENABLED_GDDR")
+        };
         BlackholeDram::from_enabled_mask(mask as u8)
             .ok_or_else(|| failv!(ttStatus::TT_ERROR_TELEMETRY, "the ENABLED_GDDR mask {mask:#010x} names no channel Blackhole's DRAM table has"))
     }
@@ -1836,55 +1770,9 @@ impl Device {
     /// fused-off tile, which ttsim v1.16 treats as undefined.
     fn probe_tensix(&mut self) -> Result<tt_isa::arch::blackhole::noc::grid::Tensix, ttStatus> {
         use tt_isa::arch::blackhole::arc;
-        let arc_tile = arc::arc_tile();
-        let table = u64::from(self.arc_word(arc_tile, arc::TELEMETRY_PTR)?);
-        let values = u64::from(self.arc_word(arc_tile, arc::TELEMETRY_DATA)?);
-        // The pointers come from firmware: a CSM read is a NoC read, and an
-        // address outside the CSM is an unmapped ARC read, which hangs.
-        if !arc::is_within_csm(table, 8) || !arc::is_within_csm(values, 4) {
-            fail!(
-                ttStatus::TT_ERROR_TELEMETRY,
-                "the ARC's telemetry table pointer {table:#x} (8 bytes) or value pointer {values:#x} (4 bytes) is outside its CSM"
-            )
-        }
-        let version = self.arc_word(arc_tile, table)?;
-        let entries = self.arc_word(arc_tile, table + 4)?;
-        // The header is two words and the tag table follows it.
-        let tag_table = 8 + 4 * u64::from(entries);
-        // The header word is `major << 16 | minor << 8 | patch`, so the major
-        // version is its top byte, exactly as the driver reads it
-        // (`blackhole.c:485-497`). Comparing the whole word would refuse every
-        // firmware whose version is not literally 1.
-        if ((version >> 16) & 0xFF) > arc::TELEMETRY_MAX_MAJOR_VERSION || entries > arc::TELEMETRY_MAX_ENTRIES || !arc::is_within_csm(table, tag_table) {
-            fail!(
-                ttStatus::TT_ERROR_TELEMETRY,
-                "the ARC's telemetry header {version:#010x} names major {} (at most {}), {entries} entries (at most {}) and a {tag_table} byte table, which the CSM at {table:#x} cannot hold",
-                (version >> 16) & 0xFF,
-                arc::TELEMETRY_MAX_MAJOR_VERSION,
-                arc::TELEMETRY_MAX_ENTRIES
-            )
-        }
-        let mut enabled = None;
-        for i in 0..u64::from(entries) {
-            let entry = self.arc_word(arc_tile, table + 8 + 4 * i)?;
-            if entry & 0xFFFF != u32::from(arc::tag::ENABLED_TENSIX_COL) {
-                continue;
-            }
-            let at = values + 4 * u64::from(entry >> 16);
-            if !arc::is_within_csm(at, 4) {
-                fail!(
-                    ttStatus::TT_ERROR_TELEMETRY,
-                    "the ENABLED_TENSIX_COL value at {at:#x} (entry {entry:#010x} of the table at {table:#x}) is outside the ARC's CSM"
-                )
-            }
-            enabled = Some(self.arc_word(arc_tile, at)?);
-        }
-        // The tag is the *enabled* word; `from_enabled_column_mask` reads it the
-        // way tt-metal does (complement over the fourteen harvestable bits, then
-        // the count), which is also where bits above the fourteen columns are
-        // masked off.
-        let mask =
-            enabled.ok_or_else(|| failv!(ttStatus::TT_ERROR_TELEMETRY, "none of the ARC's {entries} telemetry entries carries tag ENABLED_TENSIX_COL"))?;
+        let Some(mask) = self.arc_tag(arc::tag::ENABLED_TENSIX_COL)? else {
+            fail!(ttStatus::TT_ERROR_TELEMETRY, "none of the ARC's telemetry entries carries tag ENABLED_TENSIX_COL")
+        };
         tt_isa::arch::blackhole::noc::grid::Tensix::from_enabled_column_mask(mask)
             .ok_or_else(|| failv!(ttStatus::TT_ERROR_TELEMETRY, "the ENABLED_TENSIX_COL mask {mask:#010x} is not a grid of Blackhole's Tensix columns"))
     }
@@ -2342,10 +2230,6 @@ impl Device {
         }
         for index in &channels {
             let slot = usize::from(*index);
-            if self.dram_used[slot] < at {
-                let gap = at - self.dram_used[slot];
-                self.dram_free[slot].push((self.dram_used[slot], gap));
-            }
             self.dram_used[slot] = self.dram_used[slot].max(end);
         }
         let index = self.interleaved.len() as u64;
@@ -2442,15 +2326,6 @@ impl Device {
         Ok(())
     }
 
-    /// The endpoint high word a program names for the channel `address` lives
-    /// on.
-    ///
-    /// A DRAM address is a bank id and an offset; the NoC endpoint is the
-    /// bank's, resolved per NIU (`get_noc_addr_from_bank_id` adds
-    /// `bank_to_dram_offset[bank_id]` to the offset and the packed endpoint to
-    /// the high word, `dataflow_api_addrgen.h:516-533`). The reader and the
-    /// writer use opposite NoCs, and the endpoints differ between them.
-    ///
     /// Bytes in one DRAM channel of this chip.
     pub fn dram_channel_bytes(&self) -> Result<u64, ttStatus> {
         Ok(self.dram()?.channel_bytes())
@@ -2963,9 +2838,6 @@ impl Device {
         self.outstanding_writes.push(OutstandingWrites { addresses, pending, module });
     }
 
-    /// Forget what `stage_words` remembered about every tile but `tile`: the
-    /// on-card dispatcher writes the workers' argument blocks over the NoC,
-    /// while this tile's are the ones the host wrote here.
     /// Read one dword from the tile (an L1 word or a core register).
     pub fn read32(&mut self, address: u64) -> Result<u32, ttStatus> {
         let mut b = [0u8; 4];
@@ -3692,25 +3564,8 @@ impl Device {
         &mut self.ring_slots[slot]
     }
 
-    /// Write one launch message and start it: the text address, its length, the
-    /// arguments base, which processors it enables, then a fresh generation.
-    /// Only RISCV B's enables word is read, because B dispatches to the rest.
-    pub fn launch(&mut self, mb: mailbox::launch::Mailbox, text: u32, words: u32, args: u32, enables: u32) -> Result<u32, ttStatus> {
-        self.prepare(mb, text, words, args)?;
-        self.stage_words(mb.enables(), &[enables])?;
-        self.start(mb)
-    }
-
-    /// Wait for a launch's `ACK`, or report its panic or a timeout.
-    ///
-    /// The budget is simulated cycles on the simulator and wall clock on silicon,
-    /// as [`Device::wait_for`] describes.
-    pub fn await_launch(&mut self, mb: mailbox::launch::Mailbox, generation: u32) -> Result<(), ttStatus> {
-        self.await_word(mb, mb.ack(), generation, None)
-    }
-
     /// Wait for a ring slot's done word, or report the dispatcher's panic or a
-    /// timeout. Same budget and panic path as [`Device::await_launch`].
+    /// timeout. Same budget and panic path as [`Device::wait_for`].
     pub fn await_done(&mut self, mb: mailbox::launch::Mailbox, at: u32, generation: u32, slot_after: Option<u32>) -> Result<(), ttStatus> {
         self.await_word(mb, u64::from(at), generation, slot_after)
     }
@@ -3938,7 +3793,6 @@ impl Device {
 ///
 /// Nothing lowers a kernel to this protocol yet, so the layer is exercised by
 /// the device test that drives a hand-encoded mover on the qsr simulator.
-#[allow(dead_code)]
 impl Device {
     /// Read one 64-bit tile word (a Quasar mover's reset register is read and
     /// written as 64 bits; `tt_sim_risc_reset.cpp`).
