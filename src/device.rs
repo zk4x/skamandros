@@ -2283,18 +2283,20 @@ impl Device {
 
     /// One striped tensor's pages, host side: page `p` goes to channel
     /// `p % channels`, as the core's address arithmetic expects.
+    fn interleaved_layout(&self, handle: u64) -> Result<(usize, u64), ttStatus> {
+        let layout = self.interleaved_at(handle).ok_or_else(|| {
+            failv!(
+                ttStatus::TT_ERROR_DRAM_RANGE,
+                "{handle:#x} names no live striped tensor this device allocated ({} allocated, freed handles name nothing)",
+                self.interleaved.len()
+            )
+        })?;
+        Ok((layout.page as usize, u64::from(layout.base)))
+    }
+
     pub(crate) fn dram_write_interleaved(&mut self, handle: u64, bytes: &[u8]) -> Result<(), ttStatus> {
         self.refuse_if_wedged()?;
-        let (page, base) = match self.interleaved_at(handle) {
-            Some(layout) => (layout.page as usize, u64::from(layout.base)),
-            None => {
-                fail!(
-                    ttStatus::TT_ERROR_DRAM_RANGE,
-                    "{handle:#x} names no live striped tensor this device allocated ({} allocated, freed handles name nothing)",
-                    self.interleaved.len()
-                )
-            }
-        };
+        let (page, base) = self.interleaved_layout(handle)?;
         let channel_bytes = self.dram()?.channel_bytes();
         let channels = self.dram()?.channels().len();
         for (index, chunk) in bytes.chunks(page).enumerate() {
@@ -2306,16 +2308,7 @@ impl Device {
     }
 
     pub(crate) fn dram_read_interleaved(&mut self, handle: u64, out: &mut [u8]) -> Result<(), ttStatus> {
-        let (page, base) = match self.interleaved_at(handle) {
-            Some(layout) => (layout.page as usize, u64::from(layout.base)),
-            None => {
-                fail!(
-                    ttStatus::TT_ERROR_DRAM_RANGE,
-                    "{handle:#x} names no live striped tensor this device allocated ({} allocated, freed handles name nothing)",
-                    self.interleaved.len()
-                )
-            }
-        };
+        let (page, base) = self.interleaved_layout(handle)?;
         let channels = self.dram()?.channels().len();
         let channel_bytes = self.dram()?.channel_bytes();
         for (index, chunk) in out.chunks_mut(page).enumerate() {
@@ -2341,24 +2334,25 @@ impl Device {
     /// one yet, so a Quasar address is refused rather than packed the wrong way.
     pub fn dram_hi(&self, address: u64, niu: tt_isa::arch::blackhole::noc::niu::Niu) -> Result<u32, ttStatus> {
         let (index, _) = self.dram_at(address)?;
-        match self.dram()? {
+        let (x, y) = match self.dram()? {
             DramModel::Blackhole(dram) => {
-                let channel = dram
+                let ep = dram
                     .channel(index)
-                    .ok_or_else(|| failv!(ttStatus::TT_ERROR_DRAM_RANGE, "Blackhole's DRAM table has no channel {index} (address {address:#x})"))?;
-                let ep = channel.preferred(niu);
-                Ok(Endpoint { x: ep.x(), y: ep.y(), addr: 0 }.hi())
+                    .ok_or_else(|| failv!(ttStatus::TT_ERROR_DRAM_RANGE, "Blackhole's DRAM table has no channel {index} (address {address:#x})"))?
+                    .preferred(niu);
+                (ep.x(), ep.y())
             }
             // One NIU, one endpoint per channel, and the coordinate is the
             // transaction's own register (`tt_isa::arch::quasar::noc`).
             DramModel::Quasar(dram) => {
-                let channel = dram
+                let ep = dram
                     .channel(index)
-                    .ok_or_else(|| failv!(ttStatus::TT_ERROR_DRAM_RANGE, "Quasar's DRAM table has no channel {index} (address {address:#x})"))?;
-                let ep = channel.preferred();
-                Ok(Endpoint { x: ep.x(), y: ep.y(), addr: 0 }.hi())
+                    .ok_or_else(|| failv!(ttStatus::TT_ERROR_DRAM_RANGE, "Quasar's DRAM table has no channel {index} (address {address:#x})"))?
+                    .preferred();
+                (ep.x(), ep.y())
             }
-        }
+        };
+        Ok(Endpoint { x, y, addr: 0 }.hi())
     }
 
     /// Write `bytes` to DRAM at a flat address.
