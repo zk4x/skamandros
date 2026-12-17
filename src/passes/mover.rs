@@ -288,7 +288,11 @@ impl Mover<'_> {
                     let zero = self.zero()?;
                     // The copy moves the access's unit, which the cb page
                     // holds in its own layout (`narrow_pair` places it).
-                    self.copies.push(Copy { path: self.loops.clone(), op: Op::copy(cb, buffer, zero, offset, shape, crate::dtype::Span::whole()), reader: true });
+                    self.copies.push(Copy {
+                        path: self.loops.clone(),
+                        op: Op::copy(cb, buffer, zero, offset, shape, crate::dtype::Span::whole()),
+                        reader: true,
+                    });
                     self.compute.push((id, Op::load(cb, zero, shape, None)));
                 }
                 Op::Store { src, buffer, offset, shape, .. } if self.old.is_param(buffer) => {
@@ -470,7 +474,7 @@ impl Mover<'_> {
             let src = self.clone_value(into, src)?;
             let dst_offset = self.clone_value(into, dst_offset)?;
             let src_offset = self.clone_value(into, src_offset)?;
-            let span = self.clone_span(into, &span)?;
+            let span = self.clone_span(into, span)?;
             // The producer reserves a free page and publishes it; the consumer
             // waits for a published page and releases it (tt-metal's
             // `writer_unary_1.cpp` is `cb_wait_front`/`cb_pop_front`). Those
