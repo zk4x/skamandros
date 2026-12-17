@@ -545,7 +545,7 @@ pub(super) fn hoist_pack_config(m: &mut Kernel) {
             if let Op::SetPackConfig { dtype, mask, l1_acc } = m.ops[id].op {
                 let key = (dtype, mask, l1_acc);
                 if current == Some(key) {
-                    m.remove_op(id);
+                    m.unlink_op(id);
                     continue;
                 }
                 current = Some(key);

@@ -655,7 +655,7 @@ impl Kernel {
     }
 
     /// Remove an op from the program order, keeping its slab entry.
-    pub(crate) fn remove_op(&mut self, id: OpId) {
+    pub(crate) fn unlink_op(&mut self, id: OpId) {
         self.unlink(id);
     }
 
