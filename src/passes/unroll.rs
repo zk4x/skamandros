@@ -18,7 +18,8 @@
 //!
 //! The walk is in place on the existing op list from tail to head, so nested
 //! unroll loops are already written out before the enclosing loop copies its
-//! body. The loop op becomes trip 0's `Const(0)`; each later trip inserts its
+//! body; a nesting-depth count finds the matching `endloop` for any inner
+//! loop that remains. The loop op becomes trip 0's `Const(0)`; each later trip inserts its
 //! `Const(trip)` and one copy of every original body op before `endloop`,
 //! remapping only ids the loop defines (its induction value and body-local
 //! ops) and leaving values defined outside the loop shared. `endloop` is then
@@ -45,9 +46,10 @@ impl Kernel {
                     eprintln!("libskamandros: loop {at} bound {bound} does not fold to a non-negative constant");
                     return Err(ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC);
                 };
-                let mut end = self.ops[at].next;
-                while !matches!(*self.at(end), Op::VirtEndLoop) {
+                let (mut end, mut depth) = (at, 1i32);
+                while depth > 0 {
                     end = self.ops[end].next;
+                    depth += matches!(*self.at(end), Op::VirtLoop { .. }) as i32 - matches!(*self.at(end), Op::VirtEndLoop) as i32;
                 }
                 if trips == 0 {
                     let after = self.ops[end].next;
