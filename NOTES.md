@@ -15199,3 +15199,11 @@ fine (the transpose tests pass), only the unpack destination was wrong.
   ignored** (was 140/5/49); full BH sim e2e (serial): **145 passed / 0 failed /
   49 ignored**. `cargo fmt --check` and clippy clean; `./run_ci.sh` run before
   commit.
+
+### BH sim debug e2e timing (2026-12-17)
+
+Full `cargo test --test e2e` on Blackhole simulator in debug mode:
+`TT_METAL_SIMULATOR=$PWD/sims/blackhole/libttsim_bh.so AGENT=1 ZYX_DEV=1
+cargo test --test e2e` — **145 passed / 0 failed / 49 ignored, finished in
+16.33s wall (16.35s total)**. This exceeds the current AGENTS.md "under 5s"
+bar; the run is recorded as the baseline.
