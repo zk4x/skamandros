@@ -3233,35 +3233,6 @@ fn quasar_bd(out: &mut Stream, id: u32, base: u32, format: u32) -> Result<(), tt
     )
 }
 
-/// Push `SET_SRC`/`SET_DST_TILE_FACE_ROW_IDX` naming the page the fifo pointer
-/// sits on.
-///
-/// The descriptor's base is the cb's first page, so the page is a tile index
-/// into it, `(pointer - base) / page_bytes`. `opcode_base` is the instruction
-/// word with every field but the counter already placed: the counter is a
-/// run-time value, so the word is built in a register and pushed, the same way
-/// `lower::emit_cb_base` pushes `SETDMAREG` on Blackhole. This is the packer's
-/// form: a `store` names its page by the write pointer the pushes advance, not
-/// by an index the lowering carries.
-fn quasar_page(out: &mut Stream, opcode_base: u32, cb: CbId, info: &crate::kernel::Cb, field: i32) -> Result<(), ttStatus> {
-    if !info.page_bytes.is_power_of_two() {
-        let status = ttStatus::TT_ERROR_UNSUPPORTED;
-        eprintln!("libskamandros: {status}: cb {} has {}-byte pages, which is not a power of two", u32::from(cb), info.page_bytes);
-        return Err(status);
-    }
-    out.asm(|a| {
-        a.word(rv::lw(reg::T0, reg::A6, (u32::from(cb) * rv::cb::STRIDE) as i32 + field));
-        a.li(reg::T1, info.base);
-        a.word(rv::sub(reg::T0, reg::T0, reg::T1));
-        a.word(rv::srli(reg::T0, reg::T0, info.page_bytes.trailing_zeros()));
-        a.li(reg::T1, opcode_base);
-        a.word(rv::or(reg::T1, reg::T1, reg::T0));
-        a.li(reg::T2, QUASAR_INSTRN_BUF);
-        a.word(rv::sw(reg::T1, reg::T2, 0));
-        Ok(())
-    })
-}
-
 /// Push `SET_SRC_TILE_FACE_ROW_IDX` naming the page a `load` carries, as the
 /// engine's source tile index: `offset`'s pages plus `extra`'s run-time page
 /// index, with **no fifo-pointer term**.
@@ -3709,7 +3680,7 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                         return Err(quasar_shape("an unpack that is not one tile into `DstId`"));
                     }
                     // `_llk_unpack_unary_operand_to_dest_`: the L1 tile counter
-                    // is set from the page (`quasar_page` above) and the `DstId`
+                    // is set from the page (`quasar_named_page` above) and the `DstId`
                     // tile counter is reset to the `Setdst` tile here, so a
                     // loop's trips land in the same slot; the instruction then
                     // advances both counters by one.
@@ -3939,6 +3910,14 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                 // zeroes containing the counter on both sides.
                 quasar_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, m.dst_is_16_bit, &mut section, out)?;
                 open_loop(out, &mut loops, u32::from(count))?;
+                // The body is compiled once but runs `count` times, so the runtime
+                // Dst section at the body's start is whatever the previous trip left
+                // (e.g. an `Sfpstore`'s section), not the pre-repeat value carried in
+                // `section`. Reset so the first body access emits its
+                // `DEST_TARGET_REG_CFG_MATH_SEC1` write *inside* the loop; otherwise
+                // that write is skipped and trips 2+ read/write the wrong section.
+                // The `Op::Loop` arm does the same at its head.
+                section = None;
                 for op in body {
                     repeat_body_op(op)?;
                     quasar_math_op(op, 0, m.dst_is_16_bit, &mut section, out)?;
@@ -3960,8 +3939,23 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
             // (`tt_llk_quasar/common/inc/ckernel.h:188-194`); no conditional
             // Tensix instruction exists (`instructions/assembly.yaml`).
             Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
-            Op::EndIf => close_if(out, &mut ifs)?,
-            Op::EndLoop => close_loop(out, &mut loops)?,
+            Op::EndIf => {
+                close_if(out, &mut ifs)?;
+                // An untaken branch leaves the runtime Dst section at its pre-If
+                // value while compile-time tracking holds the body's last section;
+                // the two disagree, so reset and force the next access to write.
+                // The body's own first access needs no reset: an `If` runs at most
+                // once and its runtime section at entry is the straight-line pre-If
+                // value the tracker already holds.
+                section = None;
+            }
+            Op::EndLoop => {
+                close_loop(out, &mut loops)?;
+                // A loop leaves the runtime section at its last trip's (or, for a
+                // zero-trip loop, the pre-loop value), not the compile-time one;
+                // reset so code after the loop writes before its next Dst access.
+                section = None;
+            }
             Op::SemPost { sem } => {
                 out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
             }
@@ -4695,14 +4689,22 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
             Op::CbReserve { cb, n } => {
                 out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
             }
-            Op::QuasarPackBase { cb, .. } => {
+            Op::QuasarPackBase { cb, offset, extra } => {
                 let info = &m.cbs[cb];
                 let format = quasar_l1_format(info.dtype);
                 if bd != Some((cb, format)) {
                     quasar_bd(out, QUASAR_PACK_BD, info.base, format)?;
                     bd = Some((cb, format));
                 }
-                quasar_page(out, set_dst_tile_word(QUASAR_ENGINE_PACK0), cb, info, rv::cb::WR_PTR)?;
+                // The lowering's page (`offset` plus a run-time page `extra`),
+                // exactly as the unpack side names its source page. The write
+                // pointer only moves at `CbPush`, so a block of two stores under
+                // one reserve (or an indexed store to a page other than the
+                // pointer's) must carry its own page in the tile counter:
+                // deriving it from the write pointer wrote both tiles to page 0
+                // (measured: `two_live_values_pack...` page 0 held tile 1's
+                // value `-0.0`, `a_ring_returns...` all four pages wrong).
+                quasar_named_page(out, set_dst_tile_word(QUASAR_ENGINE_PACK0), cb, info, offset, extra)?;
             }
             Op::SetPackConfig { dtype, mask, l1_acc } => {
                 // The packer's input is the math `DstId` in the bank's own format

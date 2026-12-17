@@ -3077,7 +3077,12 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                                 }
                             }
                             Target::Quasar => {
-                                if max || dt_x != crate::dtype::DType::F32 {
+                                // `has_low_mantissa` (`cmath_common.h:53-54`): a
+                                // `Tf32`/`F32` `SrcA` carries low mantissa bits, so
+                                // a `sum` folds all four fidelity phases; a
+                                // `Float16_b`/bf16 `SrcA` carries none, so one phase
+                                // covers it. A `max` is LoFi whatever the operands.
+                                if max || !matches!(dt_x, crate::dtype::DType::F32 | crate::dtype::DType::Tf32) {
                                     &[0]
                                 } else {
                                     &[3, 3, 3, 0]
@@ -4098,7 +4103,11 @@ fn fpu_broadcast(
     // this: `check_fidelity_phase: fidelity_phase=1 src_a_fmt=5 ... one phase
     // covers SrcA`). Blackhole's `Src` has no per-format phase count — every
     // pass slices the same registers — so it keeps the requested `HiFi4`.
-    let wide = |dt: crate::dtype::DType| matches!(dt, crate::dtype::DType::F32);
+    // tt-metal's `has_low_mantissa` (`tt_llk_quasar/common/inc/cmath_common.h:53-54`):
+    // Float16, Tf32 and Float32 carry low mantissa bits, Float16_b/bf16 carries
+    // none. The wide Src formats this lowering produces are `F32` and `Tf32` (an
+    // operand `cast ... to tf32` is a Tf32 register, not F32), so both count.
+    let wide = |dt: crate::dtype::DType| matches!(dt, crate::dtype::DType::F32 | crate::dtype::DType::Tf32);
     let phases: u32 = match target {
         Target::Blackhole => {
             if !matches!(op, BOp::Mul) {
@@ -4118,6 +4127,17 @@ fn fpu_broadcast(
                 1
             }
         }
+    };
+    // `math_fidelity_schedule`'s `phase_increment` (`cmath_common.h:72-74`): the
+    // fidelity counter steps by 1 when SrcA is wide, by 2 when a narrow SrcA
+    // skips the phase-1 read its mantissa does not carry, and is unused at one
+    // phase. Only the Quasar arm reads it; Blackhole keeps its requested HiFi4.
+    let phase_increment: u32 = if phases == 1 {
+        0
+    } else if wide(dt_a) {
+        1
+    } else {
+        2
     };
     // The counters start at 0 and `ADDR_MOD_0` steps `SrcA` and `DstId` eight
     // rows per instruction, and `SrcB` too unless the broadcast holds it still.
@@ -4220,7 +4240,7 @@ fn fpu_broadcast(
                     thread_word(&[
                         (thread::ADDR_MOD_DST_SEC3_DestIncr, 0),
                         (thread::ADDR_MOD_DST_SEC3_DestCR, 0),
-                        (thread::ADDR_MOD_DST_SEC3_FidelityIncr, 1),
+                        (thread::ADDR_MOD_DST_SEC3_FidelityIncr, phase_increment as u16),
                     ])?,
                 );
             }
