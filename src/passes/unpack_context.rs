@@ -61,6 +61,7 @@ impl Kernel {
                     let cfg = u16::try_from(at / 4).ok()?;
                     bases.contains(&cfg).then_some(cfg)
                 };
+                let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
                 let entries = self.snapshot();
                 let op_at = |i: usize| -> &Op { &entries[i].1 };
                 let entry_at = |i: usize| -> Option<(Core, &Op)> { entries.get(i).map(|(c, o)| (*c, o)) };
@@ -165,7 +166,6 @@ impl Kernel {
                         reset_write[wi] = true;
                     }
                 }
-                let mut out: Vec<(Core, Op)> = Vec::with_capacity(entries.len() + writes.len());
                 let mut cursor = 0usize;
                 let address_op = |op: &Op| matches!(op, Op::Lw { .. } | Op::Li { .. } | Op::IArith { .. });
                 let mut previous: Option<(u16, usize)> = None;
@@ -189,36 +189,36 @@ impl Kernel {
                         usize::MAX
                     };
                     while cursor < end {
+                        let anchor = ids[cursor];
                         if cursor == switch_at {
-                            out.push((
+                            self.insert_op_before(
+                                anchor,
                                 core,
                                 Op::thread_word(
                                     tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32(),
                                     if this_context == 0 { 0x0000 } else { 0x0101 },
                                 ),
-                            ));
+                            );
                             // Fence the switch's landing before the address build it
                             // precedes, as at the loop head: silicon lands SETC16
                             // config writes over cycles ttsim does not model, and the
                             // next tile's unpacks read the stale context (bf8 odd
                             // pages, card datum 2026-12-15).
-                            out.push((core, Op::stallwait(block::UNPACKER, 1 << 10)));
+                            self.insert_op_before(anchor, core, Op::stallwait(block::UNPACKER, 1 << 10));
                         }
                         let (op_core, op) = (entries[cursor].0, entries[cursor].1.clone());
                         let is_unpack_loop = op_core == Core::Unpack && matches!(op, Op::Loop { .. } | Op::LoopReg { .. });
-                        let op = if cursor == identity {
-                            if stored {
+                        if cursor == identity {
+                            let new_op = if stored {
                                 match op {
                                     Op::Li { reg, value } => Op::li(reg, value + 4 * u32::from(this_context)),
                                     other => other,
                                 }
                             } else {
                                 Op::wrcfg(crate::passes::encode::BASE_GPR as u8, cfg + this_context)
-                            }
-                        } else {
-                            op
-                        };
-                        out.push((op_core, op));
+                            };
+                            *self.at_mut(anchor) = new_op;
+                        }
                         cursor += 1;
                         if is_unpack_loop {
                             if let Some(&start_ctx) = loop_start.get(&(cursor - 1)) {
@@ -229,16 +229,18 @@ impl Kernel {
                                 // switch can overtake the previous trip's last MOP on silicon
                                 // (ttsim executes each UNPACR atomically and cannot model the
                                 // overtake). The bf8 two-by-four card failure (2026-12-15).
+                                let anchor = ids[cursor];
                                 for unit in [0u8, 1u8] {
-                                    out.push((Core::Unpack, Op::WaitUnpacker { unit }));
+                                    self.insert_op_before(anchor, Core::Unpack, Op::WaitUnpacker { unit });
                                 }
-                                out.push((
+                                self.insert_op_before(
+                                    anchor,
                                     Core::Unpack,
                                     Op::thread_word(
                                         tt_isa::cfg::blackhole::thread::UNPACK_MISC_CFG_CfgContextOffset_0.addr32(),
                                         if start_ctx == 0 { 0x0000 } else { 0x0101 },
                                     ),
-                                ));
+                                );
                                 // The switch lands in the unpackers' config over
                                 // cycles the simulator does not model (it executes
                                 // the SETC16 in FIFO order): fence it with the same
@@ -246,15 +248,17 @@ impl Kernel {
                                 // after its base stores, or the trip's first unpacks
                                 // can read the previous context on silicon (loop
                                 // trip 2 wrong, sim exact — card datum 2026-12-15).
-                                out.push((Core::Unpack, Op::stallwait(block::UNPACKER, 1 << 10)));
+                                self.insert_op_before(anchor, Core::Unpack, Op::stallwait(block::UNPACKER, 1 << 10));
                             }
                         }
                     }
                     previous = Some((cfg, end));
                 }
-                out.extend(entries[cursor..].iter().cloned());
+                let _ = cursor;
                 let mut writing = 0u16;
-                for (_, op) in out.iter_mut() {
+                let live: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
+                for id in live {
+                    let op = self.at_mut(id);
                     match *op {
                         Op::Li { value, .. } => {
                             if let Some(at) = u64::from(value).checked_sub(cfg_base) {
@@ -278,7 +282,6 @@ impl Kernel {
                         _ => {}
                     }
                 }
-                self.set_ops(out);
             }
         }
     }

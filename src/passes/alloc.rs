@@ -97,6 +97,7 @@ impl Kernel {
             }
         }
         let mut out: Vec<(Option<OpId>, OpKind, Op)> = Vec::with_capacity(entries.len());
+        let mut removed: Vec<OpId> = Vec::new();
         let mut at = 0usize;
         while at < entries.len() {
             let start = at;
@@ -118,6 +119,7 @@ impl Kernel {
             let section: Vec<Op> = rows.iter().map(|&i| entries[i].2.clone()).collect();
             match parse_sweeps(&section) {
                 Some(sweeps) => {
+                    removed.extend(rows.iter().map(|&i| entries[i].0));
                     for op in fuse_section(self, &sweeps, &stores, &loads, &other)? {
                         out.push((None, OpKind::Math, op));
                     }
@@ -129,12 +131,28 @@ impl Kernel {
                 }
             }
         }
-        self.reset_list();
+        for id in removed {
+            self.unlink_op(id);
+        }
+        let mut pending: Vec<(OpKind, Op)> = Vec::new();
         for (old, kind, op) in out {
-            if let Some(id) = old {
-                self.append_existing(id);
+            if let Some(_id) = old {
+                if !pending.is_empty() {
+                    let anchor = _id;
+                    for (kind, op) in pending.drain(..) {
+                        self.insert_op_before(anchor, kind, op);
+                    }
+                }
             } else {
+                pending.push((kind, op));
+            }
+        }
+        for (kind, op) in pending {
+            if self.tail.is_null() {
                 self.push(kind, op);
+            } else {
+                let tail = self.tail;
+                self.insert_op_after(tail, kind, op);
             }
         }
         Ok(())

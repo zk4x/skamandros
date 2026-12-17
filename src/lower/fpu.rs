@@ -2404,7 +2404,7 @@ pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
                                 matmul_configure_mop(&mut cfg, b_transpose, lofi, phases)?;
                                 let tile_units = cb_page_bytes(&m, cb_b)? / 16;
                                 matmul_configure_unpack_mop(&mut cfg, tile_units)?;
-                                matmul_prelude.extend(cfg.take_ops());
+                                matmul_prelude.extend(cfg.snapshot());
                             }
                         }
                         Target::Quasar => {}

@@ -593,6 +593,7 @@ impl Kernel {
 
     pub fn strength_reduce(&mut self) {
         self.strength_reduce_pow2();
+        let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
         let original = self.snapshot();
         let mut present: HashMap<usize, Op> = HashMap::new();
         let mut changed = false;
@@ -625,16 +626,15 @@ impl Kernel {
         if !changed {
             return;
         }
-        let mut out = Vec::with_capacity(original.len());
-        for (at, (core, op)) in original.into_iter().enumerate() {
+        for (at, (_, op)) in original.into_iter().enumerate() {
             if matches!(op, Op::Semset { .. }) {
-                out.push((core, op));
                 continue;
             }
             if let Some(new_op) = present.remove(&at) {
-                out.push((core, new_op));
+                *self.at_mut(ids[at]) = new_op;
+            } else {
+                self.unlink_op(ids[at]);
             }
         }
-        self.set_ops(out);
     }
 }

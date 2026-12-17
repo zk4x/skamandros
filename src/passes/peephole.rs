@@ -440,6 +440,7 @@ struct ForwardBranch {
 impl Kernel {
     /// Reader-only local peepholes, called from the strength-reduce stage.
     pub fn machine_peephole(&mut self) -> Result<(), ttStatus> {
+        let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
         let original = self.snapshot();
         let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
         let reader: Vec<(usize, Op)> = original
@@ -541,20 +542,19 @@ impl Kernel {
         }
 
         let mut by_pos: std::collections::HashMap<usize, Op> = optimized.into_iter().collect();
-        let mut out: Vec<(Core, Op)> = Vec::with_capacity(original.len());
         for (at, (core, op)) in original.into_iter().enumerate() {
-            if core == Core::Reader && !matches!(op, Op::Semset { .. }) {
-                if let Some(new_op) = by_pos.remove(&at) {
-                    out.push((core, new_op));
-                }
+            if !(core == Core::Reader && !matches!(op, Op::Semset { .. })) {
+                continue;
+            }
+            if let Some(new_op) = by_pos.remove(&at) {
+                *self.at_mut(ids[at]) = new_op;
             } else {
-                out.push((core, op));
+                self.unlink_op(ids[at]);
             }
         }
         if let Some((pos, _)) = by_pos.into_iter().next() {
             return Err(crate::status::internal_bug(format_args!("machine_peephole: replaced op {pos} has no original slot")));
         }
-        self.set_ops(out);
         Ok(())
     }
 }

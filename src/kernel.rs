@@ -470,15 +470,6 @@ impl Kernel {
         self.positional()
     }
 
-    /// Take the whole program out, as `(core, op)` pairs, leaving it empty.
-    pub fn take_ops(&mut self) -> Vec<(Core, Op)> {
-        let ops = self.snapshot();
-        self.ops = Slab::new();
-        self.head = OpId::NULL;
-        self.tail = OpId::NULL;
-        ops
-    }
-
     /// Append `ops`, in order.
     pub fn push_many(&mut self, ops: Vec<(Core, Op)>) {
         for (core, op) in ops {
@@ -554,17 +545,6 @@ impl Kernel {
         self.positional().map(|(core, op)| (core, op.clone())).collect()
     }
 
-    /// Replace the whole program with `ops`, in that order. The slab is
-    /// rebuilt, so every id held across this call is stale.
-    pub fn set_ops(&mut self, ops: Vec<(Core, Op)>) {
-        self.ops = Slab::new();
-        self.head = OpId::NULL;
-        self.tail = OpId::NULL;
-        for (core, op) in ops {
-            self.push(core, op);
-        }
-    }
-
     /// Cut the op `id` out of the list, keeping its slab entry: ids stay names.
     pub(crate) fn unlink(&mut self, id: OpId) {
         let (prev, next) = (self.ops[id].prev, self.ops[id].next);
@@ -578,29 +558,6 @@ impl Kernel {
         } else {
             self.ops[next].prev = prev;
         }
-    }
-
-    /// Attach the existing slab entry `id` to the tail of the order, keeping its
-    /// id: the early passes keep the original op ids so the virtual markers they
-    /// leave behind still name their operands.
-    pub(crate) fn append_existing(&mut self, id: OpId) {
-        let prev = self.tail;
-        if let Some(linked) = self.ops.get_mut(id) {
-            linked.prev = prev;
-            linked.next = OpId::NULL;
-        }
-        if prev.is_null() {
-            self.head = id;
-        } else {
-            self.ops[prev].next = id;
-        }
-        self.tail = id;
-    }
-
-    /// Empty the order, keeping the slab entries: head and tail are NULL.
-    pub(crate) fn reset_list(&mut self) {
-        self.head = OpId::NULL;
-        self.tail = OpId::NULL;
     }
 
     /// Every op from program position `i` on, removed, in order.

@@ -958,9 +958,9 @@ fn derive_handshakes(
 }
 impl Kernel {
     pub fn reg_sync(&mut self) -> Result<(), ttStatus> {
-        // The pass inserts semaphores between ops, so it works on the order as a
-        // vector and rebuilds the slab at the end.
-        let mut ops: Vec<(Core, Op)> = self.snapshot();
+        // Analyze the order as a vector, then insert the semaphores in place.
+        let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
+        let ops: Vec<(Core, Op)> = self.snapshot();
         // A fused body is one unit: a semaphore whose end is an op inside a `Repeat`
         // must sit outside the whole body, never between the marker and its ops
         // (that would put the semaphore in the repeated region and run it 32 times).
@@ -1302,10 +1302,13 @@ impl Kernel {
         for (at, op) in stalls {
             inserts.push((at, (Core::Math, op)));
         }
-        // Apply from the back, so the earlier positions stay valid.
-        inserts.sort_by_key(|a| std::cmp::Reverse(a.0));
+        // Group by original position, preserving insertion order. At a position
+        // before an existing op the vector `insert` put each new op in front of
+        // the previous ones, so replay the group in reverse; at the tail it
+        // appended, so keep the group's order.
+        let mut groups: std::collections::BTreeMap<usize, Vec<(Core, Op)>> = std::collections::BTreeMap::new();
         for (at, op) in inserts {
-            ops.insert(at, op);
+            groups.entry(at).or_default().push(op);
         }
         // `Semset` is not an instruction: `encode::setup` folds the table below into
         // the run's semaphore inits, before any role is released.
@@ -1353,7 +1356,29 @@ impl Kernel {
         // that shape: the unpacker's take sits before the block's mask write, and
         // the math's post after its read of the previous mask.
         self.l1_sem_init = carries.iter().map(|entry| u8::from(entry.take < entry.post)).collect();
-        self.set_ops(inits.into_iter().chain(ops).collect());
+        if let Some(&first) = ids.first() {
+            for (core, op) in inits {
+                self.insert_op_before(first, core, op);
+            }
+        } else {
+            for (core, op) in inits {
+                self.push(core, op);
+            }
+        }
+        for (at, group) in groups {
+            if at < ids.len() {
+                for (core, op) in group.into_iter().rev() {
+                    self.insert_op_before(ids[at], core, op);
+                }
+            } else if at == ids.len() {
+                for (core, op) in group {
+                    let tail = self.tail;
+                    self.insert_op_after(tail, core, op);
+                }
+            } else {
+                return Err(crate::status::internal_bug(format_args!("reg_sync: insertion position {at} is past the program end {}", ids.len())));
+            }
+        }
         Ok(())
     }
 }

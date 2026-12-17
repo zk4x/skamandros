@@ -23,6 +23,7 @@ use crate::kernel::{Bcast, BinarySfpOp, CbId, Core, DstId, ElwOp, IOp, LRegId, P
 use crate::kernel::{Kernel, OpId, OpKind};
 use crate::op::Op;
 use crate::riscv::reg;
+use crate::slab::Slab;
 use crate::status::ttStatus;
 use tt_isa::cfg::blackhole::thread;
 
@@ -711,9 +712,7 @@ pub(super) struct Analysis {
 impl Analysis {
     /// A fresh pass-local emission kernel carrying the prepared metadata.
     pub(super) fn emit_kernel(&self) -> Kernel {
-        let mut m = self.base.clone();
-        m.reset_list();
-        m
+        Kernel { ops: Slab::new(), head: OpId::NULL, tail: OpId::NULL, ..self.base.clone() }
     }
 }
 
