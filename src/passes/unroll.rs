@@ -13,7 +13,16 @@
 //!
 //! A bound that does not fold to a non-negative constant is refused
 //! ([`ttStatus::TT_ERROR_LOOP_BOUND_SYMBOLIC`]): a run-time trip count cannot
-//! be written out.
+//! be written out. A zero-trip loop removes its loop marker, body and
+//! `endloop`; an unroll loop must have a non-empty body.
+//!
+//! The walk is in place on the existing op list from tail to head, so nested
+//! unroll loops are already written out before the enclosing loop copies its
+//! body. The loop op becomes trip 0's `Const(0)`; each later trip inserts its
+//! `Const(trip)` and one copy of every original body op before `endloop`,
+//! remapping only ids the loop defines (its induction value and body-local
+//! ops) and leaving values defined outside the loop shared. `endloop` is then
+//! unlinked.
 //!
 //! The pass runs on the unified IR before `unfold`.
 
@@ -24,7 +33,8 @@ use crate::kernel::{Kernel, OpKind};
 use crate::op::Op;
 use crate::status::ttStatus;
 
-/// Write every `loop ... unroll` body out, one copy per trip, in place.
+/// Write every `loop ... unroll` body out in place, one copy per trip, walking
+/// from the tail so inner unroll loops are expanded before outer ones copy them.
 impl Kernel {
     pub fn unroll(&mut self) -> Result<(), ttStatus> {
         let mut at = self.tail;
