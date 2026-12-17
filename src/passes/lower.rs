@@ -1294,7 +1294,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
                 }
                 continue;
             }
-            Op::Copy { dst, src, dst_offset, src_offset, shape: access, span } => {
+            Op::Copy { dst, src, dst_offset, src_offset, shape: access, ref span } => {
                 if strips.tails.contains(&at) {
                     continue;
                 }
@@ -1358,7 +1358,7 @@ fn lower_with(k: &Kernel, data_base: u32, target: Target) -> Result<Kernel, ttSt
             }
             // A collective is a read-side move: it publishes a page the reader
             // segment filled. Anywhere else the program has no page to move.
-            Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
+            Op::Expand { src, offset, pages, ref span, ref from } | Op::ExpandPull { src, offset, pages, ref span, ref from } => {
                 let pull = matches!(*op, Op::ExpandPull { .. });
                 let kind = if pull { "expand_pull" } else { "expand" };
                 if mover != Some(Core::Reader) {
@@ -5855,7 +5855,7 @@ fn strip_run(k: &Kernel, cb: OpId, pages: u32, banks: u32) -> Option<Strip> {
     let mut src: Option<OpId> = None;
     for (at, op) in k.ops() {
         match *op {
-            Op::Copy { dst, src: parameter, dst_offset, src_offset, shape, span, .. } if dst == cb && matches!(*k.at(parameter), Op::Param { .. }) => {
+            Op::Copy { dst, src: parameter, dst_offset, src_offset, shape, ref span, .. } if dst == cb && matches!(*k.at(parameter), Op::Param { .. }) => {
                 if !span.is_whole() || !matches!(access_shape(shape), Ok(RegShape::Tile)) {
                     return None;
                 }
@@ -6464,7 +6464,7 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
     // The page copies the head replaces: every reader copy of the block except
     // the one for page 0.
     for (at, op) in k.ops() {
-        let Op::Copy { dst, dst_offset, span, .. } = *op else {
+        let Op::Copy { dst, dst_offset, ref span, .. } = *op else {
             continue;
         };
         if !strips.layouts.contains_key(&dst) || !span.is_whole() {
@@ -6515,7 +6515,7 @@ fn copy_to(
     dst_offset: OpId,
     src_offset: OpId,
     access: [Dim; 2],
-    span: Span,
+    span: &Span,
 ) -> Result<(), ttStatus> {
     let inbound = core == Core::Reader;
     let (buffer, argument, offset, page_offset) = if inbound {
@@ -6835,10 +6835,10 @@ fn span_cond(
     cbs: &crate::slab::Slab<CbId, crate::kernel::Cb>,
     ops: &mut Vec<Op>,
     pool: &mut Pool,
-    span: Span,
+    span: &Span,
 ) -> Result<Option<u8>, ttStatus> {
     let mut cond: Option<u8> = None;
-    for (axis, extent) in [(0u8, span.x), (1u8, span.y)] {
+    for (axis, extent) in [(0u8, span.x()), (1u8, span.y())] {
         let Some(extent) = (!matches!(extent, Extent::Whole)).then_some(extent) else {
             continue;
         };
@@ -7268,8 +7268,8 @@ fn expand_to(
     src: OpId,
     offset: OpId,
     pages: OpId,
-    span: Span,
-    from: Span,
+    span: &Span,
+    from: &Span,
     pending: &mut Vec<(CbId, usize, Vec<crate::kernel::OpId>)>,
     pull: bool,
     packer_fill: bool,
@@ -7322,8 +7322,8 @@ fn expand_to(
         store_at(&mut ops, sbase, SITE_MY_Y, y);
         pool.give(y);
     }
-    extent_bounds(k, plan, param, loops, &m.cbs, &mut ops, &mut pool, sbase, span.x, SITE_LO_X, SITE_HI_X, ARG_GRID_X)?;
-    extent_bounds(k, plan, param, loops, &m.cbs, &mut ops, &mut pool, sbase, span.y, SITE_LO_Y, SITE_HI_Y, ARG_GRID_Y)?;
+    extent_bounds(k, plan, param, loops, &m.cbs, &mut ops, &mut pool, sbase, span.x(), SITE_LO_X, SITE_HI_X, ARG_GRID_X)?;
+    extent_bounds(k, plan, param, loops, &m.cbs, &mut ops, &mut pool, sbase, span.y(), SITE_LO_Y, SITE_HI_Y, ARG_GRID_Y)?;
 
     // inside := the span holds me on both axes.
     let inside = within(&mut ops, &mut pool, sbase, SITE_MY_X, SITE_LO_X, SITE_HI_X)?;
@@ -7338,7 +7338,7 @@ fn expand_to(
     // receiver credits, so it is kept.
     let leader = pool.take()?;
     ops.push(Op::i_arith(IOp::Add, leader, inside, reg::ZERO));
-    for (extent, my_at, lead_at) in [(from.x, SITE_MY_X, SITE_LEAD_X), (from.y, SITE_MY_Y, SITE_LEAD_Y)] {
+    for (extent, my_at, lead_at) in [(from.x(), SITE_MY_X, SITE_LEAD_X), (from.y(), SITE_MY_Y, SITE_LEAD_Y)] {
         match extent {
             Extent::Whole => {
                 let mine = pool.take()?;
@@ -7389,12 +7389,12 @@ fn expand_to(
     // (`..` -- "the coordinate this receiver already has", so the slab is one
     // cell thick). remote is the rectangle's cells less this one, zero when
     // the swap needs no request.
-    let (near_x, far_x) = if matches!(from.x, Extent::Whole) {
+    let (near_x, far_x) = if matches!(from.x(), Extent::Whole) {
         (SITE_MY_X, SITE_MY_X)
     } else {
         (SITE_LO_X, SITE_HI_X)
     };
-    let (near_y, far_y) = if matches!(from.y, Extent::Whole) {
+    let (near_y, far_y) = if matches!(from.y(), Extent::Whole) {
         (SITE_MY_Y, SITE_MY_Y)
     } else {
         (SITE_LO_Y, SITE_HI_Y)

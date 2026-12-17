@@ -69,7 +69,7 @@ impl Parser {
                             }
                             span = Some(named);
                         }
-                        let span = span.unwrap_or(Span::WHOLE);
+                        let span = span.unwrap_or_else(Span::whole);
                         t.end()?;
                         // `copy` between an accumulator and a buffer is
                         // tt-metal's `DstId` spill pair: `pack_tile(i, c_24)`
@@ -86,7 +86,7 @@ impl Parser {
                                 eprintln!("libskamandros: copy {line:?} has an accumulator at both ends");
                                 return Err(ttStatus::TT_ERROR_COPY_ENDS);
                             }
-                            if span != Span::WHOLE {
+                            if span != Span::whole() {
                                 eprintln!("libskamandros: copy {line:?} of an accumulator names a core span");
                                 return Err(ttStatus::TT_ERROR_PARSE);
                             }
@@ -617,7 +617,7 @@ impl Printer<'_, '_> {
     }
 
     /// One span, as the text form writes it: `[5..8, ..]`.
-    fn span(&self, span: Span) -> String {
+    fn span(&self, span: &Span) -> String {
         fn axis(p: &Printer<'_, '_>, e: Extent) -> String {
             match e {
                 Extent::Whole => "..".to_owned(),
@@ -625,7 +625,7 @@ impl Printer<'_, '_> {
                 Extent::Range(a, b) => format!("{}..{}", p.name(a), p.name(b)),
             }
         }
-        format!("<{}, {}>", axis(self, span.x), axis(self, span.y))
+        format!("<{}, {}>", axis(self, span.x()), axis(self, span.y()))
     }
 
     fn op(&mut self, id: OpId, op: &Op) -> fmt::Result {
@@ -671,7 +671,7 @@ impl Printer<'_, '_> {
             Op::EndReader => writeln!(self.f, "endreader"),
             Op::EndCompute => writeln!(self.f, "endcompute"),
             Op::GridCoord { axis } => writeln!(self.f, "{} = grid.{}", self.name(id), if axis == 0 { "x" } else { "y" }),
-            Op::Copy { dst, src, dst_offset, src_offset, shape, span } => writeln!(
+            Op::Copy { dst, src, dst_offset, src_offset, shape, ref span } => writeln!(
                 self.f,
                 "copy {},{} {} [{}]{} = {} [{}]",
                 shape[0],
@@ -688,13 +688,13 @@ impl Printer<'_, '_> {
                 self.name(src),
                 self.name(src_offset),
             ),
-            Op::Expand { src, offset, pages, span, from } => {
+            Op::Expand { src, offset, pages, ref span, ref from } => {
                 writeln!(self.f, "expand {} [{}] [{}] {} from {}", self.name(src), self.name(offset), self.name(pages), self.span(span), self.span(from))
             }
-            Op::ExpandPull { src, offset, pages, span, from } => {
+            Op::ExpandPull { src, offset, pages, ref span, ref from } => {
                 writeln!(self.f, "expand_pull {} [{}] [{}] {} from {}", self.name(src), self.name(offset), self.name(pages), self.span(span), self.span(from))
             }
-            Op::Roll { src, span, by } => {
+            Op::Roll { src, ref span, by } => {
                 writeln!(self.f, "roll {} {} by [{}, {}]", self.name(src), self.span(span), self.name(by[0]), self.name(by[1]))
             }
             Op::Load { buffer, offset, shape, into } => writeln!(
@@ -975,7 +975,7 @@ impl<'a> Tokens<'a> {
         self.comma()?;
         let y = self.extent(p)?;
         self.char('>')?;
-        Ok(Span { x, y })
+        Ok(Span::new(x, y))
     }
 
     fn shape2(&mut self) -> Result<[Dim; 2], ttStatus> {

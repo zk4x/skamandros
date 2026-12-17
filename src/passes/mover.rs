@@ -255,28 +255,28 @@ impl Mover<'_> {
                     self.compute.push((id, op.clone()));
                     self.loops.pop();
                 }
-                Op::Copy { dst, src, dst_offset, src_offset, shape, span } => {
+                Op::Copy { dst, src, dst_offset, src_offset, shape, ref span } => {
                     let reader = self.old.is_param(src);
                     let writer = self.old.is_param(dst);
                     if reader == writer {
                         let _ = (dst, src);
                         fail!(ttStatus::TT_ERROR_COPY_ENDS, "copy from {src:?} to {dst:?} has reader = {reader} and writer = {writer}")
                     }
-                    self.copies.push(Copy { path: self.loops.clone(), op: Op::copy(dst, src, dst_offset, src_offset, shape, span), reader });
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::copy(dst, src, dst_offset, src_offset, shape, span.clone()), reader });
                 }
                 // A collective is a reader-segment move: it publishes a page
                 // the segment filled, or hands one on. It is copied into the
                 // segment with the loops it lives under, exactly as a copy is.
                 // A pull moves its page by the receivers' reads, but its
                 // place in the segment is the same.
-                Op::Expand { src, offset, pages, span, from } => {
-                    self.copies.push(Copy { path: self.loops.clone(), op: Op::expand(src, offset, pages, span, from), reader: true });
+                Op::Expand { src, offset, pages, ref span, ref from } => {
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::expand(src, offset, pages, span.clone(), from.clone()), reader: true });
                 }
-                Op::ExpandPull { src, offset, pages, span, from } => {
-                    self.copies.push(Copy { path: self.loops.clone(), op: Op::expand_pull(src, offset, pages, span, from), reader: true });
+                Op::ExpandPull { src, offset, pages, ref span, ref from } => {
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::expand_pull(src, offset, pages, span.clone(), from.clone()), reader: true });
                 }
-                Op::Roll { src, span, by } => {
-                    self.copies.push(Copy { path: self.loops.clone(), op: Op::Roll { src, span, by }, reader: true });
+                Op::Roll { src, ref span, by } => {
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::Roll { src, span: span.clone(), by }, reader: true });
                 }
                 Op::Load { buffer, offset, shape, .. } if self.old.is_param(buffer) => {
                     // A lane's own index is an assembly, which fills the tile's
@@ -288,7 +288,7 @@ impl Mover<'_> {
                     let zero = self.zero()?;
                     // The copy moves the access's unit, which the cb page
                     // holds in its own layout (`narrow_pair` places it).
-                    self.copies.push(Copy { path: self.loops.clone(), op: Op::copy(cb, buffer, zero, offset, shape, crate::dtype::Span::WHOLE), reader: true });
+                    self.copies.push(Copy { path: self.loops.clone(), op: Op::copy(cb, buffer, zero, offset, shape, crate::dtype::Span::whole()), reader: true });
                     self.compute.push((id, Op::load(cb, zero, shape, None)));
                 }
                 Op::Store { src, buffer, offset, shape, .. } if self.old.is_param(buffer) => {
@@ -300,7 +300,7 @@ impl Mover<'_> {
                     // As on the load side: the copy moves the access's own unit.
                     self.copies.push(Copy {
                         path: self.loops.clone(),
-                        op: Op::copy(buffer, cb, offset, zero, shape, crate::dtype::Span::WHOLE),
+                        op: Op::copy(buffer, cb, offset, zero, shape, crate::dtype::Span::whole()),
                         reader: false,
                     });
                     self.compute.push((id, Op::store(src, cb, zero, shape, false)));
@@ -442,8 +442,8 @@ impl Mover<'_> {
                     let src = self.clone_value(into, src)?;
                     let offset = self.clone_value(into, offset)?;
                     let pages = self.clone_value(into, pages)?;
-                    let span = self.clone_span(into, span)?;
-                    let from = self.clone_span(into, from)?;
+                    let span = self.clone_span(into, &span)?;
+                    let from = self.clone_span(into, &from)?;
                     match &copy.op {
                         Op::Expand { .. } => into.push(OpKind::Virtual, Op::expand(src, offset, pages, span, from)),
                         _ => into.push(OpKind::Virtual, Op::expand_pull(src, offset, pages, span, from)),
@@ -453,7 +453,7 @@ impl Mover<'_> {
                 Op::Roll { src, span, by } => {
                     self.new_cb(src)?;
                     let src = self.clone_value(into, src)?;
-                    let span = self.clone_span(into, span)?;
+                    let span = self.clone_span(into, &span)?;
                     let dx = self.clone_value(into, by[0])?;
                     let dy = self.clone_value(into, by[1])?;
                     into.push(OpKind::Virtual, Op::roll(src, span, [dx, dy]));
@@ -461,7 +461,7 @@ impl Mover<'_> {
                 }
                 _ => {}
             }
-            let Op::Copy { dst, src, dst_offset, src_offset, shape, span } = copy.op else {
+            let Op::Copy { dst, src, dst_offset, src_offset, shape, ref span } = copy.op else {
                 return Err(crate::status::internal_bug("mover: a copy group holds a non-copy op"));
             };
             // The copy's cb must be one this pass placed.
@@ -470,7 +470,7 @@ impl Mover<'_> {
             let src = self.clone_value(into, src)?;
             let dst_offset = self.clone_value(into, dst_offset)?;
             let src_offset = self.clone_value(into, src_offset)?;
-            let span = self.clone_span(into, span)?;
+            let span = self.clone_span(into, &span)?;
             // The producer reserves a free page and publishes it; the consumer
             // waits for a published page and releases it (tt-metal's
             // `writer_unary_1.cpp` is `cb_wait_front`/`cb_pop_front`). Those
@@ -481,8 +481,8 @@ impl Mover<'_> {
     }
 
     /// Rebuild a span inside the segment being built.
-    fn clone_span(&mut self, into: &mut Kernel, span: crate::dtype::Span) -> Result<crate::dtype::Span, ttStatus> {
-        Ok(crate::dtype::Span { x: self.clone_extent(into, span.x)?, y: self.clone_extent(into, span.y)? })
+    fn clone_span(&mut self, into: &mut Kernel, span: &crate::dtype::Span) -> Result<crate::dtype::Span, ttStatus> {
+        Ok(crate::dtype::Span::new(self.clone_extent(into, span.x())?, self.clone_extent(into, span.y())?))
     }
 
     fn clone_extent(&mut self, into: &mut Kernel, extent: crate::dtype::Extent) -> Result<crate::dtype::Extent, ttStatus> {

@@ -257,6 +257,8 @@ pub struct OpLinked {
     pub op: Op,
 }
 
+const _: () = assert!(std::mem::size_of::<OpLinked>() == 56);
+
 /// A `DstId` register's own facts: what it holds and, once allocation has run,
 /// where it lives. The rows a value occupies are on the op
 /// ([`crate::op::Op::Sfpload`]'s `at` and so on).
@@ -2397,7 +2399,7 @@ impl Kernel {
                     self.expect_reduce(acc, x, at)?;
                     let _ = s;
                 }
-                Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
+                Op::Expand { src, offset, pages, ref span, ref from } | Op::ExpandPull { src, offset, pages, ref span, ref from } => {
                     // The index and the count are plain scalars, like a
                     // `copy`'s cb side: pages of the buffer, not buffers.
                     let _ = (offset, pages);
@@ -2409,8 +2411,8 @@ impl Kernel {
                     // or `..`, the coordinate this receiver already has. A range
                     // has no meaning there — the pick is one cell or the
                     // receiver's own.
-                    if !matches!(from.x, Extent::Whole | Extent::At(_)) || !matches!(from.y, Extent::Whole | Extent::At(_)) {
-                        eprintln!("libskamandros: expand {id} pick {:?}/{:?}", from.x, from.y);
+                    if !matches!(from.x(), Extent::Whole | Extent::At(_)) || !matches!(from.y(), Extent::Whole | Extent::At(_)) {
+                        eprintln!("libskamandros: expand {id} pick {:?}/{:?}", from.x(), from.y());
                         return Err(ttStatus::TT_ERROR_EXPAND_PICK);
                     }
                     // At least one axis must carry the fan-out: a pick that is
@@ -2419,13 +2421,13 @@ impl Kernel {
                     // an axis the span already pins to one cell moves nothing
                     // either.
                     let fans = |pick: Extent, extent: Extent| matches!(pick, Extent::At(_)) && !extent.is_one();
-                    if !fans(from.x, span.x) && !fans(from.y, span.y) {
-                        eprintln!("libskamandros: expand {id} {:?}/{:?} fans nothing", from.x, from.y);
+                    if !fans(from.x(), span.x()) && !fans(from.y(), span.y()) {
+                        eprintln!("libskamandros: expand {id} {:?}/{:?} fans nothing", from.x(), from.y());
                         return Err(ttStatus::TT_ERROR_EXPAND_PICK);
                     }
                     // A pinned axis names one cell, so the pick and the span
                     // must agree on it wherever both are literal.
-                    for (pick, extent) in [(from.x, span.x), (from.y, span.y)] {
+                    for (pick, extent) in [(from.x(), span.x()), (from.y(), span.y())] {
                         if let (Extent::At(a), Extent::At(b)) = (pick, extent) {
                             if let (Some(a), Some(b)) = (self.const_i32(a), self.const_i32(b)) {
                                 if a != b {
@@ -2436,7 +2438,7 @@ impl Kernel {
                         }
                     }
                 }
-                Op::Roll { src, span, by } => {
+                Op::Roll { src, ref span, by } => {
                     if !matches!(*self.at(src), Op::CbId { .. }) {
                         eprintln!("libskamandros: roll {id} source {src}, not a cb");
                         return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);

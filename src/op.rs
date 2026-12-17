@@ -949,18 +949,18 @@ impl Op {
             Op::Param { shape, .. } => [shape].get(idx).copied(),
             Op::Grid { x, y } => [x, y].get(idx).copied(),
             Op::VirtLoop { bound, .. } => [bound].get(idx).copied(),
-            Op::Copy { dst, src, dst_offset, src_offset, span, .. } => {
+            Op::Copy { dst, src, dst_offset, src_offset, ref span, .. } => {
                 let p = span_operands(span);
                 [Some(dst), Some(src), Some(dst_offset), Some(src_offset), p[0], p[1], p[2], p[3]].get(idx).copied().flatten()
             }
             // The coordinates a span names are values like any other, so they
             // are walked in field order after the buffer.
-            Op::Expand { src, offset, pages, span, from } | Op::ExpandPull { src, offset, pages, span, from } => {
+            Op::Expand { src, offset, pages, ref span, ref from } | Op::ExpandPull { src, offset, pages, ref span, ref from } => {
                 let s = span_operands(span);
                 let f = span_operands(from);
                 [Some(src), Some(offset), Some(pages), s[0], s[1], s[2], s[3], f[0], f[1], f[2], f[3]].get(idx).copied().flatten()
             }
-            Op::Roll { src, span, by } => {
+            Op::Roll { src, ref span, by } => {
                 let s = span_operands(span);
                 [Some(src), Some(by[0]), Some(by[1]), s[0], s[1], s[2], s[3]].get(idx).copied().flatten()
             }

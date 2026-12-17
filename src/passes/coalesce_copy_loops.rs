@@ -45,9 +45,10 @@ fn coalesce_copy_loops_of(k: &mut crate::kernel::Kernel) -> Result<(), ttStatus>
         let (Some((copy_id, Op::Copy { .. })), Some((_, Op::EndLoop))) = (ops.get(i + 1), ops.get(i + 2)) else {
             continue;
         };
-        let Op::Copy { dst, src, dst_offset, src_offset, shape, span } = *k.at(*copy_id) else {
+        let Op::Copy { dst, src, dst_offset, src_offset, shape, ref span } = *k.at(*copy_id) else {
             continue;
         };
+        let span = span.clone();
         if !adds_var(k, src_offset, *id) || !adds_var(k, dst_offset, *id) {
             continue;
         }

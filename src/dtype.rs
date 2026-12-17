@@ -163,31 +163,50 @@ impl Extent {
 /// program's L1 layout is identical on every core: a buffer name *is* the same
 /// address everywhere, and the only thing a collective has to add is which
 /// cores take part.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Span {
-    pub x: Extent,
-    pub y: Extent,
-}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span(Box<(Extent, Extent)>);
 
 impl Span {
+    pub fn new(x: Extent, y: Extent) -> Self {
+        Self(Box::new((x, y)))
+    }
+
+    pub fn x(&self) -> Extent {
+        self.0.0
+    }
+
+    pub fn y(&self) -> Extent {
+        self.0.1
+    }
+
+    pub fn x_mut(&mut self) -> &mut Extent {
+        &mut self.0.0
+    }
+
+    pub fn y_mut(&mut self) -> &mut Extent {
+        &mut self.0.1
+    }
+
     /// Every core on both axes: `[.., ..]`.
-    pub const WHOLE: Span = Span { x: Extent::Whole, y: Extent::Whole };
+    pub fn whole() -> Span {
+        Span::new(Extent::Whole, Extent::Whole)
+    }
 
     /// Is this the whole grid, so naming it adds nothing?
-    pub const fn is_whole(self) -> bool {
-        matches!((self.x, self.y), (Extent::Whole, Extent::Whole))
+    pub fn is_whole(&self) -> bool {
+        matches!((self.x(), self.y()), (Extent::Whole, Extent::Whole))
     }
 }
 
 /// The coordinate values a span names, in field order: `x`'s operands then
 /// `y`'s, with `At` contributing one and `Range` two.
-pub(crate) fn span_operands(span: Span) -> [Option<OpId>; 4] {
-    let x = match span.x {
+pub(crate) fn span_operands(span: &Span) -> [Option<OpId>; 4] {
+    let x = match span.x() {
         Extent::Whole => [None, None],
         Extent::At(a) => [Some(a), None],
         Extent::Range(a, b) => [Some(a), Some(b)],
     };
-    let y = match span.y {
+    let y = match span.y() {
         Extent::Whole => [None, None],
         Extent::At(a) => [Some(a), None],
         Extent::Range(a, b) => [Some(a), Some(b)],
@@ -308,7 +327,8 @@ fn renumber_span(span: &mut Span, map: &BTreeMap<OpId, OpId>) -> Result<(), ttSt
         *id = map.get(id).copied().ok_or(ttStatus::TT_ERROR_VALUE_UNDEFINED)?;
         Ok(())
     };
-    for extent in [&mut span.x, &mut span.y] {
+    let (x, y) = &mut *span.0;
+    for extent in [x, y] {
         match extent {
             Extent::Whole => {}
             Extent::At(a) => one(a)?,
