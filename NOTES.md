@@ -14967,3 +14967,54 @@ sim instability, not the card (the card e2e runs clean, 145/0/49); it strands
 three more tests (`the_recorded_fused_body`, `two_live_values_pack`,
 `zz_expand_two_pages`, the last failing with the wedge in both runs). They are
 the quasar baseline, out of this task.
+
+### bf8 datum at f56402d32: 25.3 TFLOP/s; the next recorded step is the recorded owner conflict (2026-12-17)
+
+Card clean (`TT_HARDWARE=1 SKAM_BF8_HOT=20 AGENT=1 cargo test --test
+bf8_matmul_tflops one_bf8_matmul_at_the_tt_metal_block_shape -- --nocapture`,
+`/tmp/opencode/bf8_datum_head.txt`): **0.080 ms, 25.3 TFLOP/s sync; async x20
+0.081 ms, 25.0 TFLOP/s; worst |diff| 0** (lane0 1024/1024). Below the
+pre-revert 27.1 (§"bf8 matmul 27.1"): old LICM restored, round-2
+`prune_empty_loops` removed, peephole kept.
+
+No code change this session. The next recorded optimization step — fix plan
+§14697 item 1 (reader address sequence -> tt-metal's) — is composed entirely
+of changes NOTES already records as owner design decisions; each fact was
+re-verified against the tree before stopping:
+
+1. **`Bne {a: ZERO, b: ZERO}` fast-path skip** (lower.rs:8200): still never
+   taken, so the units==1 path falls through into the units divide
+   (Div+Mul+Sub+Mul). A fix needs an unconditional branch/Jal — the machine
+   Op set has no such variant (src/op.rs: `Bne`:597, `IfNonZero`/`EndIf`:650,
+   `Cmov`:661; no Beq/Jal/Jump anywhere in op.rs) — or a lowering-guard change
+   (omit the slow path when the compile-time-known `plan.units == 1`).
+   Recorded as a design decision (§14832-14835).
+2. **Bank divide**: still a runtime `Div` by the per-request `lw ARG_BANKS`
+   (lower.rs:8228; load at 8164-8165; `ARG_BANKS` is a runtime launch-head
+   word, mover.rs:63, compile.rs:339). tt-metal's equivalent is
+   `udivsi3_const_divisor<NUM_DRAM_BANKS>` — a compile-time constant. Our
+   `emit_udiv_const` (lower.rs:7921, libdivide transcription of
+   `mod_div_lib.h`) emits that sequence with existing Ops but needs a
+   compile-time divisor, and is used only for `plan.units` (lower.rs:7967).
+   Making the bank count compile-time binds the device's DRAM geometry into
+   the compiled module (and the program-cache key, compile.rs:350) — the
+   lowering-plan redesign recorded as an owner conflict (§14793-14795 "owner
+   conflict to resolve before touching lower.rs"; §14836-14837 conflict with
+   the lowering-naive/pass-optimization rule). Measured at 1.9% of reader
+   dynamic instructions (§14791) — not the lever even if unblocked.
+3. **Already satisfied**: one bias add per request (`emit_pull_request`
+   lower.rs:7782-7783, fields at offsets from T5+bias); expand_to
+   loop-invariant geometry staging (in tree since the 22.5 round, §14722).
+4. **Recorded verdict on the remaining instruction-count cuts**: the reader
+   peephole pass cut reader dynamic instructions -13% and the card regressed
+   27.1 -> 25.9 (§14815-14823) — pass-only instruction cuts are not the lever
+   on the reader path; the recorded missing piece is clock-level stall
+   attribution (§14822), not another reduction.
+
+CI: not run — no code change; f56402d32's CI is known green from its commit
+(BH sim/card 145/0/49). Peephole, LICM counter guard, and the absence of
+`prune_empty_loops` are all intact. The decision needed: whether the owner
+authorizes an unconditional-branch MirOp / lowering-guard change for the
+units==1 path, a lowering-plan redesign making the bank count compile-time
+(device-bound module), both, or clock-level stall attribution on the traced
+sim first.
