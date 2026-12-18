@@ -15588,3 +15588,9 @@ RISC-V `s8`; LICM's scalar register pool cannot clobber it. A follow-up
 implicit-register audit found no other out-of-mask GPR reachable by the S-only
 pool: encoder scaffolding touches ZERO/T0-T6/A0/A6 (and known S5), `T3` is
 outside S0-S11, and all other pool S-registers are IR-op-visible.
+
+bf8 LICM audit (2026-12-18): on `programs/bf8_matmul_reuse.ir` only loop-counter
+exclusion and Li+Sw cfg protection fire; both are necessary for reg_sync/
+deadlock loop windows and `unpack_context` context rewriting. Replay protects
+only tensor-op blocks. Safe invariants (`%k2x2` IR:44, `%ap` IR:45) fit the
+2-4 free S registers; 1-trip `%ci` offsets have zero hoist benefit.
