@@ -22,7 +22,7 @@
 //! recomputed after the word lengths change; a branch whose target is the next
 //! instruction is removed as a no-op.
 
-use crate::kernel::{Core, IOp, Kernel, Op};
+use crate::kernel::{Core, IOp, Kernel, Op, OpId};
 use crate::passes::strength_reduce::{rbit, reads_mask, reg_write};
 use crate::riscv::reg;
 use crate::status::ttStatus;
@@ -203,7 +203,7 @@ fn set_known(known: &mut [Option<u32>; 32], reg: u8, value: Option<u32>) {
 }
 
 /// Forward constant propagation and algebraic identities over one straight run.
-fn forward_run(run: &mut Vec<(usize, Op)>) -> bool {
+fn forward_run(run: &mut Vec<(OpId, Op)>) -> bool {
     let mut known: [Option<u32>; 32] = [None; 32];
     known[reg::ZERO as usize] = Some(0);
     let mut changed = false;
@@ -336,7 +336,7 @@ fn forward_run(run: &mut Vec<(usize, Op)>) -> bool {
 
 /// Local copy propagation: a move whose destination is overwritten again in
 /// the same run can be deleted after its reads are renamed to the source.
-fn copy_prop_run(run: &mut Vec<(usize, Op)>, write_pos: &mut [Vec<usize>; 32], read_pos: &mut [Vec<usize>; 32]) -> bool {
+fn copy_prop_run(run: &mut Vec<(OpId, Op)>, write_pos: &mut [Vec<usize>; 32], read_pos: &mut [Vec<usize>; 32]) -> bool {
     for pos in write_pos.iter_mut().chain(read_pos.iter_mut()) {
         pos.clear();
     }
@@ -426,7 +426,7 @@ fn copy_prop_run(run: &mut Vec<(usize, Op)>, write_pos: &mut [Vec<usize>; 32], r
 /// Drop pure scalar writes whose destination is overwritten before any read in
 /// the same straight run. Starting with every register live is conservative
 /// across the run boundary: only a later write in the run can kill a value.
-fn backward_dce_run(run: &mut Vec<(usize, Op)>) -> bool {
+fn backward_dce_run(run: &mut Vec<(OpId, Op)>) -> bool {
     let mut live = u32::MAX;
     let mut changed = false;
     let mut write = run.len();
@@ -453,7 +453,7 @@ fn backward_dce_run(run: &mut Vec<(usize, Op)>) -> bool {
     changed
 }
 
-fn optimize_run(run: &mut Vec<(usize, Op)>) {
+fn optimize_run(run: &mut Vec<(OpId, Op)>) {
     // `copy_prop_run` deletes one move per call, and a large unrolled body can
     // hold hundreds of them: q4_0_gate_block8's reader run (~9.4k ops) needs
     // 337 iterations, far past a fixed 64 (the quasar e2e abort, 2026-12-16).
@@ -519,179 +519,139 @@ fn set_raw_branch_imm(op: &mut Op, value: i32) -> bool {
     }
 }
 
-/// A raw forward branch's target, named by the original op position it lands
-/// on so deletions and word-length changes can recompute the byte offset.
-struct ForwardBranch {
-    branch_pos: usize,
-    target_pos: usize,
+fn flush_run(k: &mut Kernel, ids: &mut Vec<OpId>, run: &mut Vec<(OpId, Op)>, removed: &mut std::collections::HashSet<OpId>) {
+    if run.is_empty() {
+        return;
+    }
+    optimize_run(run);
+    let mut it = run.drain(..).peekable();
+    for id in ids.drain(..) {
+        if it.peek().is_some_and(|(rid, _)| *rid == id) {
+            *k.at_mut(id) = it.next().unwrap().1;
+        } else {
+            k.unlink_op(id);
+            removed.insert(id);
+        }
+    }
 }
 
 impl Kernel {
     /// Reader-only local peepholes, called from the strength-reduce stage.
     pub fn machine_peephole(&mut self) -> Result<(), ttStatus> {
-        let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
+        use std::collections::HashSet;
         let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
-        let mut targeted: Vec<bool> = vec![false; ids.len()];
-        let max_id = ids.iter().map(|id| usize::from(*id)).max().unwrap_or(0);
-        let mut pos_of: Vec<usize> = vec![usize::MAX; max_id + 1];
-        for (at, id) in ids.iter().enumerate() {
-            pos_of[usize::from(*id)] = at;
-        }
-        let mut reader: Vec<(usize, Op)> = Vec::new();
-        let mut candidates: Vec<(usize, crate::kernel::OpId)> = Vec::new();
-        for (at, (core, op)) in self.positional().enumerate() {
-            match op {
-                Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } | Op::VirtJal { target, .. } => {
-                    let at = pos_of.get(usize::from(*target)).copied().unwrap_or(usize::MAX);
-                    if at != usize::MAX {
-                        targeted[at] = true;
-                    }
+        let mut targeted: HashSet<OpId> = HashSet::new();
+        let mut reader: Vec<OpId> = Vec::new();
+        for (id, kind, op) in self.ops_with_kind() {
+            if matches!(op, Op::VirtBne { .. } | Op::VirtBgeu { .. } | Op::VirtJal { .. }) {
+                if let Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } | Op::VirtJal { target, .. } = *op {
+                    targeted.insert(target);
                 }
-                _ => {}
             }
-            if core == Core::Reader && !matches!(op, Op::Semset { .. }) {
-                reader.push((at, op.clone()));
-                candidates.push((at, ids[at]));
+            if kind == crate::kernel::OpKind::Reader && !matches!(op, Op::Semset { .. }) {
+                reader.push(id);
             }
         }
         if reader.is_empty() {
             return Ok(());
         }
-
-        // Resolve each raw forward branch to the op it targets in the current
-        // layout before any instruction word count changes. Prefix sums are
-        // built lazily only over ops a branch actually scans, so an unsupported
-        // op outside every branch range is never handed to `op_words`.
-        let mut forward: Vec<ForwardBranch> = Vec::new();
-        let first_raw = reader.iter().position(|(_, op)| raw_branch_imm(op).is_some_and(|imm| imm > 4));
-        if let Some(first_raw) = first_raw {
-            let mut seg_base = first_raw + 1;
-            let mut prefix: Vec<usize> = vec![0];
-            for (i, (_, op)) in reader.iter().enumerate().skip(first_raw) {
-                let Some(imm) = raw_branch_imm(op) else { continue };
-                if imm <= 4 {
-                    continue;
-                }
-                let words = (imm / 4) as usize - 1;
-                let start = i + 1;
-                if start > seg_base + (prefix.len() - 1) {
-                    seg_base = start;
-                    prefix.clear();
-                    prefix.push(0);
-                }
-                let start_off = start - seg_base;
-                let target_sum = prefix[start_off] + words;
-                while *prefix.last().unwrap() < target_sum {
-                    let next = seg_base + (prefix.len() - 1);
-                    if next >= reader.len() {
-                        return Err(crate::status::internal_bug(format_args!(
-                            "machine_peephole: raw branch at pos {} does not land on an op boundary",
-                            reader[i].0
-                        )));
-                    }
-                    let n = op_words(&reader[next].1, fence)?;
-                    prefix.push(*prefix.last().unwrap() + n);
-                }
-                let off = start_off + prefix[start_off..].partition_point(|&s| s < target_sum);
-                let j = seg_base + off;
-                if prefix[off] > target_sum {
-                    return Err(crate::status::internal_bug(format_args!("machine_peephole: raw branch at pos {} targets inside a multiword op", reader[i].0)));
-                }
+        // Resolve each raw forward branch to the Reader op it targets before any
+        // instruction word count changes.
+        let mut forward: Vec<(OpId, usize)> = Vec::new();
+        for i in 0..reader.len() {
+            let Some(imm) = raw_branch_imm(self.at(reader[i])) else { continue };
+            if imm <= 4 {
+                continue;
+            }
+            let words = (imm / 4) as usize - 1;
+            let mut acc = 0usize;
+            let mut j = i + 1;
+            while acc < words {
                 if j >= reader.len() {
-                    return Err(crate::status::internal_bug(format_args!(
-                        "machine_peephole: raw branch at pos {} does not land on an op boundary",
-                        reader[i].0
-                    )));
+                    return Err(crate::status::internal_bug(format_args!("machine_peephole: raw branch at pos {i} does not land on an op boundary")));
                 }
-                forward.push(ForwardBranch { branch_pos: reader[i].0, target_pos: reader[j].0 });
+                acc += op_words(self.at(reader[j]), fence)?;
+                if acc > words {
+                    return Err(crate::status::internal_bug(format_args!("machine_peephole: raw branch at pos {i} targets inside a multiword op")));
+                }
+                j += 1;
             }
+            if j >= reader.len() {
+                return Err(crate::status::internal_bug(format_args!("machine_peephole: raw branch at pos {i} does not land on an op boundary")));
+            }
+            forward.push((reader[i], j));
         }
-
-        // A symbolic branch names its target by `OpId`; that op must survive
-        // every rewrite so the id stays resolvable (the anchors are no-op
-        // `addi x0,x0,0` and would otherwise look removable). Raw forward
-        // branches are tracked by position and recomputed below, so their
-        // targets may still be rewritten or dropped as dead code.
-        //
-        // Split into straight runs and optimize each; control markers and
-        // symbolic targets stay put.
-        let mut optimized: Vec<(usize, Op)> = Vec::with_capacity(reader.len());
-        let mut run: Vec<(usize, Op)> = Vec::new();
-        for (pos, op) in reader {
-            if is_barrier(&op) || targeted[pos] {
-                if !run.is_empty() {
-                    optimize_run(&mut run);
-                    optimized.append(&mut run);
-                }
-                optimized.push((pos, op));
+        let mut removed: HashSet<OpId> = HashSet::new();
+        let mut run_ids: Vec<OpId> = Vec::new();
+        let mut run: Vec<(OpId, Op)> = Vec::new();
+        for &id in &reader {
+            if is_barrier(self.at(id)) || targeted.contains(&id) {
+                flush_run(self, &mut run_ids, &mut run, &mut removed);
             } else {
-                run.push((pos, op));
+                run_ids.push(id);
+                run.push((id, self.at(id).clone()));
             }
         }
-        if !run.is_empty() {
-            optimize_run(&mut run);
-            optimized.append(&mut run);
-        }
-
+        flush_run(self, &mut run_ids, &mut run, &mut removed);
         // Shorten every remaining constant that fits the signed 12-bit addi
         // immediate; this is the hardware's own materialisation, one word.
-        for (_, op) in optimized.iter_mut() {
-            if let Op::Li { reg: r, value } = *op {
-                if let Some(imm) = fits_imm12(value) {
-                    *op = Op::Addi { d: r, s: reg::ZERO, imm };
+        let mut at = self.head;
+        while !at.is_null() {
+            let next = self.ops[at].next;
+            if self.ops[at].kind.core() == Some(Core::Reader) {
+                if let Op::Li { reg: r, value } = *self.at(at) {
+                    if let Some(imm) = fits_imm12(value) {
+                        *self.at_mut(at) = Op::Addi { d: r, s: reg::ZERO, imm };
+                    }
                 }
             }
+            at = next;
         }
-
-        // Recompute raw forward branch offsets after the word lengths changed;
-        // a branch that lands on the next instruction is a no-op.
+        // Recompute raw forward branch offsets after word lengths changed; a
+        // branch that lands on the next instruction is a no-op.
         if !forward.is_empty() {
             loop {
-                let mut remove: Vec<usize> = Vec::new();
-                for spec in &forward {
-                    let Ok(bi) = optimized.binary_search_by(|(pos, _)| pos.cmp(&spec.branch_pos)) else {
+                let mut drop: Vec<OpId> = Vec::new();
+                for &(branch, target_index) in &forward {
+                    if removed.contains(&branch) {
                         continue;
-                    };
-                    let ti = match optimized.binary_search_by(|(pos, _)| pos.cmp(&spec.target_pos)) {
-                        Ok(ti) | Err(ti) => ti,
-                    };
-                    if ti >= optimized.len() {
-                        return Err(crate::status::internal_bug(format_args!(
-                            "machine_peephole: forward branch at pos {} lost its target pos {}",
-                            spec.branch_pos, spec.target_pos
-                        )));
                     }
+                    let mut j = target_index;
+                    while j < reader.len() && removed.contains(&reader[j]) {
+                        j += 1;
+                    }
+                    if j >= reader.len() {
+                        return Err(crate::status::internal_bug(format_args!("machine_peephole: forward branch {branch} lost its target pos {target_index}")));
+                    }
+                    let target = reader[j];
                     let mut words = 1usize;
-                    for (_, op) in &optimized[(bi + 1)..ti] {
-                        words += op_words(op, fence)?;
+                    let mut cur = self.ops[branch].next;
+                    while cur != target {
+                        if cur.is_null() {
+                            return Err(crate::status::internal_bug(format_args!(
+                                "machine_peephole: forward branch {branch} lost its target pos {target_index}"
+                            )));
+                        }
+                        if self.ops[cur].kind.core() == Some(Core::Reader) {
+                            words += op_words(self.at(cur), fence)?;
+                        }
+                        cur = self.ops[cur].next;
                     }
                     let imm = i32::try_from(words * 4).map_err(|_| crate::status::internal_bug("machine_peephole: branch offset overflow"))?;
                     if imm == 4 {
-                        remove.push(spec.branch_pos);
-                    } else if !set_raw_branch_imm(&mut optimized[bi].1, imm) {
+                        drop.push(branch);
+                    } else if !set_raw_branch_imm(self.at_mut(branch), imm) {
                         return Err(crate::status::internal_bug("machine_peephole: forward branch op changed kind"));
                     }
                 }
-                if remove.is_empty() {
+                if drop.is_empty() {
                     break;
                 }
-                optimized.retain(|(pos, _)| !remove.contains(pos));
+                for id in drop {
+                    self.unlink_op(id);
+                    removed.insert(id);
+                }
             }
-        }
-
-        let mut by_pos: Vec<Option<Op>> = vec![None; ids.len()];
-        for (pos, op) in optimized {
-            by_pos[pos] = Some(op);
-        }
-        for (at, id) in candidates {
-            if let Some(new_op) = by_pos[at].take() {
-                *self.at_mut(id) = new_op;
-            } else {
-                self.unlink_op(id);
-            }
-        }
-        if let Some(pos) = by_pos.iter().position(|op| op.is_some()) {
-            return Err(crate::status::internal_bug(format_args!("machine_peephole: replaced op {pos} has no original slot")));
         }
         Ok(())
     }

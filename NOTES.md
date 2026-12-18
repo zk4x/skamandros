@@ -15376,3 +15376,10 @@ sweeps and fpu broadcast zero-fill sweeps.
 - `strength_reduce_pow2` walks adjacent linked-list ops in place instead of
   collecting an id vector.
 - fmt/clippy clean; focused fused e2e 1.20s.
+
+### machine_peephole direct linked-list rewrite (2026-12-18)
+
+- `machine_peephole` no longer builds positional reader/target/writeback
+  arrays: it scans `ops_with_kind`, tracks symbolic targets and raw forward
+  branches by `OpId`, keeps runs keyed by `OpId`, and writes/unlinks directly.
+- fmt/clippy clean; full BH-sim e2e 145/0/49 in 13.41s.
