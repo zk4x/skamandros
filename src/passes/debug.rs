@@ -181,34 +181,34 @@ struct Access {
 /// prints beside each word; `depth` is the number of loops that enclose it.
 fn cb_accesses(m: &Kernel) -> Vec<(u16, Access)> {
     use crate::kernel::{Core, Op, OpId};
-    use std::collections::BTreeMap;
-    let entries = m.snapshot();
+    use std::collections::HashMap;
+    let entries: Vec<(Core, &Op)> = m.positional().collect();
     // Concrete control: a `VirtJal` whose target is an earlier op is a loop's
     // back edge, and the loop's body runs from the anchor it names
     // (`addi x0, x0, 0`) through the back edge itself. A conditional's skip
     // `VirtJal` jumps forward, so it adds no depth. Each loop counts only for
     // the role owning its back edge, as the per-role markers did.
-    let mut pos = BTreeMap::<OpId, usize>::new();
+    let mut pos = HashMap::<OpId, usize>::new();
     for (i, (id, _)) in m.ops().enumerate() {
         pos.insert(id, i);
     }
     let mut loops: Vec<(Core, usize, usize)> = Vec::new();
-    for (i, (core, op)) in entries.iter().enumerate() {
+    for (i, &(core, op)) in entries.iter().enumerate() {
         if let Op::VirtJal { target, .. } = op {
             if let Some(&top_at) = pos.get(target) {
-                if top_at < i && entries[top_at].0 == *core && matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
-                    loops.push((*core, top_at, i));
+                if top_at < i && entries[top_at].0 == core && matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
+                    loops.push((core, top_at, i));
                 }
             }
         }
     }
     let mut nth = [0usize; 5];
     let mut accesses = Vec::new();
-    for (i, (core, op)) in entries.iter().enumerate() {
+    for (i, &(core, op)) in entries.iter().enumerate() {
         let slot = core.slot();
         let n = nth[slot];
         nth[slot] += 1;
-        let depth = loops.iter().filter(|l| l.0 == *core && l.1 <= i && i <= l.2).count();
+        let depth = loops.iter().filter(|l| l.0 == core && l.1 <= i && i <= l.2).count();
         let (kind, cb, pages) = match *op {
             Op::CbWait { cb, n } => ("wait", cb, n),
             Op::CbPop { cb, n } => ("pop", cb, n),
@@ -395,7 +395,7 @@ pub(crate) struct UnpackTrip {
 /// refusal's message names.
 fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     use crate::kernel::{Core, Op, OpId};
-    use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use tt_isa::cfg::blackhole::{thcon, thread};
     let bases = [thcon::THCON_SEC0_REG3_Base_address.addr32(), thcon::THCON_SEC1_REG3_Base_address.addr32()];
     let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
@@ -416,7 +416,7 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     let mut sel = 0u16;
     let mut sel_at: Option<usize> = None;
     let mut trips: Vec<UnpackTrip> = Vec::new();
-    let entries = m.snapshot();
+    let entries: Vec<(Core, &Op)> = m.positional().collect();
     // Concrete control: a `VirtJal` back to an earlier anchor op is a loop's
     // back edge, and the body runs from the anchor through the back edge. The
     // replay stack holds the unpack role's loops only — an `Unpacr`, the thread
@@ -428,21 +428,21 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     // has, so a one-trip body cannot produce a carryover that never happens;
     // a count in a register is walked three, because the program must be right
     // for every trip the hardware can take.
-    let mut pos = BTreeMap::<OpId, usize>::new();
+    let mut pos = HashMap::<OpId, usize>::new();
     for (i, (id, _)) in m.ops().enumerate() {
         pos.insert(id, i);
     }
     // (top anchor index, trips to walk) a body starts at, and (back edge index,
     // top anchor index) a trip ends at.
-    let mut opens: BTreeMap<usize, u32> = BTreeMap::new();
-    let mut backs: BTreeMap<usize, usize> = BTreeMap::new();
-    for (i, (core, op)) in entries.iter().enumerate() {
-        if *core != Core::Unpack {
+    let mut opens: HashMap<usize, u32> = HashMap::new();
+    let mut backs: HashMap<usize, usize> = HashMap::new();
+    for (i, &(core, op)) in entries.iter().enumerate() {
+        if core != Core::Unpack {
             continue;
         }
         let Op::VirtJal { target, .. } = op else { continue };
         let Some(&top_at) = pos.get(target) else { continue };
-        if top_at >= i || entries[top_at].0 != *core || !matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
+        if top_at >= i || entries[top_at].0 != core || !matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
             continue;
         }
         let mut walk = 3u32;
@@ -487,7 +487,7 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
         if let Some(&walk) = opens.get(&i) {
             stack.push((i, 0, walk));
         }
-        match entries[i].1 {
+        match *entries[i].1 {
             Op::ThreadWord { addr, value } if addr == context_word => {
                 sel = value & 1;
                 sel_at = Some(i);

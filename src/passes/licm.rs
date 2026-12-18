@@ -386,7 +386,7 @@ impl Kernel {
                 }) {
                     continue;
                 }
-                let mut body: Vec<Item> = body_slice.iter().enumerate().map(|(k, (_, op))| Item { at: top + 1 + k, op: *op }).collect();
+                let mut body: Vec<Item> = body_slice.iter().enumerate().map(|(k, (_, op))| Item { at: top + 1 + k, op }).collect();
                 let hoisted = take_prefix(&mut body, Some((index, limit)));
                 if hoisted.is_empty() {
                     continue;

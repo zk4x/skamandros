@@ -15264,3 +15264,10 @@ sweeps and fpu broadcast zero-fill sweeps.
 - Full BH `cargo test --tests`: all integration tests green (e2e 145/0/49, coverage 20/0).
 - Quasar `tests/pull_vs_push.rs` times out on the same program at HEAD too (pre-existing;
   BH passes it; Quasar e2e 145/0/49 green).
+
+### Debug verify borrowed walks (2026-12-18)
+
+- `debug::verify`'s `unpack_trips` and `cb_accesses` now walk `Kernel::positional()`
+  without cloning the kernel snapshot and use `HashMap` for point-lookup maps.
+- Clippy lint in `licm.rs` (`op: *op` auto-deref) fixed; fmt/clippy clean.
+- Full BH-sim e2e: 145 passed / 0 failed / 49 ignored in 14.46s.
