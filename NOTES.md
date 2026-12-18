@@ -15525,3 +15525,46 @@ Gates: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, full
 `cargo test --tests` on Blackhole sim (`TT_METAL_SIMULATOR=...`), including
 `words_bf8` and `a_block_matmuls_bf8_two_by_four`; card untouched. Next:
 generalize LICM as ordered.
+
+### Dominance-based scalar LICM; bf8 26.0 TFLOP/s (2026-12-18)
+
+Rewrote the generalized scalar LICM in `passes/licm.rs` around a dominance
+tree computed once at pass start and discarded when `licm()` returns: natural
+loops via dominance-backed back edges, abstract SSA def-use metadata for
+scalar GPRs (dominance frontiers + renaming, no phi ops emitted, no kernel IR
+change), and one global greedy chain/slot plan applied once. Legacy
+`take_prefix` scalar hoisting is removed; only the loop-invariant hardware
+config prefix hoist remains. `algebraics::resolve_branches` is `pub(crate)`
+for LICM's branch-span protection. No `Op` changes beyond the earlier
+`Slli/Srli/Slti/Andi` commit `7c9393c60`.
+
+Card datum (`TT_HARDWARE=1`, release, `bf8_matmul_tflops`, final): **0.077 ms,
+26.2 TFLOP/s sync; async x20 0.077 ms/launch, 26.0 TFLOP/s; worst |diff| 0,
+lane0 1024/1024** (from 25.3 TFLOP/s). Static bf8 listing: reader 985 words,
+1821 ops total (reader 777, unpack 217, math 147, pack 179, writer 501);
+debug LICM time ~32 ms (was ~106 ms for the later discarded iterative
+reaching-def version). BH sim e2e spot checks (`a_dynamic_row_copy_reads_every_row`,
+`a_loop_body_whose_last_op_is_a_store_lands_it`, `a_copy_index_page_stays_in_its_trip`,
+`zz_expand_two_pages_runs_on_the_simulator`, `a_block_matmuls_bf8_two_by_four`)
+and `words_bf8` green; card one process, no wedge.
+
+Regression fix from full CI: the first version excluded a loop's index/limit
+registers only when the op lay inside that loop's natural-loop blocks, so a
+nested loop's `Li index,0; Li limit,n` open sequence (in the outer loop body)
+was hoisted and its literal shape broken, and `reg_sync` then read the inner
+loop as a runtime-bound loop (Wrap take 3 vs post 1). Counter registers are now
+excluded globally as hoist sources/destinations; all 20 `coverage` tests pass.
+The `loc src` gate was 30,000 lines; the owner raised it to **35,000**
+(2026-12-18), leaving this dominance LICM at 31,133 code lines.
+
+Block-matmul regression fix: hoisting an Unpack config-address `Li reg,addr`
+out of its adjacent `Sw base=reg,at=0` broke `unpack_context`'s post-LICM
+recognition of the unpack base write and changed its context plan, corrupting
+`a_block_accumulator_crosses_a_k_loop` and `a_block_accumulator_matmuls_two_by_two`
+(128/96 instead of 256/128). LICM now protects that adjacent `Li`/`Sw` pair.
+Full `run_ci.sh`: fmt/clippy clean; examples green on both sims and card;
+Blackhole sim 145 passed/49 ignored; card 145 passed/49 ignored; coverage 20
+passed; `loc src` 31,133 < 35,000. Quasar sim `pull_vs_push` fails 2 tests
+with `TT_ERROR_FIRMWARE_TIMEOUT` tile (3,2) generation 4; the same failure
+reproduces unchanged at HEAD `7c9393c60` in a separate worktree, so it is not a
+LICM regression.

@@ -270,7 +270,7 @@ pub(crate) fn core_ids(k: &Kernel, core: Core) -> Vec<OpId> {
 }
 
 /// Resolve each raw branch to its target op and direction.
-fn resolve_branches(k: &Kernel, ids: &[OpId], fence: bool) -> Result<Vec<(OpId, OpId)>, ttStatus> {
+pub(crate) fn resolve_branches(k: &Kernel, ids: &[OpId], fence: bool) -> Result<Vec<(OpId, OpId)>, ttStatus> {
     let mut out = Vec::new();
     for (i, &id) in ids.iter().enumerate() {
         let Some(imm) = raw_branch_imm(k.at(id)) else { continue };
@@ -491,17 +491,6 @@ pub(crate) fn move_source(op: &Op) -> Option<(u8, u8)> {
         }
         _ => None,
     }
-}
-
-/// `d = a op b` with an invariant scalar leaf, for LICM and CSE.
-pub(crate) fn scalar_operands(op: &Op) -> Option<(u8, Vec<u8>)> {
-    if !is_pure_scalar(op) {
-        return None;
-    }
-    let dst = reg_write(op)?;
-    let mut srcs = Vec::new();
-    each_reg_read(op, |r| srcs.push(r));
-    Some((dst, srcs))
 }
 
 fn forward_run(run: &mut Vec<(OpId, Op)>) -> bool {

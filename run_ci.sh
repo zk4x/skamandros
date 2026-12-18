@@ -153,14 +153,14 @@ if [[ -z "$ONLY" || "$ONLY" == "blackhole" ]] && [[ -d /dev/tenstorrent ]]; then
     fi
 fi
 
-# Source-size gate: src must stay below 30,000 code lines (`loc`, the Code
+# Source-size gate: src must stay below 35,000 code lines (`loc`, the Code
 # column). It runs last so every functional check is still reported while the
 # tree is over budget.
 if command -v loc >/dev/null 2>&1; then
     code_lines=$(loc src 2>/dev/null | awk '$1 == "Rust" {print $NF; exit}')
-    echo "loc: src Rust code lines = ${code_lines:-unknown} (gate < 30000)"
-    if [[ -n "${code_lines:-}" && $code_lines -ge 30000 ]]; then
-        echo "run_ci: loc gate FAILED: $code_lines >= 30000 code lines in src" >&2
+    echo "loc: src Rust code lines = ${code_lines:-unknown} (gate < 35000)"
+    if [[ -n "${code_lines:-}" && $code_lines -ge 35000 ]]; then
+        echo "run_ci: loc gate FAILED: $code_lines >= 35000 code lines in src" >&2
         failures=$((failures + 1))
     fi
 else

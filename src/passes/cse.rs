@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use crate::kernel::{Core, Kernel, Op, OpId};
-use crate::passes::algebraics::{Key, branch_targets, cse_key, edit_core, is_pure_scalar, move_source, rbit, reads_mask, reg_write, writes_mask};
+use crate::passes::algebraics::{Key, branch_targets, cse_key, edit_core, is_pure_scalar, literal, move_source, rbit, reads_mask, reg_write, writes_mask};
 use crate::passes::licm::subst_reads;
 use crate::riscv::reg;
 use crate::status::ttStatus;
@@ -125,6 +125,12 @@ fn value_cse_run(run: &mut Vec<(OpId, Op)>) -> bool {
                 continue;
             };
             if dst != reg::ZERO {
+                if literal(&op).is_some() {
+                    regs[dst as usize] = next;
+                    next += 1;
+                    i += 1;
+                    continue;
+                }
                 let Some(key) = cse_key(&op, &regs) else {
                     regs[dst as usize] = next;
                     next += 1;
