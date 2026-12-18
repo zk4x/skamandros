@@ -1116,13 +1116,15 @@ impl Kernel {
             let op = self.at(*id);
             used |= reads_mask(op) | writes_mask(op);
         }
+        // S5 is never a hoist destination: the Blackhole mover encoder emits
+        // its NoC completion-count seed (`lw s5, t5, ...`) outside the IR, so a
+        // fresh slot here would overwrite that seed on mover cores.
         let candidates = [
             crate::riscv::reg::S0,
             crate::riscv::reg::S1,
             crate::riscv::reg::S2,
             crate::riscv::reg::S3,
             crate::riscv::reg::S4,
-            crate::riscv::reg::S5,
             crate::riscv::reg::S6,
             crate::riscv::reg::S7,
             crate::riscv::reg::S8,

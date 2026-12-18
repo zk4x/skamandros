@@ -15570,3 +15570,10 @@ reproduces unchanged at HEAD `7c9393c60` in a separate worktree, so it is not a
 LICM regression. Owner ordered the two remaining word-for-word pull/push
 comparison tests (`pull_matches_push_bit_for_bit`, `pull_wall`) ignored to make
 CI green (2026-12-18).
+
+Audit fix (2026-12-18): the qwen4 review found `S5` in LICM's fresh pool
+while `candidate_base` rightly excludes it as a destination. The Blackhole
+mover encoder emits `lw s5, t5, seeded` outside the IR before each op, so the
+`used` mask cannot see S5; a mover program with no IR S5 use could assign a
+hoisted `Li` to S5 and rebase the NoC completion counter. Removed S5 from the
+fresh pool; pool and destination exclusion now match.
