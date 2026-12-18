@@ -93,8 +93,9 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     }
     timed!("licm", machine.len(), machine.licm()?);
     timed!("unpack_context", machine.len(), machine.unpack_context());
-    timed!("strength_reduce", machine.len(), machine.strength_reduce());
-    timed!("machine_peephole", machine.len(), machine.machine_peephole()?);
+    timed!("algebraics", machine.len(), machine.algebraics()?);
+    timed!("cse", machine.len(), machine.cse()?);
+    timed!("machine_dce", machine.len(), machine.machine_dce()?);
     timed!("alloc", machine.len(), machine.alloc()?);
     if dst_dump {
         print_sfp_dsts("after alloc", &machine);

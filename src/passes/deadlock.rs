@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::kernel::{Core, Kernel, Op, OpId};
+use crate::passes::algebraics::literal;
 use crate::status::ttStatus;
 
 /// The counter of one circular buffer.
@@ -95,13 +96,10 @@ fn stream_budget(k: &Kernel, core: Core) -> (u64, Vec<OpId>) {
             continue;
         }
         let v = top.saturating_sub(2);
-        let (start, count) = if v >= 2 && matches!(*stream[v - 2].1, Op::Li { value: 0, .. }) && matches!(*stream[v - 1].1, Op::Li { .. }) {
-            let count = match *stream[v - 1].1 {
-                Op::Li { value, .. } => u64::from(value).max(1),
-                _ => 1,
-            };
+        let (start, count) = if v >= 2 && literal(stream[v - 2].1).is_some_and(|(_, value)| value == 0) && literal(stream[v - 1].1).is_some() {
+            let count = literal(stream[v - 1].1).map_or(1, |(_, value)| u64::from(value).max(1));
             (v - 2, count)
-        } else if v >= 1 && matches!(*stream[v - 1].1, Op::Li { value: 0, .. }) {
+        } else if v >= 1 && literal(stream[v - 1].1).is_some_and(|(_, value)| value == 0) {
             (v - 1, 1)
         } else {
             (v, 1)
@@ -265,13 +263,13 @@ impl<'a> Role<'a> {
         let mut ntouched = 0usize;
         let modeled =
             matches!(op, Op::Li { .. } | Op::Addi { .. } | Op::LoadArg { .. } | Op::IArith { .. } | Op::Lui { .. } | Op::Jal { .. } | Op::VirtJal { .. });
-        if let Some(reg) = super::strength_reduce::reg_write(op) {
+        if let Some(reg) = super::algebraics::reg_write(op) {
             if !modeled {
                 touched[ntouched] = reg;
                 ntouched += 1;
             }
         }
-        super::strength_reduce::each_hidden_write(op, |r| {
+        super::algebraics::each_hidden_write(op, |r| {
             touched[ntouched] = r;
             ntouched += 1;
         });

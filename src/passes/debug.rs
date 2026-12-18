@@ -29,6 +29,7 @@
 use core::fmt;
 
 use crate::kernel::Kernel;
+use crate::passes::algebraics::literal;
 use crate::passes::encode::{Elem, Stream};
 use crate::status::ttStatus;
 
@@ -459,9 +460,9 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
         if let Some(bne) = top_at.checked_sub(2).and_then(|k| entries.get(k)) {
             if let Op::VirtBne { a, .. } = &bne.1 {
                 if let Some(count_op) = top_at.checked_sub(3).and_then(|k| entries.get(k)) {
-                    if let Op::Li { reg, value } = &count_op.1 {
-                        if reg == a {
-                            walk = (*value).clamp(1, 3);
+                    if let Some((reg, value)) = literal(count_op.1) {
+                        if reg == *a {
+                            walk = value.clamp(1, 3);
                         }
                     }
                 }
@@ -503,7 +504,8 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
                     last[unit] = Some((ctx, i));
                 }
             }
-            Op::Li { value, .. } => {
+            _ if literal(entries[i].1).is_some() => {
+                let value = literal(entries[i].1).unwrap().1;
                 if let Some(at) = u64::from(value).checked_sub(cfg_base) {
                     if at % 4 == 0 {
                         if let Ok(cfg) = u16::try_from(at / 4) {

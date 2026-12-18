@@ -363,6 +363,19 @@ const QUASAR_STUB: u32 = 0xF000;
 /// above every region a launch stages (the CBs, the program cache, the
 /// argument blocks, all below `0x1_8000_0`) and below the movers' images.
 pub const QUASAR_READY_AT: u32 = 0x10_0000;
+/// One generation-stamped completion word per role: a hart stores the launch's
+/// generation before it parks, and the host waits for every role the module
+/// starts before it resets the harts. A launch's images are independent, so
+/// the mover that reports is not always the last one to finish; resetting the
+/// others mid-program leaves the Tensix engines in a state that wedges the next
+/// launch.
+pub const QUASAR_DONE_AT: u32 = QUASAR_READY_AT + 0x20;
+const QUASAR_DONE_READER: u32 = QUASAR_DONE_AT;
+const QUASAR_DONE_UNPACK: u32 = QUASAR_DONE_AT + 4;
+const QUASAR_DONE_MATH: u32 = QUASAR_DONE_AT + 8;
+const QUASAR_DONE_PACK: u32 = QUASAR_DONE_AT + 12;
+const QUASAR_DONE_WRITER: u32 = QUASAR_DONE_AT + 16;
+const QUASAR_DONE_WORDS: usize = 5;
 const QUASAR_IMAGE_BASE: u32 = 0x3C_0000;
 const QUASAR_IMAGE_STRIDE: u32 = 0x2000;
 /// The two movers a launch runs: a tile's movers are 0..=7, and tt-metal keeps
@@ -441,16 +454,35 @@ fn quasar_stub(args: u32) -> Vec<u32> {
 /// it at its first word, so `ret` would jump to whatever `ra` happens to hold.
 /// The last word is therefore replaced by the launch's epilogue — publish the
 /// generation, or park — and the hart never returns.
-fn quasar_finish(mut words: Vec<u32>, ack: bool) -> Vec<u32> {
+fn quasar_finish(mut words: Vec<u32>, ack: bool, done_at: u32) -> Vec<u32> {
     use crate::riscv::reg;
     if words.last() == Some(&crate::riscv::ret()) {
         words.pop();
     }
+    words.extend(quasar_done_store(done_at));
     if ack {
         words.extend(quasar_ack());
     } else {
         words.push(crate::riscv::jal(reg::ZERO, 0));
     }
+    words
+}
+
+/// A 32-bit `lui`+`addi` pair.
+fn quasar_li(rd: u8, imm: u32) -> [u32; 2] {
+    let high = imm.wrapping_add(0x800) >> 12;
+    let low = imm as i32 - ((high as i32) << 12);
+    [crate::riscv::lui(rd, high), crate::riscv::addi(rd, rd, low)]
+}
+
+/// Publish the launch generation to this role's done word before parking.
+fn quasar_done_store(done_at: u32) -> Vec<u32> {
+    use crate::riscv::reg;
+    let mut words = Vec::with_capacity(6);
+    words.extend(quasar_li(reg::T0, done_at));
+    words.extend(quasar_li(reg::T2, quasar_mailbox::GENERATION as u32));
+    words.push(crate::riscv::lw(reg::T1, reg::T2, 0));
+    words.push(crate::riscv::sw(reg::T1, reg::T0, 0));
     words
 }
 
@@ -544,8 +576,11 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
         }
         device.stage_words(u64::from(QUASAR_STUB), &quasar_stub(module.program_area))?;
         device.stage_words(u64::from(QUASAR_READY_AT), &[0])?;
-        // The mover that reports: the writer drains what the reader pushed, so
-        // it finishes last; with no writer the reader is the whole launch.
+        device.forget_staged(u64::from(QUASAR_DONE_AT), 4 * QUASAR_DONE_WORDS as u64);
+        device.stage_words(u64::from(QUASAR_DONE_AT), &[0; QUASAR_DONE_WORDS])?;
+        // The mover that reports the result: the writer drains what the reader
+        // pushed; with no writer the reader is the whole launch. The host still
+        // waits on every role's done word before it resets the harts.
         let mut harts: Vec<(u8, u32)> = Vec::new();
         if !program.reader.is_empty() {
             harts.push((QUASAR_READER_HART, quasar_image(QUASAR_READER_HART)));
@@ -554,12 +589,12 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
             harts.push((QUASAR_WRITER_HART, quasar_image(QUASAR_WRITER_HART)));
         }
         for (hart, at) in &harts {
-            let words = match *hart {
-                h if h == QUASAR_READER_HART => &program.reader,
-                _ => &program.writer,
+            let (words, done_at) = match *hart {
+                h if h == QUASAR_READER_HART => (&program.reader, QUASAR_DONE_READER),
+                _ => (&program.writer, QUASAR_DONE_WRITER),
             };
             let ack = harts.last().map(|(h, _)| *h) == Some(*hart);
-            let image = quasar_finish(words.clone(), ack);
+            let image = quasar_finish(words.clone(), ack, done_at);
             if 4 * image.len() as u32 > QUASAR_IMAGE_STRIDE {
                 refuse!(
                     ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
@@ -574,17 +609,17 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
         // until its image is staged (`MEM_TRISC0_FIRMWARE_BASE` and the 5 KiB
         // stride, `dev_mem_map.h:114-117`).
         let mut triscs: Vec<(Core, u32)> = Vec::new();
-        for (trisc, words) in [
-            (QUASAR_UNPACK_TRISC, &program.unpack),
-            (QUASAR_MATH_TRISC, &program.math),
-            (QUASAR_PACK_TRISC, &program.pack),
+        for (trisc, words, done_at) in [
+            (QUASAR_UNPACK_TRISC, &program.unpack, QUASAR_DONE_UNPACK),
+            (QUASAR_MATH_TRISC, &program.math, QUASAR_DONE_MATH),
+            (QUASAR_PACK_TRISC, &program.pack, QUASAR_DONE_PACK),
         ] {
             if words.is_empty() {
                 continue;
             }
             let core = Core::Math { engine: 0, trisc };
             let at = QUASAR_COMPUTE_BASE + QUASAR_TRISC_IMAGE_STRIDE * u32::from(trisc);
-            let image = quasar_compute_image(words, module.program_area, QUASAR_TRISC_STACK_BASE + 0x1000 * u32::from(trisc) + 0xF00);
+            let image = quasar_compute_image(words, module.program_area, QUASAR_TRISC_STACK_BASE + 0x1000 * u32::from(trisc) + 0xF00, done_at);
             if 4 * image.len() as u32 > QUASAR_TRISC_IMAGE_STRIDE {
                 refuse!(
                     ttStatus::TT_ERROR_PROGRAM_AREA_SIZE,
@@ -617,10 +652,27 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
         started.push((*tile, generation));
     }
     let mut result = Ok(());
+    let mut done_words = Vec::new();
+    if !program.reader.is_empty() {
+        done_words.push(QUASAR_DONE_READER);
+    }
+    if !program.unpack.is_empty() {
+        done_words.push(QUASAR_DONE_UNPACK);
+    }
+    if !program.math.is_empty() {
+        done_words.push(QUASAR_DONE_MATH);
+    }
+    if !program.pack.is_empty() {
+        done_words.push(QUASAR_DONE_PACK);
+    }
+    if !program.writer.is_empty() {
+        done_words.push(QUASAR_DONE_WRITER);
+    }
     for (tile, generation) in started {
         device.select(tile);
         let done = device.quasar_await(
             generation,
+            &done_words,
             Some(crate::device::QuasarDump {
                 iface: module.iface,
                 count: module.cbs.len(),
@@ -649,7 +701,7 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
 /// TRISC has no supplier for, so the image starts with `li a0, args`. Its
 /// trailing `ret` becomes a park for the same reason it does for a mover: no
 /// executor calls this hart.
-fn quasar_compute_image(words: &[u32], args: u32, stack: u32) -> Vec<u32> {
+fn quasar_compute_image(words: &[u32], args: u32, stack: u32, done_at: u32) -> Vec<u32> {
     use crate::riscv::reg;
     let high = args.wrapping_add(0x800) >> 12;
     let low = args as i32 - ((high as i32) << 12);
@@ -665,6 +717,7 @@ fn quasar_compute_image(words: &[u32], args: u32, stack: u32) -> Vec<u32> {
     if image.last() == Some(&crate::riscv::ret()) {
         image.pop();
     }
+    image.extend(quasar_done_store(done_at));
     image.push(crate::riscv::jal(reg::ZERO, 0));
     image
 }

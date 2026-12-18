@@ -3928,14 +3928,23 @@ impl Device {
     /// (whose `ARG_IFACE` word is the iface pointer every role loads), cb4's
     /// base for the wr-at-base comparison, and the first multicast site's
     /// base for its protocol words and `SKAM_STAGES` step beacon.
-    pub fn quasar_await(&mut self, generation: u32, dump: Option<QuasarDump>) -> Result<(), ttStatus> {
+    pub fn quasar_await(&mut self, generation: u32, done: &[u32], dump: Option<QuasarDump>) -> Result<(), ttStatus> {
         let mut waited = 0u64;
         let started = std::time::Instant::now();
         let limit = std::time::Duration::from_nanos(budget()).max(SILICON_MIN_WAIT);
         loop {
             let ack = self.read32(quasar_mailbox::ACK)?;
             if ack == generation {
-                return Ok(());
+                let mut all_done = true;
+                for &address in done {
+                    if self.read32_poll(u64::from(address))? != generation {
+                        all_done = false;
+                        break;
+                    }
+                }
+                if all_done {
+                    return Ok(());
+                }
             }
             if self.read32(quasar_mailbox::STATUS)? == status::PANICKED {
                 let refused = ttStatus::TT_ERROR_PROGRAM_REFUSED;
@@ -3961,6 +3970,10 @@ impl Device {
                 let status = ttStatus::TT_ERROR_FIRMWARE_TIMEOUT;
                 let heartbeat = self.read32(quasar_mailbox::HEARTBEAT).unwrap_or(0);
                 let ready = self.read32(u64::from(crate::runtime::QUASAR_READY_AT)).unwrap_or(0);
+                let mut done_text = String::new();
+                for &address in done {
+                    done_text.push_str(&format!(" {address:#x}={:#x}", self.read32(u64::from(address)).unwrap_or(0)));
+                }
                 let mut cbs = String::new();
                 let mut probe = String::new();
                 if let Some(QuasarDump { iface, count, program_area, cb4_base, mcast_base, mcast_sites }) = dump {
@@ -4009,7 +4022,7 @@ impl Device {
                 }
                 self.wedged = true;
                 eprintln!(
-                    "libskamandros: {status}: tile ({}, {}) did not acknowledge generation {generation} at {:#x} within {limit:?}: the word is static at {ack:#010x} (heartbeat {heartbeat:#x}, ready {ready:#x}).{cbs}{probe} The card is not read again",
+                    "libskamandros: {status}: tile ({}, {}) did not complete generation {generation} at {:#x} within {limit:?}: ack is {ack:#010x} (heartbeat {heartbeat:#x}, ready {ready:#x}, done{done_text}).{cbs}{probe} The card is not read again",
                     self.tile.x(),
                     self.tile.y(),
                     quasar_mailbox::ACK

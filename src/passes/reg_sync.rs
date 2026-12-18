@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::kernel::{Core, DstId, Kernel, Op, OpId};
+use crate::passes::algebraics::literal;
 use crate::status::ttStatus;
 
 /// The three compute cores, as 0/1/2: the movers have no `DstId` accesses.
@@ -207,14 +208,11 @@ fn loop_span(stream: &[(usize, OpId, &Op)], top: usize, back: usize) -> Option<L
     };
     let v = top.saturating_sub(2);
     let is_const =
-        v >= 2 && matches!(stream[v - 2].2, Op::Li { reg, value: 0 } if *reg == index) && matches!(stream[v - 1].2, Op::Li { reg, .. } if *reg == limit);
+        v >= 2 && literal(stream[v - 2].2).is_some_and(|(r, value)| r == index && value == 0) && literal(stream[v - 1].2).is_some_and(|(r, _)| r == limit);
     let (start_local, count) = if is_const {
-        let value = match *stream[v - 1].2 {
-            Op::Li { value, .. } => value,
-            _ => 0,
-        };
+        let value = literal(stream[v - 1].2).map_or(0, |(_, value)| value);
         (v - 2, Some(value.max(1)))
-    } else if v >= 1 && matches!(stream[v - 1].2, Op::Li { reg, .. } if *reg == index) {
+    } else if v >= 1 && literal(stream[v - 1].2).is_some_and(|(r, _)| r == index) {
         (v - 1, None)
     } else {
         (v, None)

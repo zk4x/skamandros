@@ -15437,3 +15437,32 @@ sweeps and fpu broadcast zero-fill sweeps.
   7.43s; `ONLY=quasar FILTER=e2e ./run_ci.sh` all suites/examples passed and
   `loc` gate green. (Full Quasar suite's pre-existing `pull_vs_push` timeout
   was not rerun; card untouched.)
+
+### General machine passes + Quasar all-role launch barrier (2026-12-18)
+
+- Replaced the ad hoc Reader-only peephole and the old strength-reduce pair
+  with shared classification (`algebraics`), straight-run value CSE/copy
+  propagation (`cse`), and machine DCE (`machine_dce`), in place on the linked
+  op list; `mover.rs` converted to the same in-place walk.
+- Quasar mcast regression root cause (datum): after the new passes the
+  per-role encoded program shrank (HEAD: reader 931, unpack 859, math 524,
+  pack 581, writer 579 words; new: 928, 774, 474, 510, 431), and the faster
+  Writer moved its ACK ahead of the other harts. The host reset every hart on
+  `ACK == generation`, stopping compute harts mid-program; launch 2 then hung
+  with `ack` on the previous generation. Proof it was timing, not a
+  miscompile: adding a 100,000-cycle spin before Writer's ACK made the full
+  new-pass program pass; disabling one transform at a time changed only how
+  often the race was hit. Clean HEAD passes unchanged.
+- Fix: every started role publishes the launch generation to its own L1 done
+  word (`QUASAR_DONE_AT` = `0x10_0020`, clear of `QUASAR_CORE_INFO` at
+  `0x10_0010`); the host clears the five words at launch and waits for ACK
+  plus every present role's done word before resetting harts. Timeout dump
+  now prints the done words. The barrier alone was verified on clean HEAD
+  first (passes); the first address choice at `0x10_0004` overlapped the tile
+  coordinate words and broke launch 1 (fixed by the `+0x20` placement).
+- Gates: cargo fmt --check clean; cargo clippy --all-targets -- -D warnings
+  clean; Blackhole sim full test targets green (e2e 145 passed / 49 ignored);
+  Quasar sim test targets green except the pre-existing unrelated
+  `pull_vs_push` timeout; Quasar `a_tt_metal_mcast_kernel_matmuls_a_band`
+  passes; all C examples pass on both sims; `loc src` 29,785 code lines
+  (< 30,000). Card untouched.

@@ -16,8 +16,10 @@
 //! - [`deadlock`] refuses a launch whose five roles can block each other
 //!   forever, and [`encode`] writes the words.
 
+pub(crate) mod algebraics;
 pub(crate) mod alloc;
 pub(crate) mod coalesce_copy_loops;
+pub(crate) mod cse;
 pub(crate) mod dce;
 pub(crate) mod deadlock;
 pub(crate) mod debug;
@@ -27,10 +29,8 @@ pub(crate) mod fuse;
 pub(crate) mod fuse_matmul_transpose;
 pub(crate) mod licm;
 pub(crate) mod mover;
-pub(crate) mod peephole;
 pub(crate) mod reg_sync;
 pub(crate) mod residency;
-pub(crate) mod strength_reduce;
 pub(crate) mod sync_cbs;
 pub(crate) mod unfold;
 pub(crate) mod unpack_context;

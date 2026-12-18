@@ -13,13 +13,16 @@
 //! copies, collectives, fills, circular-buffer operations and all
 //! declarations/control markers are roots.
 //!
-//! The pass runs on the virtual kernel before the movers and lowering.
+//! On the machine IR the same rule runs per straight-line run: a pure scalar op
+//! whose destination register is not live after it is unlinked. Ops are
+//! classified by `algebraics`' read/write masks.
 
 use std::collections::HashSet;
 
 use crate::dtype::BOp;
-use crate::kernel::{Kernel, OpId};
+use crate::kernel::{Core, Kernel, OpId};
 use crate::op::Op;
+use crate::passes::algebraics::{branch_targets, edit_core, is_pure_scalar, rbit, reads_mask, reg_write, writes_mask};
 
 impl Kernel {
     /// Unlink every op that is not transitively needed by a root op.
@@ -41,6 +44,17 @@ impl Kernel {
             at = next;
         }
     }
+
+    /// Drop pure scalar writes whose destination is overwritten before any
+    /// read in the same straight run, then repair raw forward branches.
+    pub fn machine_dce(&mut self) -> Result<(), crate::status::ttStatus> {
+        let targeted = branch_targets(self);
+        let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
+        for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
+            edit_core(self, core, &targeted, fence, &mut dce_run)?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether `op` has no effect and can be dropped when no live op reads it.
@@ -58,5 +72,30 @@ fn is_pure(k: &Kernel, op: &Op) -> bool {
         Op::Load { buffer, into, .. } => into.is_none() && !matches!(k.at(*buffer), Op::CbId { .. }),
         Op::CbId { .. } | Op::Acc { .. } => true,
         _ => false,
+    }
+}
+
+/// Backward local DCE over one straight run.
+fn dce_run(run: &mut Vec<(OpId, Op)>) {
+    let mut live = u32::MAX;
+    let mut write = run.len();
+    for read in (0..run.len()).rev() {
+        let op = &run[read].1;
+        if is_pure_scalar(op) {
+            if let Some(dest) = reg_write(op) {
+                if dest != crate::riscv::reg::ZERO && (live & rbit(dest)) == 0 {
+                    continue;
+                }
+            }
+        }
+        live = (live & !writes_mask(op)) | reads_mask(op);
+        write -= 1;
+        if write != read {
+            run.swap(write, read);
+        }
+    }
+    if write > 0 {
+        run.rotate_left(write);
+        run.truncate(run.len() - write);
     }
 }

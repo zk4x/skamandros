@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::dtype::DType;
 use crate::kernel::{Core, Kernel, Op, OpId, OpKind, PackMask};
+use crate::passes::algebraics::{each_reg_read, scalar_operands, writes_mask};
 use crate::status::ttStatus;
 
 /// The configuration state a hoistable op writes.
@@ -95,46 +96,14 @@ struct Item<'a> {
 /// (`zyx/src/kernel/licm.rs`) holds by construction here. Anything else stops
 /// the scan, because a missed hoist is free and a wrong one is a wrong
 /// program.
-/// The CPU register an op writes, for the scalar half of the hoist. The
-/// variants are every `Op` in `../op.rs` carrying a destination register
-/// (`Li`/`LoadArg`/`Lw`/`Increment`/`Addi`/`LoadCoord`/`IArith`/`Lui`/
-/// `Jal`/`VirtJal`);
-/// Tensix, semaphore, CB and NoC ops write no CPU register. `Increment` is
-/// counted (it is a write) but is never itself a candidate: it advances a
-/// loop-carried counter.
-fn reg_write(op: &Op) -> Option<u8> {
-    match op {
-        Op::Li { reg, .. } | Op::LoadArg { reg, .. } | Op::Lw { reg, .. } | Op::Increment { reg } | Op::LoadCoord { reg, .. } => Some(*reg),
-        Op::Addi { d, .. } | Op::IArith { d, .. } => Some(*d),
-        _ => None,
-    }
-}
-
-/// Count every CPU-register write in the body.
+/// Count every CPU-register write in the body, including hidden writes.
 fn count_reg_writes(body: &[Item<'_>], counts: &mut HashMap<u8, usize>) {
     for item in body {
-        if let Some(reg) = reg_write(item.op) {
-            *counts.entry(reg).or_default() += 1;
+        let mut w = writes_mask(item.op);
+        while w != 0 {
+            *counts.entry(w.trailing_zeros() as u8).or_default() += 1;
+            w &= w - 1;
         }
-    }
-}
-
-/// The scalar hoist candidate at `op`, as `(destination, source registers)`,
-/// or `None` when the op is not a pure invariant computation. `Lw` qualifies
-/// only from the argument block (`A0` base, `../riscv.rs`): the host writes
-/// it, the program's stores name the NIU window, CB pointers and computed
-/// destinations -- never the argument head -- so an argument word read in a
-/// loop is the same word before it. `LoadArg` is that same read spelled
-/// directly. `LoadCoord`'s value is the tile's own coordinate, constant for
-/// the whole launch.
-fn scalar_candidate(op: &Op) -> Option<(u8, [u8; 3], usize)> {
-    match op {
-        Op::Li { reg, .. } | Op::LoadCoord { reg, .. } => Some((*reg, [0, 0, 0], 0)),
-        Op::LoadArg { reg, .. } => Some((*reg, [0, 0, 0], 0)),
-        Op::Lw { reg, base, .. } if *base == crate::riscv::reg::A0 => Some((*reg, [*base, 0, 0], 1)),
-        Op::Addi { d, s, .. } => Some((*d, [*s, 0, 0], 1)),
-        Op::IArith { d, a, b, .. } => Some((*d, [*a, *b, 0], 2)),
-        _ => None,
     }
 }
 
@@ -185,9 +154,9 @@ fn take_prefix<'a>(body: &mut Vec<Item<'a>>, counter: Option<(u8, u8)>) -> Vec<I
         // destination's only write precedes every body read of it from
         // above the loop, and each source still holds its pre-loop (or
         // hoisted) value at every read. `x0` is never a destination.
-        if let Some((dst, srcs, nsrc)) = scalar_candidate(item.op) {
+        if let Some((dst, srcs)) = scalar_operands(item.op) {
             let single = dst != 0 && reg_counts.get(&dst).copied().unwrap_or(0) == 1;
-            let sources_free = srcs[..nsrc].iter().all(|s| *s == 0 || reg_counts.get(s).copied().unwrap_or(0) == 0 || scalar_hoisted.contains(s));
+            let sources_free = srcs.iter().all(|s| *s == 0 || reg_counts.get(s).copied().unwrap_or(0) == 0 || scalar_hoisted.contains(s));
             if single && sources_free {
                 hoist.push(at);
                 scalar_hoisted.insert(dst);
@@ -444,14 +413,10 @@ pub(super) fn hoist_pack_config(m: &mut Kernel) {
 
 // Helper functions for peephole pass (extracted from 4a6c implementation)
 
-pub(crate) fn reg_reads(op: &Op, out: &mut Vec<u8>) {
-    crate::passes::strength_reduce::each_reg_read(op, |r| out.push(r));
-}
-
 pub(crate) fn subst_reads(op: &Op, from: u8, to: u8) -> Option<Op> {
     let sub = |r: u8| if r == from { to } else { r };
     let mut probe = Vec::new();
-    reg_reads(op, &mut probe);
+    each_reg_read(op, |r| probe.push(r));
     if !probe.contains(&from) {
         return Some(op.clone());
     }
