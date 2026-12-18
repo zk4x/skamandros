@@ -15271,3 +15271,11 @@ sweeps and fpu broadcast zero-fill sweeps.
   without cloning the kernel snapshot and use `HashMap` for point-lookup maps.
 - Clippy lint in `licm.rs` (`op: *op` auto-deref) fixed; fmt/clippy clean.
 - Full BH-sim e2e: 145 passed / 0 failed / 49 ignored in 14.46s.
+
+### Kernel order CSR/HashMap cleanup (2026-12-18)
+
+- `Kernel::order()` uses `HashMap` for point-lookup-only `id_at` and flattens
+  successor edges into CSR arrays (`succ_start`/`succ`) preserving per-source
+  insertion order, instead of `Vec<Vec<usize>>`.
+- `MachineListing` Display borrows nodes instead of cloning them per printed op.
+- fmt/clippy clean; full BH-sim e2e 145 passed / 0 failed / 49 ignored in 13.89s.

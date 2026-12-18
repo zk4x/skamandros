@@ -1312,11 +1312,13 @@ impl Order {
 /// Compute the scheduled order; [`MachineListing`] prints it.
 pub(crate) fn order(m: &Kernel) -> Order {
     use std::cmp::Reverse;
-    use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+    use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
     let cores = [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer];
     let mut nodes: Vec<Node> = Vec::new();
     let mut streams: Vec<Vec<usize>> = vec![Vec::new(); cores.len()];
-    let mut id_at: BTreeMap<usize, usize> = BTreeMap::new();
+    // Only point lookups (`position` -> node id) are done on `id_at`, never
+    // iteration, so a hash map suffices.
+    let mut id_at: HashMap<usize, usize> = HashMap::new();
     // `Semset` is a table entry, not an instruction, so it is not a node. It
     // still counts in the stream index: that index is the tag the machine
     // listing and the encoded listing print (`; #N`), and a trace word is
@@ -1335,15 +1337,19 @@ pub(crate) fn order(m: &Kernel) -> Order {
         streams[slot].push(id);
     }
     let n = nodes.len();
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg = vec![0usize; n];
-    fn edge(succ: &mut [Vec<usize>], indeg: &mut [usize], from: usize, to: usize) {
-        succ[from].push(to);
+    // Successors are collected as (from, to) pairs and flattened into CSR once
+    // every edge is known: per-source insertion order is preserved, so the
+    // linear extension below walks exactly the adjacency the old
+    // `Vec<Vec<usize>>` held.
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    fn edge(edges: &mut Vec<(usize, usize)>, indeg: &mut [usize], from: usize, to: usize) {
+        edges.push((from, to));
         indeg[to] += 1;
     }
     for stream in &streams {
         for pair in stream.windows(2) {
-            edge(&mut succ, &mut indeg, pair[0], pair[1]);
+            edge(&mut edges, &mut indeg, pair[0], pair[1]);
         }
     }
     // The cross-role edges: a take waits for the post or push it consumes.
@@ -1365,7 +1371,7 @@ pub(crate) fn order(m: &Kernel) -> Order {
         if post {
             sem_posts.entry(sem).or_default().push_back(id);
         } else if let Some(from) = sem_posts.get_mut(&sem).and_then(VecDeque::pop_front) {
-            edge(&mut succ, &mut indeg, from, id);
+            edge(&mut edges, &mut indeg, from, id);
             paired.insert(id, from);
         }
     }
@@ -1375,9 +1381,24 @@ pub(crate) fn order(m: &Kernel) -> Order {
         if post {
             cb_posts.entry(cb).or_default().push_back(id);
         } else if let Some(from) = cb_posts.get_mut(&cb).and_then(VecDeque::pop_front) {
-            edge(&mut succ, &mut indeg, from, id);
+            edge(&mut edges, &mut indeg, from, id);
             paired.insert(id, from);
         }
+    }
+    // Flatten the edge list into CSR: counts, prefix sum into per-node
+    // starts, then fill (insertion order per source preserved).
+    let mut succ_start = vec![0usize; n + 1];
+    for &(from, _) in &edges {
+        succ_start[from + 1] += 1;
+    }
+    for i in 1..=n {
+        succ_start[i] += succ_start[i - 1];
+    }
+    let mut succ = vec![0usize; edges.len()];
+    let mut at = succ_start.clone();
+    for &(from, to) in &edges {
+        succ[at[from]] = to;
+        at[from] += 1;
     }
     // A linear extension, ties broken by the lowering order.
     let mut ready: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
@@ -1389,7 +1410,7 @@ pub(crate) fn order(m: &Kernel) -> Order {
     let mut order = Vec::with_capacity(n);
     while let Some(Reverse((_, id))) = ready.pop() {
         order.push(id);
-        for &next in &succ[id] {
+        for &next in &succ[succ_start[id]..succ_start[id + 1]] {
             indeg[next] -= 1;
             if indeg[next] == 0 {
                 ready.push(Reverse((nodes[next].3, next)));
@@ -2571,15 +2592,16 @@ impl fmt::Display for MachineListing<'_> {
         }
         let o = order(self.0);
         for (step, &id) in o.order.iter().enumerate() {
-            let (core, local, op, position) = o.nodes[id].clone();
-            let depth = depth_by_pos[position];
+            // `o` outlives the loop, so the node is borrowed, not cloned.
+            let (core, local, op, position) = &o.nodes[id];
+            let depth = depth_by_pos[*position];
             let indent = " ".repeat(depth * 2);
             write!(f, "{step:5} {indent}{:<6} #{:<4} ", core.name(), local)?;
-            if recorded[position] {
+            if recorded[*position] {
                 write!(f, "[recorded] ")?;
             }
-            write_op(f, &op)?;
-            if let Op::Replay { load: true, count, .. } = op {
+            write_op(f, op)?;
+            if let Op::Replay { load: true, count, .. } = *op {
                 write!(f, "  ; loads the next {count} instructions into the replay buffer")?;
             }
             if let Some(from) = o.paired.get(&id) {
@@ -2591,9 +2613,9 @@ impl fmt::Display for MachineListing<'_> {
         if !o.cycles.is_empty() {
             writeln!(f, "--- {} ops are not reachable: their synchronization is a cycle ---", o.cycles.len())?;
             for &id in &o.cycles {
-                let (core, local, op, _) = o.nodes[id].clone();
+                let (core, local, op, _) = &o.nodes[id];
                 write!(f, "cycle  {:<6} #{:<4} ", core.name(), local)?;
-                write_op(f, &op)?;
+                write_op(f, op)?;
                 writeln!(f)?;
             }
         }
