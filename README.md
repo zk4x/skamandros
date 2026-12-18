@@ -97,7 +97,7 @@ an offset — refuses a `bool` operand with `TT_ERROR_DIMENSION_NOT_INDEX` (or `
 
 The compiler decides which machine programs each instruction belongs to, where each value lives, which lane registers its body uses,
 how a buffer is read, and which core runs what: a reader on RISCV B, the unpacker on T0, the math on T1, the packer on T2, a writer on NC.
-Two IRs carry it: the virtual `Op` (one id space — an `OpId` *is* the value) and the machine `MirOp` (one ISA instruction, or a structural pair).
+Two IRs carry it: the virtual `Op` (one id space — an `OpId` *is* the value) and the machine `Op` (one ISA instruction, or a structural pair).
 
 So it's similar to PTX or LLVM (though no phi nodes) in that the compiler handles scheduling, allocation and some small simple
 optimizations. This is a fully deterministic compiler. Other ML compilers (e.g. zyx) can then search over different configs using skamandros
