@@ -347,6 +347,17 @@ const TIMELINE_ROLE_WRITER: u8 = 10;
 
 /// Number of concrete loop spans (back-edge `VirtJal` to an earlier anchor)
 /// containing op position `pos`.
+fn begin_op(out: &mut Stream, targets: &mut ControlTargets, index: usize, id: OpId, op: &Op, ops: &[(OpId, Op)]) {
+    out.cur_tag = index as u32;
+    out.note(index, op);
+    targets.record(id, out);
+    if let Op::VirtJal { target, .. } = *op
+        && targets.at.contains_key(&target)
+    {
+        timeline_probe(out, ops, index);
+    }
+}
+
 fn loop_nesting_at(ops: &[(OpId, Op)], pos: usize) -> usize {
     let mut index_of: HashMap<OpId, usize> = HashMap::new();
     for (i, (id, _)) in ops.iter().enumerate() {
@@ -561,8 +572,8 @@ fn encode_int(op: &Op, out: &mut Stream, targets: &mut ControlTargets, core_info
 
 /// The absolute `DstId` row an access names: the register's base plus the offset
 /// inside it, plus a repeat's iteration offset.
-fn dst_row(reg: DstId, at: u32, row_delta: u32) -> u32 {
-    u32::from(reg) * DstId::ROWS + at + row_delta
+fn dst_row(reg: DstId, at: u32) -> u32 {
+    u32::from(reg) * DstId::ROWS + at
 }
 
 /// One instruction stream per compute core.
@@ -714,14 +725,7 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     let mut targets = ControlTargets::for_ops(&ops);
     out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
-        out.cur_tag = index as u32;
-        out.note(index, op);
-        targets.record(*id, out);
-        if let Op::VirtJal { target, .. } = *op {
-            if targets.at.contains_key(&target) {
-                timeline_probe(out, &ops, index);
-            }
-        }
+        begin_op(out, &mut targets, index, *id, op, &ops);
         if encode_int(op, out, &mut targets, m.core_info())? {
             continue;
         }
@@ -1991,30 +1995,22 @@ fn encode_math(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
     let mut targets = ControlTargets::for_ops(ops);
     out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
-        out.cur_tag = index as u32;
-        out.note(index, op);
-        targets.record(*id, out);
-        if let Op::VirtJal { target, .. } = *op {
-            if targets.at.contains_key(&target) {
-                timeline_probe(out, ops, index);
-            }
-        }
+        begin_op(out, &mut targets, index, *id, op, ops);
         if encode_int(op, out, &mut targets, core_info)? {
             continue;
         }
         if encode_sem(op, out)? || encode_ctrl(op, out)? {
             continue;
         }
-        encode_math_op(op, 0, dst_is_16_bit, out)?;
+        encode_math_op(op, dst_is_16_bit, out)?;
     }
     targets.finish(out)?;
     Ok(())
 }
 
-/// One math op at `row_delta` (always zero now: repeats loop with a runtime
-/// `INCRWC` step instead of unrolling, so nothing steps rows at encode time
-/// anymore).
-fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream) -> Result<(), ttStatus> {
+/// One math op. Repeats loop with a runtime `INCRWC` step, so rows are
+/// addressed at their `at` with no encode-time delta.
+fn encode_math_op(op: &Op, dst_is_16_bit: bool, out: &mut Stream) -> Result<(), ttStatus> {
     fn bad(e: impl std::fmt::Display, op: &Op) -> ttStatus {
         let _ = (e, op);
         ttStatus::TT_ERROR_ENCODE
@@ -2024,10 +2020,10 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
         Op::Sfpload { lreg, reg, at, dtype } => {
             // AddrMod 7: tt-metal's SFPU absolute-row entry, zero-advance by
             // the hw-configure invariant the lowering programs at kernel start.
-            out.push(encode::sfpload(u32::from(lreg), lane_format(dtype), 7, dst_row(reg, at, row_delta)).map_err(bad_isa)?);
+            out.push(encode::sfpload(u32::from(lreg), lane_format(dtype), 7, dst_row(reg, at)).map_err(bad_isa)?);
         }
         Op::Sfpstore { lreg, reg, at, dtype } => {
-            out.push(encode::sfpstore(u32::from(lreg), lane_format(dtype), 7, dst_row(reg, at, row_delta)).map_err(bad_isa)?);
+            out.push(encode::sfpstore(u32::from(lreg), lane_format(dtype), 7, dst_row(reg, at)).map_err(bad_isa)?);
         }
         Op::LaneConst { lreg, bits } => {
             let halves = tt_isa::arch::blackhole::sfpu::load_f32(u32::from(lreg), bits).map_err(|e| bad(e, op))?;
@@ -2178,7 +2174,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
         } => {
             out.push(
                 encode::Mvmul::ZERO
-                    .dst_row(dst_row(reg, at, row_delta))
+                    .dst_row(dst_row(reg, at))
                     .addr_mod(addr_mod)
                     .flip_src_a(u32::from(flip_a))
                     .flip_src_b(u32::from(flip_b))
@@ -2191,7 +2187,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
             // The two broadcast bits are the instruction's: a row broadcast
             // reads `SrcB`'s row 0, a column broadcast its column 0, and both
             // together are the one-element scalar broadcast.
-            let row = dst_row(reg, at, row_delta);
+            let row = dst_row(reg, at);
             let (brow, col) = match bcast {
                 Bcast::None => (0, 0),
                 Bcast::Row => (1, 0),
@@ -2210,7 +2206,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
             out.push(encoded.map_err(bad_isa)?);
         }
         Op::Gapool { flip_src_b, flip_src_a, addr_mod, reg, at, src_banks: _ } => {
-            out.push(encode::gapool(u32::from(flip_src_b), u32::from(flip_src_a), addr_mod, dst_row(reg, at, row_delta)).map_err(bad_isa)?);
+            out.push(encode::gapool(u32::from(flip_src_b), u32::from(flip_src_a), addr_mod, dst_row(reg, at)).map_err(bad_isa)?);
         }
         Op::Gmpool { flip_src_b, flip_src_a, addr_mod, arg_max, reg, at, src_banks: _ } => {
             out.push(
@@ -2219,7 +2215,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                     .flip_src_a(u32::from(flip_src_a))
                     .addr_mod(addr_mod)
                     .arg_max(arg_max)
-                    .dst_row(dst_row(reg, at, row_delta))
+                    .dst_row(dst_row(reg, at))
                     .encode()
                     .map_err(bad_isa)?,
             );
@@ -2242,7 +2238,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                     .src_row(src_row)
                     .addr_mod(addr_mod)
                     .move4_rows(u32::from(move4_rows))
-                    .dst_row(dst_row(reg, at, row_delta))
+                    .dst_row(dst_row(reg, at))
                     .encode()
                     .map_err(bad_isa)?,
             );
@@ -2263,7 +2259,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                     .src_row(src_row)
                     .addr_mod(addr_mod)
                     .move4_rows(u32::from(move4_rows))
-                    .dst_row(dst_row(reg, at, row_delta))
+                    .dst_row(dst_row(reg, at))
                     .encode()
                     .map_err(bad_isa)?,
             );
@@ -2278,7 +2274,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                     .src_row(src_row)
                     .addr_mod(addr_mod)
                     .move8_rows(u32::from(move8_rows))
-                    .dst_row(dst_row(reg, at, row_delta))
+                    .dst_row(dst_row(reg, at))
                     .encode()
                     .map_err(bad_isa)?,
             );
@@ -3824,9 +3820,9 @@ fn encode_math_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
                         *clear = 0;
                     }
                 }
-                quasar_math_op(&op, 0, m.dst_is_16_bit, &mut section, out)?;
+                quasar_math_op(&op, m.dst_is_16_bit, &mut section, out)?;
             }
-            op => quasar_math_op(&op, 0, m.dst_is_16_bit, &mut section, out)?,
+            op => quasar_math_op(&op, m.dst_is_16_bit, &mut section, out)?,
         }
     }
     targets.finish(out)?;
@@ -3851,9 +3847,9 @@ fn quasar_section(out: &mut Stream, section: &mut Option<DstId>, reg: DstId) -> 
 /// (`_set_dst_write_addr_by_rows_`). So the operand is the row *within* the
 /// tile and the base names the tile — the same split the SFPU arms use. `at`
 /// is only absolute on Blackhole, where the counter is the whole address.
-fn quasar_dst_row(out: &mut Stream, section: &mut Option<DstId>, reg: DstId, at: u32, row_delta: u32) -> Result<u32, ttStatus> {
+fn quasar_dst_row(out: &mut Stream, section: &mut Option<DstId>, reg: DstId, at: u32) -> Result<u32, ttStatus> {
     quasar_section(out, section, reg)?;
-    Ok(at + row_delta)
+    Ok(at)
 }
 
 /// `SFPGT`/`SFPLE`'s value-writing form on Quasar, built from the flag form.
@@ -3885,7 +3881,7 @@ fn quasar_compare_value(out: &mut Stream, greater: bool, fp32: bool, mod1: u32, 
     Ok(())
 }
 
-fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Option<DstId>, out: &mut Stream) -> Result<(), ttStatus> {
+fn quasar_math_op(op: &Op, dst_is_16_bit: bool, section: &mut Option<DstId>, out: &mut Stream) -> Result<(), ttStatus> {
     match op.clone() {
         Op::SetDstTarget { reg } => {
             // The section mechanism: writes the Sec1 dest-target word, the
@@ -3900,7 +3896,7 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
                     .instr_mod0(lane_format(dtype))
                     .sfpu_addr_mode(QUASAR_SFPU_ADDR_MOD)
                     .done(0)
-                    .dest_reg_addr(at + row_delta)
+                    .dest_reg_addr(at)
                     .encode()
                     .map_err(quasar_unusable)?,
             );
@@ -3913,7 +3909,7 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
                     .instr_mod0(lane_format(dtype))
                     .sfpu_addr_mode(QUASAR_SFPU_ADDR_MOD)
                     .done(0)
-                    .dest_reg_addr(at + row_delta)
+                    .dest_reg_addr(at)
                     .encode()
                     .map_err(quasar_unusable)?,
             );
@@ -4093,7 +4089,7 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
         // rather than by the `at` the MIR carries.
         Op::Mvmul { reg, at, addr_mod, flip_a, flip_b, b_transpose: _, src_banks: _ } => {
             let clear = u32::from(flip_a) | (u32::from(flip_b) << 1);
-            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            let row = quasar_dst_row(out, section, reg, at)?;
             out.push(qencode::mvmul(clear, 0, addr_mod, row).map_err(quasar_unusable)?);
         }
         Op::Elw { op, bcast, addr_mod, clear, accum, reg, at, src_banks: _ } => {
@@ -4106,7 +4102,7 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
                 Bcast::Col => 1,
                 Bcast::Scalar => 3,
             };
-            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            let row = quasar_dst_row(out, section, reg, at)?;
             let encoded = match op {
                 ElwOp::Add => qencode::Elwadd::ZERO.clear_dvalid(clear).dest_accum_en(u32::from(accum)).instr_mod19(code).addr_mode(addr_mod).dst(row).encode(),
                 ElwOp::Sub => qencode::Elwsub::ZERO.clear_dvalid(clear).dest_accum_en(u32::from(accum)).instr_mod19(code).addr_mode(addr_mod).dst(row).encode(),
@@ -4116,7 +4112,7 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
         }
         Op::Gapool { flip_src_b, flip_src_a, addr_mod, reg, at, src_banks: _ } => {
             let clear = u32::from(flip_src_a) | (u32::from(flip_src_b) << 1);
-            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            let row = quasar_dst_row(out, section, reg, at)?;
             out.push(
                 qencode::Gapool::ZERO
                     .clear_dvalid(clear)
@@ -4138,11 +4134,11 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
                 return Err(quasar_shape("an arg-max pool"));
             }
             let clear = u32::from(flip_src_a) | (u32::from(flip_src_b) << 1);
-            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            let row = quasar_dst_row(out, section, reg, at)?;
             out.push(qencode::Gmpool::ZERO.clear_dvalid(clear).instr_mod19(1).pool_addr_mode(addr_mod).rsvd(0).dst(row).encode().map_err(quasar_unusable)?);
         }
         Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at } => {
-            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            let row = quasar_dst_row(out, section, reg, at)?;
             out.push(
                 qencode::Mova2D::ZERO
                     .dest_32b_lo(u32::from(use_dst32b_lo))
@@ -4155,7 +4151,7 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             );
         }
         Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, transpose, reg, at } => {
-            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            let row = quasar_dst_row(out, section, reg, at)?;
             out.push(
                 qencode::Movd2B::ZERO
                     .dest_32b_lo(u32::from(use_dst32b_lo))
@@ -4169,7 +4165,7 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             );
         }
         Op::Movb2d { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, reg, at } => {
-            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            let row = quasar_dst_row(out, section, reg, at)?;
             out.push(
                 qencode::Movb2D::ZERO
                     .dest_32b_lo(u32::from(use_dst32b_lo))

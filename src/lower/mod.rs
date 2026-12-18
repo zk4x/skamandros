@@ -667,16 +667,13 @@ impl Kernel {
     /// lowering passes run in order, only the kernel persists between them.
     pub fn lower_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
         self.target = target;
-        let (rewritten, strips) = match target {
+        let strips = match target {
             Target::Blackhole => match u32::try_from(crate::runtime::dram_channels().len()).ok().filter(|banks| *banks > 0) {
                 Some(banks) => strip_blocks(self, banks)?,
-                None => (None, Strips::default()),
+                None => Strips::default(),
             },
-            Target::Quasar => (None, Strips::default()),
+            Target::Quasar => Strips::default(),
         };
-        if let Some(rewritten) = rewritten {
-            *self = rewritten;
-        }
         let a = analyze(self, data_base, target)?;
         let vk = self.clone();
         install_metadata(self, &a.base);
@@ -1417,7 +1414,7 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
 /// index to the channel-major slot. The rewritten constants are new ops before
 /// the access; the program's own offset expressions (the `add %prev %one`
 /// chain) are left to the reader head.
-fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttStatus> {
+fn strip_blocks(k: &mut Kernel, banks: u32) -> Result<Strips, ttStatus> {
     let mut strips = Strips::default();
     let mut detected: Vec<Strip> = Vec::new();
     for (cb, op) in k.ops() {
@@ -1452,7 +1449,7 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
         detected.push(strip);
     }
     if detected.is_empty() {
-        return Ok((None, strips));
+        return Ok(strips);
     }
     // Every consumer page, from the original page numbers.
     let mut edits: Vec<(OpId, u32)> = Vec::new();
@@ -1476,10 +1473,9 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
             }
         }
     }
-    let mut rewritten = k.clone();
     for (at, slot) in edits {
-        let id = rewritten.insert_op_before(at, OpKind::Virtual, Op::const_op(DType::I32, slot));
-        match &mut rewritten.ops[at].op {
+        let id = k.insert_op_before(at, OpKind::Virtual, Op::const_op(DType::I32, slot));
+        match &mut k.ops[at].op {
             Op::Load { offset, .. } => *offset = id,
             Op::Store { offset, .. } => *offset = id,
             Op::Copy { src_offset, .. } => *src_offset = id,
@@ -1503,7 +1499,7 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
             strips.tails.insert(at);
         }
     }
-    Ok((Some(rewritten), strips))
+    Ok(strips)
 }
 
 impl Kernel {

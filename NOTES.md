@@ -15402,3 +15402,12 @@ sweeps and fpu broadcast zero-fill sweeps.
   `Span::x_mut`/`y_mut`, and the no-op `alloc::fuse_bodies` pass entry.
 - `loc src`: 31,286 -> 31,194 code lines. Full BH-sim e2e 145/0/49 in 13.53s;
   fmt/clippy clean.
+
+### strip_blocks in place; encode row_delta/begin_op cleanup (2026-12-18)
+
+- `strip_blocks` edits the kernel in place instead of cloning and replacing it;
+  `effects::Strip` is `Copy` for the layout. Removed the always-zero
+  `row_delta` threading from the math encoders and shared the per-op
+  target/listing/timeline preamble via `begin_op`.
+- Focused fused e2e 1.11s; fmt/clippy checked before commit with remaining
+  qwen4 edits excluded from staging.

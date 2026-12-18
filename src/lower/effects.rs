@@ -57,6 +57,7 @@ pub(super) struct Strips {
 }
 
 /// The head of one block: where the block starts and how far it runs.
+#[derive(Clone, Copy)]
 pub(super) struct Strip {
     pub(super) cb: OpId,
     pub(super) src: OpId,
