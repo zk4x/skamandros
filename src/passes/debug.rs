@@ -1,6 +1,5 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
-#![allow(clippy::possible_missing_else, clippy::collapsible_if)]
 
 //! Debug rendering: the machine kernel's MIR, and the words each role encodes
 //! to.
@@ -392,7 +391,6 @@ pub(crate) struct UnpackTrip {
 /// base write, in walk order. Each loop's body is walked three trips (a loop
 /// that states its count only that many), so a row's `trip` is the number the
 /// refusal's message names.
-#[rustfmt::skip]
 fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     use crate::kernel::{Core, Op};
     use std::collections::HashMap;
@@ -489,10 +487,39 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
             stack.push((i, 0, walk));
         }
         match *entries[i].1 {
-            Op::ThreadWord { addr, value } if addr == context_word => { sel = value & 1; sel_at = Some(i); }
-            Op::Wrcfg { cfg, .. } => { if let Some((unit, ctx)) = target(cfg) { last[unit] = Some((ctx, i)); } }
-            Op::Li { value, .. } => { if let Some(at) = u64::from(value).checked_sub(cfg_base) { if at % 4 == 0 { if let Ok(cfg) = u16::try_from(at / 4) { if let Some((unit, ctx)) = target(cfg) { last[unit] = Some((ctx, i)); } } } } }
-            Op::Unpacr { unit, .. } => { if let Some((ctx, wpos)) = last[unit as usize] { trips.push(UnpackTrip { trip: stack.last().map_or(0, |&(_, done, _)| done + 1), op: i, unit, write_context: ctx, selected: sel, write_op: wpos, sel_op: sel_at, }); } }
+            Op::ThreadWord { addr, value } if addr == context_word => {
+                sel = value & 1;
+                sel_at = Some(i);
+            }
+            Op::Wrcfg { cfg, .. } => {
+                if let Some((unit, ctx)) = target(cfg) {
+                    last[unit] = Some((ctx, i));
+                }
+            }
+            Op::Li { value, .. } => {
+                if let Some(at) = u64::from(value).checked_sub(cfg_base) {
+                    if at % 4 == 0 {
+                        if let Ok(cfg) = u16::try_from(at / 4) {
+                            if let Some((unit, ctx)) = target(cfg) {
+                                last[unit] = Some((ctx, i));
+                            }
+                        }
+                    }
+                }
+            }
+            Op::Unpacr { unit, .. } => {
+                if let Some((ctx, wpos)) = last[unit as usize] {
+                    trips.push(UnpackTrip {
+                        trip: stack.last().map_or(0, |&(_, done, _)| done + 1),
+                        op: i,
+                        unit,
+                        write_context: ctx,
+                        selected: sel,
+                        write_op: wpos,
+                        sel_op: sel_at,
+                    });
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -512,7 +539,6 @@ pub(crate) type McastPairing = (Vec<[usize; 8]>, Vec<Option<usize>>, Vec<Option<
 /// Receiver credits arrive by NoC atomic and are invisible here by
 /// construction.
 impl Kernel {
-    #[rustfmt::skip]
     pub(crate) fn mcast_walk(&self) -> McastPairing {
         use crate::kernel::{Core, IOp, Op, OpId};
         use std::collections::BTreeMap;
@@ -539,7 +565,10 @@ impl Kernel {
         let add_sym = |a: Option<Sym>, b: Option<Sym>| -> Option<Sym> {
             match (a, b) {
                 (Some(Sym::Abs(x)), Some(Sym::Abs(y))) => Some(Sym::Abs(x.wrapping_add(y))),
-                (Some(Sym::Sites), Some(Sym::Abs(v))) | (Some(Sym::Abs(v)), Some(Sym::Sites)) => { let v = v as i32; (v % stride == 0).then(|| Sym::Site((v / stride) as usize, 0)) }
+                (Some(Sym::Sites), Some(Sym::Abs(v))) | (Some(Sym::Abs(v)), Some(Sym::Sites)) => {
+                    let v = v as i32;
+                    (v % stride == 0).then(|| Sym::Site((v / stride) as usize, 0))
+                }
                 (Some(Sym::Site(i, k)), Some(Sym::Abs(v))) | (Some(Sym::Abs(v)), Some(Sym::Site(i, k))) => Some(Sym::Site(i, k + v as i32)),
                 _ => None,
             }
@@ -574,15 +603,32 @@ impl Kernel {
             let depth = loops.iter().filter(|l| l.0 == *core && l.1 <= i && i <= l.2).count();
             match *op {
                 Op::Li { reg, value } => regs[reg as usize] = Some(Sym::Abs(value)),
-                Op::LoadArg { reg, arg } => { regs[reg as usize] = (arg == crate::passes::mover::ARG_MCAST_SITES).then_some(Sym::Sites); }
+                Op::LoadArg { reg, arg } => {
+                    regs[reg as usize] = (arg == crate::passes::mover::ARG_MCAST_SITES).then_some(Sym::Sites);
+                }
+                Op::IArith { op: IOp::Add, d, a, b } => {
                     // `x0` is the constant zero: a copy through it keeps the value.
-                Op::IArith { op: IOp::Add, d, a, b } => { let va = if a == 0 { Some(Sym::Abs(0)) } else { regs.get(a as usize).copied().flatten() }; let vb = if b == 0 { Some(Sym::Abs(0)) } else { regs.get(b as usize).copied().flatten() }; let v = add_sym(va, vb); regs[d as usize] = v; }
+                    let va = if a == 0 { Some(Sym::Abs(0)) } else { regs.get(a as usize).copied().flatten() };
+                    let vb = if b == 0 { Some(Sym::Abs(0)) } else { regs.get(b as usize).copied().flatten() };
+                    let v = add_sym(va, vb);
+                    regs[d as usize] = v;
+                }
                 Op::L1PollNonZero { base, .. } | Op::L1PollBelow { base, .. } => {
                     if let Some((site, off)) = word_of(regs.get(base as usize).copied().flatten(), 0) {
                         if site < counts.len() {
                             match off {
-                                ARRIVE => { if arrive_depth[site].is_none() { arrive_depth[site] = Some(depth); } counts[site][0] += 1 }
-                                GOT => { if got_wait_depth[site].is_none() { got_wait_depth[site] = Some(depth); } counts[site][3] += 1 }
+                                ARRIVE => {
+                                    if arrive_depth[site].is_none() {
+                                        arrive_depth[site] = Some(depth);
+                                    }
+                                    counts[site][0] += 1
+                                }
+                                GOT => {
+                                    if got_wait_depth[site].is_none() {
+                                        got_wait_depth[site] = Some(depth);
+                                    }
+                                    counts[site][3] += 1
+                                }
                                 CREDIT => counts[site][6] += 1,
                                 _ => {}
                             }
@@ -595,15 +641,28 @@ impl Kernel {
                             match off {
                                 ARRIVE => counts[site][1] += 1,
                                 GOT => counts[site][2] += 1,
-                                DONE => { if done_depth[site].is_none() { done_depth[site] = Some(depth); } counts[site][4] += 1 }
+                                DONE => {
+                                    if done_depth[site].is_none() {
+                                        done_depth[site] = Some(depth);
+                                    }
+                                    counts[site][4] += 1
+                                }
                                 _ => {}
                             }
                         }
                     }
                 }
+                Op::Lw { reg, base, at } => {
                     // The scheduled form of `site_base`: the sites-arg word
                     // loaded off the args pointer.
-                Op::Lw { reg, base, at } => { if base == crate::riscv::reg::A0 && at == crate::passes::mover::ARG_MCAST_SITES { regs[reg as usize] = Some(Sym::Sites); } else if let Some((site, off)) = word_of(regs.get(base as usize).copied().flatten(), at) { if site < counts.len() && off == DONE { counts[site][5] += 1; } } }
+                    if base == crate::riscv::reg::A0 && at == crate::passes::mover::ARG_MCAST_SITES {
+                        regs[reg as usize] = Some(Sym::Sites);
+                    } else if let Some((site, off)) = word_of(regs.get(base as usize).copied().flatten(), at) {
+                        if site < counts.len() && off == DONE {
+                            counts[site][5] += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -971,7 +1030,6 @@ impl Shadow {
 
     /// Advance the shadow by one RISC-V word; returns an annotation when the
     /// word writes Config, a semaphore access word, or the MOP template window.
-    #[rustfmt::skip]
     fn riscv_word(&mut self, word: u32, at: usize) -> String {
         let opcode = word & 0x7f;
         let rd = ((word >> 7) & 31) as usize;
@@ -990,7 +1048,10 @@ impl Shadow {
         }
         let known = |regs: &[Option<i64>; 32], r: usize| regs[r];
         match opcode {
-            0x37 => { self.gpr[rd] = Some(i64::from((word & 0xffff_f000) as i32)); String::new() }
+            0x37 => {
+                self.gpr[rd] = Some(i64::from((word & 0xffff_f000) as i32));
+                String::new()
+            }
             0x13 => {
                 let a = known(&self.gpr, rs1);
                 self.gpr[rd] = match (funct3, a) {
@@ -999,7 +1060,13 @@ impl Shadow {
                     (6, Some(v)) => Some(v | i_imm),
                     (7, Some(v)) => Some(v & i_imm),
                     (1, Some(v)) => Some(v.wrapping_shl((word >> 20) & 31)),
-                    (5, Some(v)) => { if funct7 == 0x20 { Some(v.wrapping_shr((word >> 20) & 31)) } else { Some(((v as u64) >> ((word >> 20) & 31)) as i64) } }
+                    (5, Some(v)) => {
+                        if funct7 == 0x20 {
+                            Some(v.wrapping_shr((word >> 20) & 31))
+                        } else {
+                            Some(((v as u64) >> ((word >> 20) & 31)) as i64)
+                        }
+                    }
                     _ => None,
                 };
                 if rd == 0 {
@@ -1025,7 +1092,10 @@ impl Shadow {
                 }
                 String::new()
             }
-            0x03 => { self.gpr[rd] = None; String::new() }
+            0x03 => {
+                self.gpr[rd] = None;
+                String::new()
+            }
             0x23 => {
                 let Some(base) = known(&self.gpr, rs1) else {
                     return String::new();
@@ -1055,13 +1125,15 @@ impl Shadow {
                 }
                 String::new()
             }
-            0x67 | 0x6f => { self.gpr[rd] = None; String::new() }
+            0x67 | 0x6f => {
+                self.gpr[rd] = None;
+                String::new()
+            }
             _ => String::new(),
         }
     }
 
     /// Annotate one Tensix instruction from the shadow state, then advance it.
-    #[rustfmt::skip]
     fn tensix(&mut self, instruction: &tt_isa::isa::Instruction, at: usize) -> String {
         let word = instruction.word();
         let name = instruction.def().mnemonic();
@@ -1072,16 +1144,32 @@ impl Shadow {
             // audit sees its record-time slot state, but do not advance
             // bank/cfg state or trip cfg audits for them.
             match name {
-                "SETC16" => { self.thr.insert(tensix_field(instruction, "CfgIndex"), tensix_field(instruction, "NewValue") as u16); }
-                "ZEROACC" => { self.apply_zeroacc(tensix_field(instruction, "Mode"), tensix_field(instruction, "UseDst32b"), tensix_field(instruction, "Imm10"), at); }
-                "MVMUL" => { let am = tensix_field(instruction, "AddrMod"); let carried = self.thr.get(&1).copied(); self.rec_mvmuls.entry(self.rec_idx).or_default().push((carried, am)); let note = self.audit_mvmul_dst(at); return format!("(recorded) {note}"); }
+                "SETC16" => {
+                    self.thr.insert(tensix_field(instruction, "CfgIndex"), tensix_field(instruction, "NewValue") as u16);
+                }
+                "ZEROACC" => {
+                    self.apply_zeroacc(tensix_field(instruction, "Mode"), tensix_field(instruction, "UseDst32b"), tensix_field(instruction, "Imm10"), at);
+                }
+                "MVMUL" => {
+                    let am = tensix_field(instruction, "AddrMod");
+                    let carried = self.thr.get(&1).copied();
+                    self.rec_mvmuls.entry(self.rec_idx).or_default().push((carried, am));
+                    let note = self.audit_mvmul_dst(at);
+                    return format!("(recorded) {note}");
+                }
                 _ => {}
             }
             return "(recorded)".into();
         }
         let f = |n: &str| tensix_field(instruction, n);
         match name {
-            "SETDMAREG" => { let half = f("ResultHalfReg") as usize; if half < 64 { self.dma_half[half] = Some(f("NewValue") as u16); } String::new() }
+            "SETDMAREG" => {
+                let half = f("ResultHalfReg") as usize;
+                if half < 64 {
+                    self.dma_half[half] = Some(f("NewValue") as u16);
+                }
+                String::new()
+            }
             "WRCFG" => {
                 let idx = f("CfgIndex");
                 let gpr = f("InputReg") as usize;
@@ -1095,7 +1183,9 @@ impl Shadow {
                     self.cfg.insert(idx, v);
                 }
                 match idx {
-                    76..=77 | 92..=93 | 124..=125 | 140..=141 | 64..=67 | 112..=115 => { format!("{}={}", cfg_name(idx), value.map_or("?".into(), |v| format!("{v:#x}"))) }
+                    76..=77 | 92..=93 | 124..=125 | 140..=141 | 64..=67 | 112..=115 => {
+                        format!("{}={}", cfg_name(idx), value.map_or("?".into(), |v| format!("{v:#x}")))
+                    }
                     _ => String::new(),
                 }
             }
@@ -1109,8 +1199,29 @@ impl Shadow {
                     2 => format!("DISABLE_IMPLIED_A={value}"),
                     3 => format!("DISABLE_IMPLIED_B={value}"),
                     5 => format!("SRCA_SET={value:#x}"),
-                    12..=19 => { let s = addr - 12; format!( "ADDRMOD_AB_SEC{s} ai={} ac={} acr={} bi={} bc={} bcr={}", value & 0x3f, value >> 7 & 1, value >> 6 & 1, value >> 8 & 0x3f, value >> 15 & 1, value >> 14 & 1 ) }
-                    28..=35 => { let s = addr - 28; format!( "ADDRMOD_DST_SEC{s} di={} dclr={} dcr={} fid_i={} fid_c={}", value & 0x3ff, value >> 11 & 1, value >> 10 & 1, value >> 13 & 3, value >> 15 & 1 ) }
+                    12..=19 => {
+                        let s = addr - 12;
+                        format!(
+                            "ADDRMOD_AB_SEC{s} ai={} ac={} acr={} bi={} bc={} bcr={}",
+                            value & 0x3f,
+                            value >> 7 & 1,
+                            value >> 6 & 1,
+                            value >> 8 & 0x3f,
+                            value >> 15 & 1,
+                            value >> 14 & 1
+                        )
+                    }
+                    28..=35 => {
+                        let s = addr - 28;
+                        format!(
+                            "ADDRMOD_DST_SEC{s} di={} dclr={} dcr={} fid_i={} fid_c={}",
+                            value & 0x3ff,
+                            value >> 11 & 1,
+                            value >> 10 & 1,
+                            value >> 13 & 3,
+                            value >> 15 & 1
+                        )
+                    }
                     _ => String::new(),
                 }
             }
@@ -1135,7 +1246,17 @@ impl Shadow {
                 // the persistent-config class that took hours per sighting.
                 let wrote = match self.cfg_at.get(&base_idx) {
                     Some(&w) => format!(" base@#{w} age{}", at - w),
-                    None => { self.finding( format!("cfg{base_idx}"), format!( "AUDIT #{at}: UNPACR{} reads cfg{base_idx} ({}) never written in this program — stale silicon state", unit, cfg_name(base_idx) ), ); " base NEVER-WRITTEN".into() }
+                    None => {
+                        self.finding(
+                            format!("cfg{base_idx}"),
+                            format!(
+                                "AUDIT #{at}: UNPACR{} reads cfg{base_idx} ({}) never written in this program — stale silicon state",
+                                unit,
+                                cfg_name(base_idx)
+                            ),
+                        );
+                        " base NEVER-WRITTEN".into()
+                    }
                 };
                 let note = format!("unp{unit}->{dst} bank{bank} ctx{ctx} base={byte} (cfg{base_idx}={}){wrote} dvalid++", self.cfg_word(base_idx));
                 if unit < 2 {
@@ -1144,7 +1265,18 @@ impl Shadow {
                 let _ = word;
                 note
             }
-            "MOP" => { let tmpl = f("Template"); let count = f("Count1"); let mask = f("MaskLo") | (f("MaskHi") << 16); if tmpl == 0 { format!("expand {} iters mask={mask:#x} (bit=ctx1 half)", count + 1) } else { let inner = self.mop_tmpl[1].map_or("?".into(), |v| v.to_string()); let outer = self.mop_tmpl[0].map_or("?".into(), |v| v.to_string()); format!("expand outer={outer} inner={inner} replay") } }
+            "MOP" => {
+                let tmpl = f("Template");
+                let count = f("Count1");
+                let mask = f("MaskLo") | (f("MaskHi") << 16);
+                if tmpl == 0 {
+                    format!("expand {} iters mask={mask:#x} (bit=ctx1 half)", count + 1)
+                } else {
+                    let inner = self.mop_tmpl[1].map_or("?".into(), |v| v.to_string());
+                    let outer = self.mop_tmpl[0].map_or("?".into(), |v| v.to_string());
+                    format!("expand outer={outer} inner={inner} replay")
+                }
+            }
             "MVMUL" => {
                 let am = f("AddrMod") as usize;
                 self.audit_addrmod(am as u32, at, "MVMUL");
@@ -1183,7 +1315,18 @@ impl Shadow {
                 let slot_note = self.audit_mvmul_dst(at);
                 format!("{note} {slot_note}")
             }
-            "SETRWC" => { let fa = f("FlipSrcA"); let fb = f("FlipSrcB"); let note = format!("rwc reset A={} B={} D={} fid={} flipA={fa} flipB={fb}", f("SrcAVal"), f("SrcBVal"), f("DstVal"), f("Fidelity")); if fa != 0 { self.mat_bank[0] ^= 1; } if fb != 0 { self.mat_bank[1] ^= 1; } note }
+            "SETRWC" => {
+                let fa = f("FlipSrcA");
+                let fb = f("FlipSrcB");
+                let note = format!("rwc reset A={} B={} D={} fid={} flipA={fa} flipB={fb}", f("SrcAVal"), f("SrcBVal"), f("DstVal"), f("Fidelity"));
+                if fa != 0 {
+                    self.mat_bank[0] ^= 1;
+                }
+                if fb != 0 {
+                    self.mat_bank[1] ^= 1;
+                }
+                note
+            }
             "REPLAY" => {
                 let (idx, count, exec, load) = (f("Index"), f("Count"), f("Exec"), f("Load"));
                 if load != 0 {
@@ -1204,11 +1347,49 @@ impl Shadow {
                     format!("run replay[{idx}..{}] x1", idx + count)
                 }
             }
-            "SEMGET" | "SEMPOST" => { let mask = f("SemaphoreMask"); let mut notes = Vec::new(); for sem in 0..8 { if mask & (1 << sem) != 0 { let d = if name == "SEMPOST" { 1 } else { -1 }; *self.sem_delta.entry(sem).or_insert(0) += d; notes.push(format!("sem{} {:+}", sem, self.sem_delta[&sem])); } } notes.join(" ") }
-            "SEMWAIT" => { let mask = f("SemaphoreMask"); let sems: Vec<String> = (0..8).filter(|s| mask & (1 << s) != 0).map(|s| format!("sem{s}")).collect(); format!("wait {}", sems.join(",")) }
+            "SEMGET" | "SEMPOST" => {
+                let mask = f("SemaphoreMask");
+                let mut notes = Vec::new();
+                for sem in 0..8 {
+                    if mask & (1 << sem) != 0 {
+                        let d = if name == "SEMPOST" { 1 } else { -1 };
+                        *self.sem_delta.entry(sem).or_insert(0) += d;
+                        notes.push(format!("sem{} {:+}", sem, self.sem_delta[&sem]));
+                    }
+                }
+                notes.join(" ")
+            }
+            "SEMWAIT" => {
+                let mask = f("SemaphoreMask");
+                let sems: Vec<String> = (0..8).filter(|s| mask & (1 << s) != 0).map(|s| format!("sem{s}")).collect();
+                format!("wait {}", sems.join(","))
+            }
             "STALLWAIT" => stallwait_names(f("BlockMask"), f("ConditionMask")),
-            "RDCFG" => { let idx = f("CfgIndex"); let reg = f("ResultReg") as usize; let value = self.cfg.get(&idx).copied(); if reg < 64 { self.dma_half[reg] = value.map(|v| v as u16); if reg + 1 < 64 { self.dma_half[reg + 1] = value.map(|v| (v >> 16) as u16); } } format!("gpr{reg} <- {}={}", cfg_name(idx), value.map_or("?".into(), |v| format!("{v:#x}"))) }
-            "ADDDMAREG" => { let (d, a, b) = (f("ResultReg") as usize, f("LeftReg") as usize, f("RightReg") as usize); let va = self.dma_half.get(a).copied().flatten().map(u32::from); let vb = self.dma_half.get(b).copied().flatten().map(u32::from); let sum = match (va, vb) { (Some(x), Some(y)) => Some(x.wrapping_add(y)), _ => None, }; if d < 64 { self.dma_half[d] = sum.map(|v| v as u16); } format!("gpr{d} = gpr{a} + gpr{b}{}", sum.map_or(" ?".into(), |v| format!(" = {v:#x}"))) }
+            "RDCFG" => {
+                let idx = f("CfgIndex");
+                let reg = f("ResultReg") as usize;
+                let value = self.cfg.get(&idx).copied();
+                if reg < 64 {
+                    self.dma_half[reg] = value.map(|v| v as u16);
+                    if reg + 1 < 64 {
+                        self.dma_half[reg + 1] = value.map(|v| (v >> 16) as u16);
+                    }
+                }
+                format!("gpr{reg} <- {}={}", cfg_name(idx), value.map_or("?".into(), |v| format!("{v:#x}")))
+            }
+            "ADDDMAREG" => {
+                let (d, a, b) = (f("ResultReg") as usize, f("LeftReg") as usize, f("RightReg") as usize);
+                let va = self.dma_half.get(a).copied().flatten().map(u32::from);
+                let vb = self.dma_half.get(b).copied().flatten().map(u32::from);
+                let sum = match (va, vb) {
+                    (Some(x), Some(y)) => Some(x.wrapping_add(y)),
+                    _ => None,
+                };
+                if d < 64 {
+                    self.dma_half[d] = sum.map(|v| v as u16);
+                }
+                format!("gpr{d} = gpr{a} + gpr{b}{}", sum.map_or(" ?".into(), |v| format!(" = {v:#x}")))
+            }
             "SETADCXX" | "SETADCZW" | "SETADCXY" | "SETADC" => "adc counters".into(),
             "ZEROACC" => {
                 self.audit_cfg(220, at, "ZEROACC");
@@ -1232,12 +1413,34 @@ impl Shadow {
                 self.apply_zeroacc(f("Mode"), f("UseDst32b"), f("Imm10"), at);
                 format!("zero Dst slots cleared (mode {} use32b={} imm10={})", f("Mode"), f("UseDst32b"), f("Imm10"))
             }
-            "SFPLOADI" => { let vd = (f("VD") as usize).min(31); self.lane_zero[vd] = f("Imm16") == 0; String::new() }
+            "SFPLOADI" => {
+                let vd = (f("VD") as usize).min(31);
+                self.lane_zero[vd] = f("Imm16") == 0;
+                String::new()
+            }
+            "SFPSTORE" => {
+                self.audit_addrmod(f("AddrMod"), at, "SFPSTORE");
+                let vd = (f("VD") as usize).min(31);
+                if self.lane_zero[vd] {
                     // The acc-fill sweep: a zero lane constant stored over a
                     // whole slot clears it, exactly as ZEROACC would.
-            "SFPSTORE" => { self.audit_addrmod(f("AddrMod"), at, "SFPSTORE"); let vd = (f("VD") as usize).min(31); if self.lane_zero[vd] { let slot = (f("Imm10") / 64) as usize; if slot < 16 { self.dst_zeroed[slot] = true; self.dst_zeroed_at[slot] = Some(at); return format!("zero-fill sweep clears slot {slot}"); } } String::new() }
-            "SFPLOAD" => { self.audit_addrmod(f("AddrMod"), at, "SFPLOAD"); String::new() }
-            _ if name.starts_with("ELW") && instruction.def().fields().iter().any(|fld| fld.name() == "AddrMod") => { self.audit_addrmod(f("AddrMod"), at, name); String::new() }
+                    let slot = (f("Imm10") / 64) as usize;
+                    if slot < 16 {
+                        self.dst_zeroed[slot] = true;
+                        self.dst_zeroed_at[slot] = Some(at);
+                        return format!("zero-fill sweep clears slot {slot}");
+                    }
+                }
+                String::new()
+            }
+            "SFPLOAD" => {
+                self.audit_addrmod(f("AddrMod"), at, "SFPLOAD");
+                String::new()
+            }
+            _ if name.starts_with("ELW") && instruction.def().fields().iter().any(|fld| fld.name() == "AddrMod") => {
+                self.audit_addrmod(f("AddrMod"), at, name);
+                String::new()
+            }
             "ZEROSRC" => "zero Src banks".into(),
             _ => String::new(),
         }
@@ -1247,7 +1450,6 @@ impl Shadow {
 impl fmt::Display for Stream {
     /// One line per word: the Tensix instructions and the RISC-V around them,
     /// in the order the core executes them.
-    #[rustfmt::skip]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.elems.is_empty() {
             return Ok(());
@@ -1264,8 +1466,17 @@ impl fmt::Display for Stream {
                 Elem::Riscv(word) => shadow.riscv_word(*word, at),
             };
             match elem {
-                Elem::Tensix(instruction) => { let def = instruction.def(); write!(f, "ttinsn {:<16}", def.mnemonic())?; for field in def.fields() { write!(f, " {}={}", field.name(), field.extract(instruction.word()))?; } write!(f, "  ; {:#010x}", instruction.word())?; }
-                Elem::Riscv(word) => { write!(f, "{}", riscv(*word, at))?; }
+                Elem::Tensix(instruction) => {
+                    let def = instruction.def();
+                    write!(f, "ttinsn {:<16}", def.mnemonic())?;
+                    for field in def.fields() {
+                        write!(f, " {}={}", field.name(), field.extract(instruction.word()))?;
+                    }
+                    write!(f, "  ; {:#010x}", instruction.word())?;
+                }
+                Elem::Riscv(word) => {
+                    write!(f, "{}", riscv(*word, at))?;
+                }
             }
             if let Some(op) = source {
                 write!(f, "  ; #{op}")?;
@@ -1316,7 +1527,6 @@ fn sext(value: u32, bits: u32) -> i32 {
 /// One RISC-V word of a role program, at word index `at` (a branch target is
 /// printed as the index it lands on, which is what the listing's first column
 /// is).
-#[rustfmt::skip]
 pub fn riscv(word: u32, at: usize) -> String {
     let opcode = word & 0x7f;
     let rd = (word >> 7) & 31;
@@ -1334,18 +1544,53 @@ pub fn riscv(word: u32, at: usize) -> String {
         0x17 => format!("auipc  {}, {:#x}", reg(rd), word >> 12),
         0x6f => format!("jal    {}, {}", reg(rd), target(j_imm)),
         0x67 => format!("jalr   {}, {i_imm}({})", reg(rd), reg(rs1)),
-        0x63 => { let name = match funct3 { 0 => "beq", 1 => "bne", 4 => "blt", 5 => "bge", 6 => "bltu", 7 => "bgeu", _ => return format!(".word  {word:#010x}"), }; format!("{name:<6} {}, {}, {target}", reg(rs1), reg(rs2), target = target(b_imm)) }
-        0x03 => { let name = match funct3 { 0 => "lb", 1 => "lh", 2 => "lw", 4 => "lbu", 5 => "lhu", _ => return format!(".word  {word:#010x}"), }; format!("{name:<6} {}, {i_imm}({})", reg(rd), reg(rs1)) }
-        0x23 => { let name = match funct3 { 0 => "sb", 1 => "sh", 2 => "sw", _ => return format!(".word  {word:#010x}"), }; format!("{name:<6} {}, {s_imm}({})", reg(rs2), reg(rs1)) }
+        0x63 => {
+            let name = match funct3 {
+                0 => "beq",
+                1 => "bne",
+                4 => "blt",
+                5 => "bge",
+                6 => "bltu",
+                7 => "bgeu",
+                _ => return format!(".word  {word:#010x}"),
+            };
+            format!("{name:<6} {}, {}, {target}", reg(rs1), reg(rs2), target = target(b_imm))
+        }
+        0x03 => {
+            let name = match funct3 {
+                0 => "lb",
+                1 => "lh",
+                2 => "lw",
+                4 => "lbu",
+                5 => "lhu",
+                _ => return format!(".word  {word:#010x}"),
+            };
+            format!("{name:<6} {}, {i_imm}({})", reg(rd), reg(rs1))
+        }
+        0x23 => {
+            let name = match funct3 {
+                0 => "sb",
+                1 => "sh",
+                2 => "sw",
+                _ => return format!(".word  {word:#010x}"),
+            };
+            format!("{name:<6} {}, {s_imm}({})", reg(rs2), reg(rs1))
+        }
         0x13 => {
             let mut out = String::new();
             let name = match funct3 {
                 0 => "addi",
-                1 => { out = format!("slli   {}, {}, {rs2}", reg(rd), reg(rs1)); "" }
+                1 => {
+                    out = format!("slli   {}, {}, {rs2}", reg(rd), reg(rs1));
+                    ""
+                }
                 2 => "slti",
                 3 => "sltiu",
                 4 => "xori",
-                5 => { out = format!("{} {}, {}, {rs2}", if funct7 == 0x20 { "srai" } else { "srli" }, reg(rd), reg(rs1)); "" }
+                5 => {
+                    out = format!("{} {}, {}, {rs2}", if funct7 == 0x20 { "srai" } else { "srli" }, reg(rd), reg(rs1));
+                    ""
+                }
                 6 => "ori",
                 7 => "andi",
                 _ => return format!(".word  {word:#010x}"),
@@ -1385,8 +1630,30 @@ pub fn riscv(word: u32, at: usize) -> String {
         // bits carry the register or function, bit 6 the buffer). Without
         // these arms a Quasar mover listing is raw hex at exactly the
         // instructions a wrong-address bug lives in.
-        0x0b => { let buf = (funct7 >> 6) & 1; let code = funct7 & 0x3f; match funct3 { 2 => format!("cmdbuf_wr_reg {buf}, {code}, {}", reg(rs1)), 4 => format!("cmdbuf_rd_reg {buf}, {code}, {}", reg(rd)), 6 => format!("cmdbuf_status {buf}, {code}, {}, {}", reg(rd), reg(rs1)), _ if code == 0x3f => format!("cmdbuf_issue {buf}"), _ if code == 0x3b => format!("cmdbuf_reset {buf}"), _ => format!(".word  {word:#010x}"), } }
-        0x2b => { let code = funct7 & 0x3f; match funct3 { 2 => format!("scmdbuf_wr_reg {code}, {}", reg(rs1)), 4 => format!("scmdbuf_rd_reg {code}, {}", reg(rd)), 6 if code == 0x3c => format!("scmdbuf_tr_ack {}", reg(rd)), 6 if code == 0x3d => format!("scmdbuf_wr_sent {}", reg(rd)), _ if code == 0x3f => "scmdbuf_issue".to_string(), _ if code == 0x3b => "scmdbuf_reset".to_string(), _ => format!(".word  {word:#010x}"), } }
+        0x0b => {
+            let buf = (funct7 >> 6) & 1;
+            let code = funct7 & 0x3f;
+            match funct3 {
+                2 => format!("cmdbuf_wr_reg {buf}, {code}, {}", reg(rs1)),
+                4 => format!("cmdbuf_rd_reg {buf}, {code}, {}", reg(rd)),
+                6 => format!("cmdbuf_status {buf}, {code}, {}, {}", reg(rd), reg(rs1)),
+                _ if code == 0x3f => format!("cmdbuf_issue {buf}"),
+                _ if code == 0x3b => format!("cmdbuf_reset {buf}"),
+                _ => format!(".word  {word:#010x}"),
+            }
+        }
+        0x2b => {
+            let code = funct7 & 0x3f;
+            match funct3 {
+                2 => format!("scmdbuf_wr_reg {code}, {}", reg(rs1)),
+                4 => format!("scmdbuf_rd_reg {code}, {}", reg(rd)),
+                6 if code == 0x3c => format!("scmdbuf_tr_ack {}", reg(rd)),
+                6 if code == 0x3d => format!("scmdbuf_wr_sent {}", reg(rd)),
+                _ if code == 0x3f => "scmdbuf_issue".to_string(),
+                _ if code == 0x3b => "scmdbuf_reset".to_string(),
+                _ => format!(".word  {word:#010x}"),
+            }
+        }
         0x0f => "fence".to_string(),
         0x73 => match (funct3, word >> 20) {
             (0, 0) => "ecall".to_string(),

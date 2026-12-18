@@ -254,7 +254,6 @@ pub(super) struct Plan {
 /// arguments, grid coordinates, integer and comparison arithmetic over them,
 /// bool/i32 casts and selects). Anything else keeps the old refusal, which
 /// names the missing lowering instead of staging half a value.
-#[rustfmt::skip]
 fn scalar_stagable(k: &Kernel, value: crate::kernel::OpId) -> bool {
     if k.shape(value) != RegShape::Scalar {
         return false;
@@ -264,7 +263,10 @@ fn scalar_stagable(k: &Kernel, value: crate::kernel::OpId) -> bool {
         // The induction; the bound never evaluates.
         Op::VirtLoop { .. } => true,
         Op::Binary { op, a, b } => (op.returns_bool() || int_op(op).is_some()) && scalar_stagable(k, a) && scalar_stagable(k, b),
-        Op::Cast { src, dtype } => { matches!((k.dtype(src), dtype), (DType::Bool, DType::Bool) | (DType::Bool, DType::I32) | (DType::I32, DType::Bool) | (DType::I32, DType::I32)) && scalar_stagable(k, src) }
+        Op::Cast { src, dtype } => {
+            matches!((k.dtype(src), dtype), (DType::Bool, DType::Bool) | (DType::Bool, DType::I32) | (DType::I32, DType::Bool) | (DType::I32, DType::I32))
+                && scalar_stagable(k, src)
+        }
         Op::Select { cond, if_true, if_false } => scalar_stagable(k, cond) && scalar_stagable(k, if_true) && scalar_stagable(k, if_false),
         // A page-read f32 scalar (`load 1,1` of a reader-published row, the
         // packed fp8 gather's scale lane): the lane path reads it like a
@@ -284,7 +286,6 @@ fn scalar_stagable(k: &Kernel, value: crate::kernel::OpId) -> bool {
 ///
 /// Nothing here is limited by the hardware: the point of lowering with no reuse
 /// is that a missing register is a `plan`-time error, not a silent overlay.
-#[rustfmt::skip]
 fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus> {
     use crate::kernel::{Cb, Dst};
     let mut m = Kernel::default();
@@ -367,7 +368,9 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
     for (at, op) in k.ops() {
         match *op {
             Op::VirtLoop { .. } => loop_stack.push(at),
-            Op::VirtEndLoop => { loop_stack.pop(); }
+            Op::VirtEndLoop => {
+                loop_stack.pop();
+            }
             _ => {}
         }
         if staged_scalars.contains(&at) {
@@ -451,7 +454,11 @@ fn prepare(k: &Kernel, data_base: u32) -> Result<(Plan, Kernel, Alloc), ttStatus
         if matches!(*op, Op::FillCb { .. }) {
             let reg = match fill_reg {
                 Some(reg) => reg,
-                None => { let reg = m.dsts.push(Dst { dtype, shape: [32, 32], section: 0 }); fill_reg = Some(reg); reg }
+                None => {
+                    let reg = m.dsts.push(Dst { dtype, shape: [32, 32], section: 0 });
+                    fill_reg = Some(reg);
+                    reg
+                }
             };
             place.insert(id, reg);
             while usize::from(m.lregs.len()) < usize::from(crate::passes::alloc::LREGS) {
@@ -628,7 +635,6 @@ fn page_operands(k: &Kernel, op: &Op) -> Vec<OpId> {
 }
 
 /// The value a bitcast chain ends at: a bitcast has no home of its own.
-#[rustfmt::skip]
 fn owner(k: &Kernel, value: OpId) -> OpId {
     let mut at = value;
     loop {
@@ -637,12 +643,20 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
             // `cast x to tf32` and `cast tf32 to f32` are type-level: the
             // value stays in the source's register, so its consumers own the
             // same `DstId` region.
-            Op::Cast { src, dtype } if crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype) => { at = src; }
+            Op::Cast { src, dtype } if crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype) => {
+                at = src;
+            }
             // An elementwise `max`/`min` against an accumulator writes back
             // into it: tt-metal's `binary_max_tile` overwrites `reduce_dst_idx`
             // (`compute_common.hpp:255-303`), so the value's home is the
             // accumulator's `DstId` tile.
-            Op::Binary { op: BOp::Max | BOp::Min, a, b } if k.is_acc(a) || k.is_acc(b) => { let acc = if k.is_acc(a) { a } else { b }; if acc == at { return at; } at = acc; }
+            Op::Binary { op: BOp::Max | BOp::Min, a, b } if k.is_acc(a) || k.is_acc(b) => {
+                let acc = if k.is_acc(a) { a } else { b };
+                if acc == at {
+                    return at;
+                }
+                at = acc;
+            }
             _ => return at,
         }
     }
@@ -651,7 +665,6 @@ fn owner(k: &Kernel, value: OpId) -> OpId {
 impl Kernel {
     /// Lower for `target` over an arena starting at `data_base`: the staged
     /// lowering passes run in order, only the kernel persists between them.
-    #[rustfmt::skip]
     pub fn lower_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
         self.target = target;
         let (rewritten, strips) = match target {
@@ -685,8 +698,16 @@ impl Kernel {
             let next = self.ops[cur].next;
             let op = self.at(cur).clone();
             match op {
-                Op::EndReader => { mover = None; cur = next; continue; }
-                Op::EndCompute => { mover = Some(Core::Writer); cur = next; continue; }
+                Op::EndReader => {
+                    mover = None;
+                    cur = next;
+                    continue;
+                }
+                Op::EndCompute => {
+                    mover = Some(Core::Writer);
+                    cur = next;
+                    continue;
+                }
                 _ => {}
             }
             let saved_tail = self.tail;
@@ -789,7 +810,6 @@ pub(super) struct Analysis {
     pub(super) later_writes: BTreeSet<(CbId, u32)>,
 }
 
-#[rustfmt::skip]
 pub(super) fn analyze(k: &Kernel, data_base: u32, target: Target) -> Result<Analysis, ttStatus> {
     let (plan, mut base, alloc) = prepare(k, data_base)?;
     base.target = target;
@@ -841,11 +861,21 @@ pub(super) fn analyze(k: &Kernel, data_base: u32, target: Target) -> Result<Anal
                 }
             }
             match *op {
-                Op::Matmul { a, b, .. } if v == a || v == b => { matmul_use.insert(home); }
-                Op::Sum { x, s, .. } if v == x || v == s => { matmul_use.insert(home); }
-                Op::Max { x, s, .. } if v == x || v == s => { matmul_use.insert(home); }
-                Op::Transpose { src } if v == src => { matmul_use.insert(home); }
-                _ => { non_matmul_use.insert(home); }
+                Op::Matmul { a, b, .. } if v == a || v == b => {
+                    matmul_use.insert(home);
+                }
+                Op::Sum { x, s, .. } if v == x || v == s => {
+                    matmul_use.insert(home);
+                }
+                Op::Max { x, s, .. } if v == x || v == s => {
+                    matmul_use.insert(home);
+                }
+                Op::Transpose { src } if v == src => {
+                    matmul_use.insert(home);
+                }
+                _ => {
+                    non_matmul_use.insert(home);
+                }
             }
             let _ = at;
         }
@@ -872,8 +902,25 @@ pub(super) fn analyze(k: &Kernel, data_base: u32, target: Target) -> Result<Anal
         while !cur.is_null() {
             let op = k.at(cur);
             match *op {
-                Op::Push { cb, .. } => { if let Some(cb) = plan.cb.get(&cb) { since_push.remove(cb); } }
-                Op::Copy { dst, dst_offset, .. } => { if let (Op::CbId { dtype, page, .. }, Some(cb)) = (k.at(dst), plan.cb.get(&dst)) { let (_, _, page_bytes) = crate::dtype::unit_of(*page, *dtype)?; let offset = k.const_i32(dst_offset).unwrap_or(0); let page = if offset > 0 { u32::try_from(offset).ok().and_then(|n| n.checked_mul(page_bytes)).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)? } else { 0 }; if !since_push.entry(*cb).or_default().insert(page) { later_writes.insert((*cb, page)); } } }
+                Op::Push { cb, .. } => {
+                    if let Some(cb) = plan.cb.get(&cb) {
+                        since_push.remove(cb);
+                    }
+                }
+                Op::Copy { dst, dst_offset, .. } => {
+                    if let (Op::CbId { dtype, page, .. }, Some(cb)) = (k.at(dst), plan.cb.get(&dst)) {
+                        let (_, _, page_bytes) = crate::dtype::unit_of(*page, *dtype)?;
+                        let offset = k.const_i32(dst_offset).unwrap_or(0);
+                        let page = if offset > 0 {
+                            u32::try_from(offset).ok().and_then(|n| n.checked_mul(page_bytes)).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
+                        } else {
+                            0
+                        };
+                        if !since_push.entry(*cb).or_default().insert(page) {
+                            later_writes.insert((*cb, page));
+                        }
+                    }
+                }
                 _ => {}
             }
             cur = k.ops[cur].prev;
@@ -951,7 +998,6 @@ impl Kernel {
     }
 }
 
-#[rustfmt::skip]
 pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
     /// An interval, and whether it is the expression's exact reachable set.
     ///
@@ -1002,7 +1048,6 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
             self.bounds_at(value, 0)
         }
 
-        #[rustfmt::skip]
         fn bounds_at(&self, value: OpId, depth: usize) -> Option<Iv> {
             if depth > 256 {
                 // A bound analysis that recurses for ever is a defect, not a
@@ -1032,14 +1077,16 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
                     (BOp::Cmpgt, true) => out.hi = out.hi.min(other.hi - 1),
                     (BOp::Cmpge, false) => out.lo = out.lo.max(other.lo),
                     (BOp::Cmpge, true) => out.hi = out.hi.min(other.hi),
-                    (BOp::Eq, _) => { out.lo = out.lo.max(other.lo); out.hi = out.hi.min(other.hi); }
+                    (BOp::Eq, _) => {
+                        out.lo = out.lo.max(other.lo);
+                        out.hi = out.hi.min(other.hi);
+                    }
                     _ => {}
                 }
             }
             Some(out)
         }
 
-        #[rustfmt::skip]
         fn raw(&self, value: OpId, depth: usize) -> Option<Iv> {
             match *self.k.at(value) {
                 Op::Const { dtype: DType::I32, bits } => Some(Iv::point(i64::from(bits as i32))),
@@ -1049,9 +1096,15 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
                 // library emits: a page base of the form `%site * pages` is
                 // bounded, not unknown. Without this a band program's every
                 // page index was left unverified and counted.
-                Op::GridCoord { axis } => { let (gx, gy) = self.grid?; let extent = if axis == 0 { gx } else { gy }; Some(Iv { lo: 0, hi: extent - 1, exact: true }) }
+                Op::GridCoord { axis } => {
+                    let (gx, gy) = self.grid?;
+                    let extent = if axis == 0 { gx } else { gy };
+                    Some(Iv { lo: 0, hi: extent - 1, exact: true })
+                }
                 // A comparison's value is a boolean word.
-                Op::Binary { op: BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq | BOp::And | BOp::Or, .. } => { Some(Iv { lo: 0, hi: 1, exact: self.truth(value) == Some(true) || self.truth(value) == Some(false) }) }
+                Op::Binary { op: BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq | BOp::And | BOp::Or, .. } => {
+                    Some(Iv { lo: 0, hi: 1, exact: self.truth(value) == Some(true) || self.truth(value) == Some(false) })
+                }
                 // A select is one of its arms: their union, and when the
                 // condition's truth follows from the arms' intervals (the band
                 // prologue's `sel(site < rem, site, rem)` with `rem` a
@@ -1059,27 +1112,53 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
                 Op::Select { cond, if_true, if_false } => match self.truth(cond) {
                     Some(true) => self.bounds_at(if_true, depth + 1),
                     Some(false) => self.bounds_at(if_false, depth + 1),
+                    None => {
                         // Each arm also uses the condition when the arm *is*
                         // one of the compared values: `sel(a < b, a, b)` has
                         // `a <= b - 1` in its true arm even when `a` alone is
                         // unbounded.
+                        let ti = self.bounds_at(if_true, depth + 1)?;
+                        let fi = self.bounds_at(if_false, depth + 1)?;
+                        let (t0, t1) = self.refine(cond, if_true, true, (ti.lo, ti.hi));
+                        let (f0, f1) = self.refine(cond, if_false, false, (fi.lo, fi.hi));
+                        let mut out = ti.union(fi);
+                        out.lo = t0.min(f0);
+                        out.hi = t1.max(f1);
                         // The two arms are reached at different sites, so the
                         // union is the value's own range but says nothing about
                         // the sum it appears in.
-                    None => { let ti = self.bounds_at(if_true, depth + 1)?; let fi = self.bounds_at(if_false, depth + 1)?; let (t0, t1) = self.refine(cond, if_true, true, (ti.lo, ti.hi)); let (f0, f1) = self.refine(cond, if_false, false, (fi.lo, fi.hi)); let mut out = ti.union(fi); out.lo = t0.min(f0); out.hi = t1.max(f1); out.exact = false; Some(out) }
+                        out.exact = false;
+                        Some(out)
+                    }
                 },
                 Op::Binary { op, a, b } => {
                     let a = self.bounds_at(a, depth + 1)?;
                     let b = self.bounds_at(b, depth + 1)?;
                     match op {
-                        BOp::Add => { Some(Iv { lo: a.lo.checked_add(b.lo)?, hi: a.hi.checked_add(b.hi)?, exact: a.exact && b.exact && (a.is_point() || b.is_point()) }) }
-                        BOp::Sub => { Some(Iv { lo: a.lo.checked_sub(b.hi)?, hi: a.hi.checked_sub(b.lo)?, exact: a.exact && b.exact && (a.is_point() || b.is_point()) }) }
-                        BOp::Mul => { let products = [ a.lo.checked_mul(b.lo)?, a.lo.checked_mul(b.hi)?, a.hi.checked_mul(b.lo)?, a.hi.checked_mul(b.hi)?, ]; Some(Iv { lo: *products.iter().min()?, hi: *products.iter().max()?, exact: a.exact && b.exact && (a.is_point() || b.is_point()) }) }
+                        BOp::Add => {
+                            Some(Iv { lo: a.lo.checked_add(b.lo)?, hi: a.hi.checked_add(b.hi)?, exact: a.exact && b.exact && (a.is_point() || b.is_point()) })
+                        }
+                        BOp::Sub => {
+                            Some(Iv { lo: a.lo.checked_sub(b.hi)?, hi: a.hi.checked_sub(b.lo)?, exact: a.exact && b.exact && (a.is_point() || b.is_point()) })
+                        }
+                        BOp::Mul => {
+                            let products = [
+                                a.lo.checked_mul(b.lo)?,
+                                a.lo.checked_mul(b.hi)?,
+                                a.hi.checked_mul(b.lo)?,
+                                a.hi.checked_mul(b.hi)?,
+                            ];
+                            Some(Iv { lo: *products.iter().min()?, hi: *products.iter().max()?, exact: a.exact && b.exact && (a.is_point() || b.is_point()) })
+                        }
                         // A non-negative dividend and a positive divisor: the
                         // quotient's ends are the ends' quotients, and a
                         // remainder never reaches the divisor.
-                        BOp::Div if a.lo >= 0 && b.lo > 0 => { Some(Iv { lo: a.lo.checked_div(b.lo)?, hi: a.hi.checked_div(b.hi)?, exact: a.exact && b.exact && b.is_point() }) }
-                        BOp::Mod if a.lo >= 0 && b.lo > 0 => { Some(Iv { lo: 0, hi: a.hi.checked_rem(b.hi)?.min(b.hi - 1), exact: a.exact && b.exact && b.is_point() && a.is_point() }) }
+                        BOp::Div if a.lo >= 0 && b.lo > 0 => {
+                            Some(Iv { lo: a.lo.checked_div(b.lo)?, hi: a.hi.checked_div(b.hi)?, exact: a.exact && b.exact && b.is_point() })
+                        }
+                        BOp::Mod if a.lo >= 0 && b.lo > 0 => {
+                            Some(Iv { lo: 0, hi: a.hi.checked_rem(b.hi)?.min(b.hi - 1), exact: a.exact && b.exact && b.is_point() && a.is_point() })
+                        }
                         _ => None,
                     }
                 }
@@ -1113,7 +1192,6 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
         /// Narrow a select arm's interval with the condition it is taken
         /// under, when the arm is one of the condition's own operands. Every
         /// step is implied by the comparison, so this is sound.
-        #[rustfmt::skip]
         fn refine(&self, cond: OpId, arm: OpId, taken: bool, (mut lo, mut hi): (i64, i64)) -> (i64, i64) {
             let Op::Binary { op, a, b } = *self.k.at(cond) else {
                 return (lo, hi);
@@ -1140,14 +1218,16 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
                 (BOp::Cmpge, true, false) => hi = hi.min(x.hi),
                 (BOp::Cmpge, false, true) => hi = hi.min(y.hi - 1),
                 (BOp::Cmpge, false, false) => lo = lo.max(x.lo + 1),
-                (BOp::Eq, true, _) => { lo = lo.max(y.lo); hi = hi.min(y.hi); }
+                (BOp::Eq, true, _) => {
+                    lo = lo.max(y.lo);
+                    hi = hi.min(y.hi);
+                }
                 _ => {}
             }
             (lo, hi)
         }
 
         /// Print the expression tree under an index, with each term's interval.
-        #[rustfmt::skip]
         fn trace(&self, value: OpId, depth: usize) {
             let interval = self.bounds(value);
             let name = format!(" %{value}");
@@ -1159,8 +1239,14 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
                 return;
             }
             match *self.k.at(value) {
-                Op::Binary { a, b, .. } => { self.trace(a, depth + 1); self.trace(b, depth + 1); }
-                Op::Select { if_true, if_false, .. } => { self.trace(if_true, depth + 1); self.trace(if_false, depth + 1); }
+                Op::Binary { a, b, .. } => {
+                    self.trace(a, depth + 1);
+                    self.trace(b, depth + 1);
+                }
+                Op::Select { if_true, if_false, .. } => {
+                    self.trace(if_true, depth + 1);
+                    self.trace(if_false, depth + 1);
+                }
                 _ => {}
             }
         }
@@ -1290,7 +1376,9 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
     for (at, op) in k.ops() {
         match *op {
             Op::VirtLoop { .. } => loops.push(at),
-            Op::VirtEndLoop => { loops.pop(); }
+            Op::VirtEndLoop => {
+                loops.pop();
+            }
             Op::Copy { dst, src, dst_offset, src_offset, shape, .. } => {
                 let (param, offset) = if k.is_buffer(dst) && k.is_param(src) {
                     (src, src_offset)
@@ -1308,7 +1396,14 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
                 };
                 check_one(k, at, param, offset, moved, &loops, &mut unfolded, grid)?;
             }
-            Op::Load { buffer, offset, shape, .. } if k.is_param(buffer) => { let moved = match crate::dtype::access_shape(shape)? { RegShape::Tile => 1, RegShape::Block { m, n } => i64::from(m) * i64::from(n), _ => continue, }; check_one(k, at, buffer, offset, moved, &loops, &mut unfolded, grid)?; }
+            Op::Load { buffer, offset, shape, .. } if k.is_param(buffer) => {
+                let moved = match crate::dtype::access_shape(shape)? {
+                    RegShape::Tile => 1,
+                    RegShape::Block { m, n } => i64::from(m) * i64::from(n),
+                    _ => continue,
+                };
+                check_one(k, at, buffer, offset, moved, &loops, &mut unfolded, grid)?;
+            }
             _ => {}
         }
     }
@@ -1322,7 +1417,6 @@ pub(super) fn check_param_pages_of(k: &Kernel) -> Result<(), ttStatus> {
 /// index to the channel-major slot. The rewritten constants are new ops before
 /// the access; the program's own offset expressions (the `add %prev %one`
 /// chain) are left to the reader head.
-#[rustfmt::skip]
 fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttStatus> {
     let mut strips = Strips::default();
     let mut detected: Vec<Strip> = Vec::new();
@@ -1389,7 +1483,9 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
             Op::Load { offset, .. } => *offset = id,
             Op::Store { offset, .. } => *offset = id,
             Op::Copy { src_offset, .. } => *src_offset = id,
-            _ => { return Err(crate::status::internal_bug("lower: a cb page remap landed on an op without that page")); }
+            _ => {
+                return Err(crate::status::internal_bug("lower: a cb page remap landed on an op without that page"));
+            }
         }
     }
     // The page copies the head replaces: every reader copy of the block except
@@ -1413,7 +1509,6 @@ fn strip_blocks(k: &Kernel, banks: u32) -> Result<(Option<Kernel>, Strips), ttSt
 impl Kernel {
     /// Kernel-start address-modifier setup for Blackhole: ADDR_MOD_7 invariant
     /// zero-advance and ADDR_MOD_6 invariant dest += 2, on the math core.
-    #[rustfmt::skip]
     pub(crate) fn lower_setup(&mut self) -> Result<(), ttStatus> {
         if !matches!(self.target, Target::Blackhole) {
             return Ok(());
@@ -1475,8 +1570,16 @@ impl Kernel {
             ])?,
         ];
         match anchor {
-            Some(anchor) => { for op in words { self.insert_op_before(anchor, Core::Math, op); } }
-            None => { for op in words { self.push(Core::Math, op); } }
+            Some(anchor) => {
+                for op in words {
+                    self.insert_op_before(anchor, Core::Math, op);
+                }
+            }
+            None => {
+                for op in words {
+                    self.push(Core::Math, op);
+                }
+            }
         }
         Ok(())
     }

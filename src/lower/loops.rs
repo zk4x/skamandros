@@ -109,7 +109,6 @@ fn open_block(k: &mut Kernel, at: OpId, core: Core, cond: u8) -> (OpId, OpId) {
 /// the end anchor, and the counter pair when this is a counted loop.
 pub(super) type Open = Vec<(Core, OpId, OpId, Option<(u8, u8)>)>;
 
-#[rustfmt::skip]
 pub(super) fn lower_one(
     k: &Kernel,
     m: &mut Kernel,
@@ -141,8 +140,14 @@ pub(super) fn lower_one(
             };
             for &core in roles {
                 let (pool, counters, index, limit): (&[u8], &[u8], u8, u8) = match core {
-                    Core::Reader | Core::Writer => { let (index, limit) = *MOVER_PAIRS.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?; (&MOVER_POOL, &MOVER_INDEX, index, limit) }
-                    Core::Unpack | Core::Math | Core::Pack => { let (index, limit) = *COMPUTE_PAIRS.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?; (&SCRATCH, &COMPUTE_INDEX, index, limit) }
+                    Core::Reader | Core::Writer => {
+                        let (index, limit) = *MOVER_PAIRS.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+                        (&MOVER_POOL, &MOVER_INDEX, index, limit)
+                    }
+                    Core::Unpack | Core::Math | Core::Pack => {
+                        let (index, limit) = *COMPUTE_PAIRS.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+                        (&SCRATCH, &COMPUTE_INDEX, index, limit)
+                    }
                 };
                 if is_branch {
                     let prefix = scalar_ops(k, param, loops, bound, limit, pool, counters, plan, cbs)?;
@@ -166,7 +171,17 @@ pub(super) fn lower_one(
             let _ = value;
             stack.push(opened);
         }
-        Op::VirtEndLoop => { let opened = stack.pop().unwrap_or_default(); for (core, top, end, counter) in opened { if let Some((index, limit)) = counter { m.insert_op_before(at, core, Op::addi(index, index, 1)); m.insert_op_before(at, core, Op::virt_bgeu(index, limit, end)); m.insert_op_before(at, core, Op::virt_jal(reg::ZERO, top)); } m.move_op_before(end, at); } }
+        Op::VirtEndLoop => {
+            let opened = stack.pop().unwrap_or_default();
+            for (core, top, end, counter) in opened {
+                if let Some((index, limit)) = counter {
+                    m.insert_op_before(at, core, Op::addi(index, index, 1));
+                    m.insert_op_before(at, core, Op::virt_bgeu(index, limit, end));
+                    m.insert_op_before(at, core, Op::virt_jal(reg::ZERO, top));
+                }
+                m.move_op_before(end, at);
+            }
+        }
         Op::Shape(_) => {}
         _ => {}
     }

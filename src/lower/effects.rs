@@ -1,6 +1,5 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
-#![allow(clippy::possible_missing_else, clippy::collapsible_if)]
 
 //! Reader/writer effects: copies, expands, loads, stores, waits and requests.
 
@@ -74,21 +73,46 @@ pub(super) struct Strip {
 /// page, a page written twice or missing, a source index that is not the last
 /// page plus one, or a consumer whose page is not a constant inside the block
 /// all leave the block to the page-by-page path.
-#[rustfmt::skip]
 pub(super) fn strip_run(k: &Kernel, cb: OpId, pages: u32, banks: u32) -> Option<Strip> {
     let mut writes: BTreeMap<u32, (OpId, OpId)> = BTreeMap::new();
     let mut src: Option<OpId> = None;
     for (at, op) in k.ops() {
         match *op {
-            Op::Copy { dst, src: parameter, dst_offset, src_offset, shape, ref span, .. } if dst == cb && matches!(*k.at(parameter), Op::Param { .. }) => { if !span.is_whole() || !matches!(access_shape(shape), Ok(RegShape::Tile)) { return None; } let page = u32::try_from(k.const_i32(dst_offset)?).ok()?; if page >= pages || writes.insert(page, (at, src_offset)).is_some() { return None; } if src.is_some_and(|s| s != parameter) { return None; } src = Some(parameter); }
+            Op::Copy { dst, src: parameter, dst_offset, src_offset, shape, ref span, .. } if dst == cb && matches!(*k.at(parameter), Op::Param { .. }) => {
+                if !span.is_whole() || !matches!(access_shape(shape), Ok(RegShape::Tile)) {
+                    return None;
+                }
+                let page = u32::try_from(k.const_i32(dst_offset)?).ok()?;
+                if page >= pages || writes.insert(page, (at, src_offset)).is_some() {
+                    return None;
+                }
+                if src.is_some_and(|s| s != parameter) {
+                    return None;
+                }
+                src = Some(parameter);
+            }
             // Any other producer of the block (a packer `store`, a fan-out, a
             // fill) is not a run this pass can name.
-            Op::Store { buffer, .. } | Op::FillCb { cb: buffer, .. } if buffer == cb => { return None; }
-            Op::Expand { src: buffer, .. } | Op::ExpandPull { src: buffer, .. } if buffer == cb => { return None; }
+            Op::Store { buffer, .. } | Op::FillCb { cb: buffer, .. } if buffer == cb => {
+                return None;
+            }
+            Op::Expand { src: buffer, .. } | Op::ExpandPull { src: buffer, .. } if buffer == cb => {
+                return None;
+            }
             // The consumers must name constant pages inside the block; a
             // loop-value page cannot be rewritten to the channel-major slot.
-            Op::Load { buffer, offset, .. } | Op::Store { buffer, offset, .. } if buffer == cb => { let page = u32::try_from(k.const_i32(offset)?).ok()?; if page >= pages { return None; } }
-            Op::Copy { src: buffer, src_offset, .. } if buffer == cb => { let page = u32::try_from(k.const_i32(src_offset)?).ok()?; if page >= pages { return None; } }
+            Op::Load { buffer, offset, .. } | Op::Store { buffer, offset, .. } if buffer == cb => {
+                let page = u32::try_from(k.const_i32(offset)?).ok()?;
+                if page >= pages {
+                    return None;
+                }
+            }
+            Op::Copy { src: buffer, src_offset, .. } if buffer == cb => {
+                let page = u32::try_from(k.const_i32(src_offset)?).ok()?;
+                if page >= pages {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
@@ -157,7 +181,6 @@ pub(super) fn param_elements(k: &Kernel, param: OpId) -> Option<u64> {
 /// constant, an add/sub of residues, or a product with a zero residue. A page
 /// index times 32 gives zero, so `page * 32 + row` proves its row even when
 /// the page is a loop value; a value the fold cannot reach returns `None`.
-#[rustfmt::skip]
 pub(super) fn const_residue(k: &Kernel, value: OpId, modulus: i32) -> Option<i32> {
     if let Some(v) = k.const_i32(value) {
         return Some(v.rem_euclid(modulus));
@@ -165,7 +188,14 @@ pub(super) fn const_residue(k: &Kernel, value: OpId, modulus: i32) -> Option<i32
     match *k.op(value)? {
         Op::Binary { op: BOp::Add, a, b } => Some((const_residue(k, a, modulus)? + const_residue(k, b, modulus)?).rem_euclid(modulus)),
         Op::Binary { op: BOp::Sub, a, b } => Some((const_residue(k, a, modulus)? - const_residue(k, b, modulus)?).rem_euclid(modulus)),
-        Op::Binary { op: BOp::Mul, a, b } => { let (a, b) = (const_residue(k, a, modulus), const_residue(k, b, modulus)); match (a, b) { (Some(0), _) | (_, Some(0)) => Some(0), (Some(a), Some(b)) => Some((a * b).rem_euclid(modulus)), _ => None, } }
+        Op::Binary { op: BOp::Mul, a, b } => {
+            let (a, b) = (const_residue(k, a, modulus), const_residue(k, b, modulus));
+            match (a, b) {
+                (Some(0), _) | (_, Some(0)) => Some(0),
+                (Some(a), Some(b)) => Some((a * b).rem_euclid(modulus)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -177,7 +207,6 @@ fn flush_ops(m: &mut Kernel, core: Core, ops: &mut Vec<Op>) {
     }
 }
 
-#[rustfmt::skip]
 pub(super) fn copy_to(
     k: &Kernel,
     plan: &Plan,
@@ -201,7 +230,10 @@ pub(super) fn copy_to(
     };
     let dtype = match *k.at(buffer) {
         Op::CbId { dtype, .. } => dtype,
-        _ => { eprintln!("libskamandros: {}: copy of {src} -> {dst}: {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
+        _ => {
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+        }
     };
     let cb = *plan.cb.get(&buffer).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
     let index = *param.get(&argument).ok_or(ttStatus::TT_ERROR_COPY_ENDS)?;
@@ -224,7 +256,14 @@ pub(super) fn copy_to(
         RegShape::Tile => 1024,
         // A copy's index names one lane; a run or block index would be a
         // page list, which a copy's `block n` states instead.
-        RegShape::RowRun { .. } | RegShape::Block { .. } => { eprintln!( "libskamandros: {}: copy of {src} -> {dst}: index {offset} is {:?}, and a copy names one lane", ttStatus::TT_TODO_MULTI_LANE, k.shape(offset) ); return Err(ttStatus::TT_TODO_MULTI_LANE); }
+        RegShape::RowRun { .. } | RegShape::Block { .. } => {
+            eprintln!(
+                "libskamandros: {}: copy of {src} -> {dst}: index {offset} is {:?}, and a copy names one lane",
+                ttStatus::TT_TODO_MULTI_LANE,
+                k.shape(offset)
+            );
+            return Err(ttStatus::TT_TODO_MULTI_LANE);
+        }
     };
     // A row unit is narrower than the parameter's page, so the copy gathers it
     // from (or scatters it to) the two face rows it occupies. See
@@ -232,7 +271,10 @@ pub(super) fn copy_to(
     let unit = crate::dtype::access_shape(access)?;
     let page_shape = match *k.at(buffer) {
         Op::CbId { page, .. } => page,
-        _ => { eprintln!("libskamandros: {}: copy of {src} -> {dst}: {buffer} is {:?} at the page match, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
+        _ => {
+            eprintln!("libskamandros: {}: copy of {src} -> {dst}: {buffer} is {:?} at the page match, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+        }
     };
     let (page_unit, _, page_bytes) = crate::dtype::unit_of(page_shape, dtype)?;
     let block = *plan.arg_block.get(index as usize).ok_or(ttStatus::TT_ERROR_COPY_ENDS)?;
@@ -284,7 +326,12 @@ pub(super) fn copy_to(
     // gets. See [`span_cond`].
     let inside = span_cond(k, plan, param, loops, &m.cbs, &mut ops, &mut pool, span)?;
     let if_open = match inside {
-        Some(cond) => { flush_ops(m, core, &mut ops); let jal = emit_open_if(m, core, cond); pool.give(cond); Some(jal) }
+        Some(cond) => {
+            flush_ops(m, core, &mut ops);
+            let jal = emit_open_if(m, core, cond);
+            pool.give(cond);
+            Some(jal)
+        }
         None => None,
     };
     let value = pool.take()?;
@@ -311,7 +358,10 @@ pub(super) fn copy_to(
     } else {
         match page_index {
             Some(index) => match k.const_i32(index) {
-                Some(n) if n > 0 => { let n = u32::try_from(n).ok().ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?; Some(n.checked_mul(page_bytes).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?) }
+                Some(n) if n > 0 => {
+                    let n = u32::try_from(n).ok().ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+                    Some(n.checked_mul(page_bytes).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?)
+                }
                 _ => None,
             },
             None => None,
@@ -336,7 +386,11 @@ pub(super) fn copy_to(
             let cb_row = k.const_i32(page_offset).and_then(|n| u32::try_from(n).ok());
             let cb_lane = match cb_row {
                 Some(_) => None,
-                None => { let lane = pool.take()?; scalar_with(k, &mut ops, param, loops, page_offset, lane, &mut pool, &MOVER_INDEX, plan, &m.cbs)?; Some(lane) }
+                None => {
+                    let lane = pool.take()?;
+                    scalar_with(k, &mut ops, param, loops, page_offset, lane, &mut pool, &MOVER_INDEX, plan, &m.cbs)?;
+                    Some(lane)
+                }
             };
             let narrowed = narrow_pair(&mut ops, &mut pool, inbound, cb, block, dtype, page_unit, page_bytes, run, value, cb_lane, cb_row, m.target, planned);
             if let Some(lane) = cb_lane {
@@ -492,7 +546,6 @@ pub(super) fn strip_to(
     Ok(())
 }
 
-#[rustfmt::skip]
 pub(super) fn span_cond(
     k: &Kernel,
     plan: &Plan,
@@ -512,7 +565,12 @@ pub(super) fn span_cond(
         ops.push(Op::LoadCoord { reg: mine, axis });
         match extent {
             Extent::Whole => unreachable!("a whole extent is skipped"),
-            Extent::At(v) => { let picked = pool.take()?; scalar_with(k, ops, param, loops, v, picked, pool, &MOVER_INDEX, plan, cbs)?; ops.push(Op::i_arith(IOp::Eq, mine, mine, picked)); pool.give(picked); }
+            Extent::At(v) => {
+                let picked = pool.take()?;
+                scalar_with(k, ops, param, loops, v, picked, pool, &MOVER_INDEX, plan, cbs)?;
+                ops.push(Op::i_arith(IOp::Eq, mine, mine, picked));
+                pool.give(picked);
+            }
             Extent::Range(a, b) => {
                 // `mine >= a`: the negation of `mine < a`.
                 let bound = pool.take()?;
@@ -648,14 +706,21 @@ pub(super) fn site_addr(ops: &mut Vec<Op>, dest: u8, sbase: u8, at: u32) -> Resu
 /// PACKED wait is only satisfiable when its leader path never runs with a
 /// non-zero remote count, which depends on runtime coordinates, so no
 /// compile-time refusal can name it — see ).
-#[rustfmt::skip]
 pub(super) fn pair_expand_pushes(k: &Kernel, cb_of: &BTreeMap<OpId, CbId>, site_of: &BTreeMap<OpId, usize>) -> BTreeMap<OpId, Vec<usize>> {
     let mut pushes: BTreeMap<CbId, Vec<OpId>> = BTreeMap::new();
     let mut expands: BTreeMap<CbId, Vec<(OpId, usize)>> = BTreeMap::new();
     for (id, op) in k.ops() {
         match *op {
-            Op::Push { cb, .. } => { if let Some(c) = cb_of.get(&cb) { pushes.entry(*c).or_default().push(id); } }
-            Op::Expand { src, .. } | Op::ExpandPull { src, .. } => { if let (Some(c), Some(site)) = (cb_of.get(&src), site_of.get(&id)) { expands.entry(*c).or_default().push((id, *site)); } }
+            Op::Push { cb, .. } => {
+                if let Some(c) = cb_of.get(&cb) {
+                    pushes.entry(*c).or_default().push(id);
+                }
+            }
+            Op::Expand { src, .. } | Op::ExpandPull { src, .. } => {
+                if let (Some(c), Some(site)) = (cb_of.get(&src), site_of.get(&id)) {
+                    expands.entry(*c).or_default().push((id, *site));
+                }
+            }
             _ => {}
         }
     }
@@ -693,14 +758,16 @@ pub(super) fn site_base(ops: &mut Vec<Op>, pool: &mut Pool, site: usize) -> Resu
 /// `noc_nonblocking_api.h:754`). It is a source-reuse barrier: the payload's
 /// landing is ordered by the linked sequence and paced by the receivers'
 /// credits, which is why no acknowledgement is counted here.
-#[rustfmt::skip]
 pub(super) fn mcast_drain(ops: &mut Vec<Op>, pool: &mut Pool, target: Target) -> Result<(), ttStatus> {
     match target {
         // The Quasar multicast polls its own write buffer to sent immediately
         // after the issue (`emit_mcast_request_quasar`), so the payload is out
         // of L1 before the flag is staged.
         Target::Quasar => Ok(()),
-        Target::Blackhole => { let untagged = tt_isa::arch::blackhole::noc::niu::TxnId::new(0).expect("transaction id 0 exists"); niu_wait_zero(ops, pool, reg::T5, tt_isa::arch::blackhole::noc::niu::write_reqs_outgoing(untagged) as i32) }
+        Target::Blackhole => {
+            let untagged = tt_isa::arch::blackhole::noc::niu::TxnId::new(0).expect("transaction id 0 exists");
+            niu_wait_zero(ops, pool, reg::T5, tt_isa::arch::blackhole::noc::niu::write_reqs_outgoing(untagged) as i32)
+        }
     }
 }
 
@@ -771,7 +838,6 @@ pub(super) fn within(ops: &mut Vec<Op>, pool: &mut Pool, sbase: u8, v_at: u32, l
 /// The first and last coordinate an extent names, into the site's scratch:
 /// `Whole` is the launch grid's own extent, `At` is one coordinate, `Range` is
 /// `a .. b - 1`.
-#[rustfmt::skip]
 pub(super) fn extent_bounds(
     k: &Kernel,
     plan: &Plan,
@@ -787,9 +853,36 @@ pub(super) fn extent_bounds(
     whole_arg: i32,
 ) -> Result<(), ttStatus> {
     match extent {
-        Extent::Whole => { let n = pool.take()?; ops.push(Op::load_arg(n, whole_arg)); let one = pool.take()?; ops.push(Op::Li { reg: one, value: 1 }); ops.push(Op::i_arith(IOp::Sub, n, n, one)); pool.give(one); store_at(ops, base, hi_at, n); pool.give(n); store_at(ops, base, lo_at, reg::ZERO); }
-        Extent::At(v) => { let r = pool.take()?; scalar_with(k, ops, param, loops, v, r, pool, &MOVER_INDEX, plan, cbs)?; store_at(ops, base, lo_at, r); store_at(ops, base, hi_at, r); pool.give(r); }
-        Extent::Range(a, b) => { let r = pool.take()?; scalar_with(k, ops, param, loops, a, r, pool, &MOVER_INDEX, plan, cbs)?; store_at(ops, base, lo_at, r); scalar_with(k, ops, param, loops, b, r, pool, &MOVER_INDEX, plan, cbs)?; let one = pool.take()?; ops.push(Op::Li { reg: one, value: 1 }); ops.push(Op::i_arith(IOp::Sub, r, r, one)); pool.give(one); store_at(ops, base, hi_at, r); pool.give(r); }
+        Extent::Whole => {
+            let n = pool.take()?;
+            ops.push(Op::load_arg(n, whole_arg));
+            let one = pool.take()?;
+            ops.push(Op::Li { reg: one, value: 1 });
+            ops.push(Op::i_arith(IOp::Sub, n, n, one));
+            pool.give(one);
+            store_at(ops, base, hi_at, n);
+            pool.give(n);
+            store_at(ops, base, lo_at, reg::ZERO);
+        }
+        Extent::At(v) => {
+            let r = pool.take()?;
+            scalar_with(k, ops, param, loops, v, r, pool, &MOVER_INDEX, plan, cbs)?;
+            store_at(ops, base, lo_at, r);
+            store_at(ops, base, hi_at, r);
+            pool.give(r);
+        }
+        Extent::Range(a, b) => {
+            let r = pool.take()?;
+            scalar_with(k, ops, param, loops, a, r, pool, &MOVER_INDEX, plan, cbs)?;
+            store_at(ops, base, lo_at, r);
+            scalar_with(k, ops, param, loops, b, r, pool, &MOVER_INDEX, plan, cbs)?;
+            let one = pool.take()?;
+            ops.push(Op::Li { reg: one, value: 1 });
+            ops.push(Op::i_arith(IOp::Sub, r, r, one));
+            pool.give(one);
+            store_at(ops, base, hi_at, r);
+            pool.give(r);
+        }
     }
     Ok(())
 }
@@ -825,7 +918,6 @@ pub(super) fn extent_bounds(
 ///
 /// The leader's own page is not a recipient (`BRCST_SRC_INCLUDE` clear): it
 /// already holds what its read brought.
-#[rustfmt::skip]
 pub(super) fn expand_to(
     k: &Kernel,
     plan: &Plan,
@@ -847,7 +939,10 @@ pub(super) fn expand_to(
     let cb = *plan.cb.get(&src).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
     let (dtype, page) = match *k.at(src) {
         Op::CbId { dtype, page, .. } => (dtype, page),
-        _ => { eprintln!("libskamandros: {}: expand of {src}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(src)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
+        _ => {
+            eprintln!("libskamandros: {}: expand of {src}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(src));
+            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+        }
     };
     let page_bytes = crate::dtype::page_bytes(dtype, page);
     let len = page_bytes;
@@ -905,9 +1000,28 @@ pub(super) fn expand_to(
     ops.push(Op::i_arith(IOp::Add, leader, inside, reg::ZERO));
     for (extent, my_at, lead_at) in [(from.x(), SITE_MY_X, SITE_LEAD_X), (from.y(), SITE_MY_Y, SITE_LEAD_Y)] {
         match extent {
-            Extent::Whole => { let mine = pool.take()?; load_at(&mut ops, mine, sbase, my_at); store_at(&mut ops, sbase, lead_at, mine); pool.give(mine); }
-            Extent::At(v) => { let picked = pool.take()?; scalar_with(k, &mut ops, param, loops, v, picked, &mut pool, &MOVER_INDEX, plan, &m.cbs)?; store_at(&mut ops, sbase, lead_at, picked); let mine = pool.take()?; load_at(&mut ops, mine, sbase, my_at); let same = pool.take()?; ops.push(Op::i_arith(IOp::Eq, same, mine, picked)); ops.push(Op::i_arith(IOp::And, leader, leader, same)); pool.give(same); pool.give(mine); pool.give(picked); }
-            Extent::Range(..) => { return Err(crate::status::internal_bug("lower: an expand pick axis is a run")); }
+            Extent::Whole => {
+                let mine = pool.take()?;
+                load_at(&mut ops, mine, sbase, my_at);
+                store_at(&mut ops, sbase, lead_at, mine);
+                pool.give(mine);
+            }
+            Extent::At(v) => {
+                let picked = pool.take()?;
+                scalar_with(k, &mut ops, param, loops, v, picked, &mut pool, &MOVER_INDEX, plan, &m.cbs)?;
+                store_at(&mut ops, sbase, lead_at, picked);
+                let mine = pool.take()?;
+                load_at(&mut ops, mine, sbase, my_at);
+                let same = pool.take()?;
+                ops.push(Op::i_arith(IOp::Eq, same, mine, picked));
+                ops.push(Op::i_arith(IOp::And, leader, leader, same));
+                pool.give(same);
+                pool.give(mine);
+                pool.give(picked);
+            }
+            Extent::Range(..) => {
+                return Err(crate::status::internal_bug("lower: an expand pick axis is a run"));
+            }
         }
     }
     store_at(&mut ops, sbase, SITE_IS_LEADER, leader);
@@ -1778,7 +1892,6 @@ impl RequestPlan {
 /// `value` holds the unit's index in the access's units; it is consumed (its
 /// register comes back in the pool). The parameter side is gathered, the cb
 /// side is not.
-#[rustfmt::skip]
 pub(super) fn narrow_pair(
     ops: &mut Vec<Op>,
     pool: &mut Pool,
@@ -1882,7 +1995,17 @@ pub(super) fn narrow_pair(
                 pool.give(d);
             }
         }
-        None => { let n = cb_row.unwrap_or(0); let byte = if rows_per_page == 1 { n.saturating_mul(page_bytes) } else { let row = n % rows_per_page; let within = (row / 16) * (2 * face) + (row % 16) * row_bytes; (n / rows_per_page).saturating_mul(page_bytes).saturating_add(within) }; ops.push(Op::li(cb_reg, byte)); }
+        None => {
+            let n = cb_row.unwrap_or(0);
+            let byte = if rows_per_page == 1 {
+                n.saturating_mul(page_bytes)
+            } else {
+                let row = n % rows_per_page;
+                let within = (row / 16) * (2 * face) + (row % 16) * row_bytes;
+                (n / rows_per_page).saturating_mul(page_bytes).saturating_add(within)
+            };
+            ops.push(Op::li(cb_reg, byte));
+        }
     }
     emit_request(ops, pool, inbound, cb, block, run_bytes, page_index, Some(within), Some(cb_reg), target, None, None, plan)?;
     // The second half: the next face on the parameter side, and the next face's
@@ -1925,7 +2048,6 @@ pub(super) fn narrow_pair(
 /// the page size is a negative page id. `(page / channels) * page_bytes` is the
 /// tensor's bytes on one channel, which a 4080 MiB Blackhole channel holds in
 /// 32 bits. Never form the whole tensor's byte offset first.
-#[rustfmt::skip]
 pub(super) fn interleaved_address(
     ops: &mut Vec<Op>,
     pool: &mut Pool,
@@ -1942,7 +2064,11 @@ pub(super) fn interleaved_address(
     // never given back to the pool.
     let (page_bytes, planned) = match plan {
         Some(plan) => (plan.page, true),
-        None => { let page_bytes = pool.take()?; ops.push(Op::lw(page_bytes, reg::A0, block + crate::passes::mover::interleaved_page())); (page_bytes, false) }
+        None => {
+            let page_bytes = pool.take()?;
+            ops.push(Op::lw(page_bytes, reg::A0, block + crate::passes::mover::interleaved_page()));
+            (page_bytes, false)
+        }
     };
     // The channel count is one word of the launch head, shared by every
     // parameter, not a per-tensor block word.
@@ -1957,7 +2083,12 @@ pub(super) fn interleaved_address(
             // an unplanned one divides it per request.
             let units = match plan {
                 Some(plan) => plan.units,
-                None => { let units = pool.take()?; ops.push(Op::li(units, unit_bytes)); ops.push(Op::i_arith(IOp::Div, units, page_bytes, units)); units }
+                None => {
+                    let units = pool.take()?;
+                    ops.push(Op::li(units, unit_bytes));
+                    ops.push(Op::i_arith(IOp::Div, units, page_bytes, units));
+                    units
+                }
             };
             let page_id = pool.take()?;
             let inside = pool.take()?;
@@ -2065,7 +2196,6 @@ pub(super) fn push_cb_base(ops: &mut Vec<Op>, pool: &mut Pool, cb: CbId) -> Resu
 /// on both the leader's source and every receiver's landing page. A constant
 /// index folds to one add; a run-time one is evaluated on this mover's own loop
 /// counters, so `offset` may be a loop expression (a block slot).
-#[rustfmt::skip]
 pub(super) fn expand_block_addr(
     k: &Kernel,
     plan: &Plan,
@@ -2080,8 +2210,25 @@ pub(super) fn expand_block_addr(
 ) -> Result<u8, ttStatus> {
     let addr = push_cb_base(ops, pool, cb)?;
     match k.const_i32(offset) {
-        Some(n) if n >= 0 => { let bytes = u32::try_from(n).ok().and_then(|n| n.checked_mul(page_bytes)).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?; if bytes != 0 { let at = pool.take()?; ops.push(Op::li(at, bytes)); ops.push(Op::i_arith(IOp::Add, addr, addr, at)); pool.give(at); } }
-        _ => { let index = pool.take()?; scalar_with(k, ops, param, loops, offset, index, pool, &MOVER_INDEX, plan, cbs)?; let scale = pool.take()?; ops.push(Op::li(scale, page_bytes)); ops.push(Op::i_arith(IOp::Mul, index, index, scale)); ops.push(Op::i_arith(IOp::Add, addr, addr, index)); pool.give(scale); pool.give(index); }
+        Some(n) if n >= 0 => {
+            let bytes = u32::try_from(n).ok().and_then(|n| n.checked_mul(page_bytes)).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
+            if bytes != 0 {
+                let at = pool.take()?;
+                ops.push(Op::li(at, bytes));
+                ops.push(Op::i_arith(IOp::Add, addr, addr, at));
+                pool.give(at);
+            }
+        }
+        _ => {
+            let index = pool.take()?;
+            scalar_with(k, ops, param, loops, offset, index, pool, &MOVER_INDEX, plan, cbs)?;
+            let scale = pool.take()?;
+            ops.push(Op::li(scale, page_bytes));
+            ops.push(Op::i_arith(IOp::Mul, index, index, scale));
+            ops.push(Op::i_arith(IOp::Add, addr, addr, index));
+            pool.give(scale);
+            pool.give(index);
+        }
     }
     Ok(addr)
 }
@@ -2333,7 +2480,6 @@ pub(super) fn emit_request_quasar(
 /// difference between a round trip per page and a block in flight; the two
 /// places the order is observable are the cb circular-buffer operation and a fan-out that
 /// sends the pages it just read.
-#[rustfmt::skip]
 pub(super) fn drain_niu(m: &mut Kernel, core: Core) {
     let op = match core {
         // The unpacker's cb is filled by the reader's DRAM reads, so the page
@@ -2353,7 +2499,9 @@ pub(super) fn drain_niu(m: &mut Kernel, core: Core) {
             reg::S5,
             tt_isa::arch::blackhole::noc::niu::reqs_outstanding(crate::passes::mover::TXN) as i32,
         ),
-        Core::Unpack | Core::Math | Core::Pack => { unreachable!("the cb operations belong to the two movers") }
+        Core::Unpack | Core::Math | Core::Pack => {
+            unreachable!("the cb operations belong to the two movers")
+        }
     };
     m.push(core, op);
 }
@@ -2407,7 +2555,6 @@ pub(super) fn niu_drain() -> Op {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[rustfmt::skip]
 pub(super) fn lower_one(
     k: &Kernel,
     m: &mut Kernel,
@@ -2613,7 +2760,10 @@ pub(super) fn lower_one(
                 expand_to(k, plan, param, loops, m, site, src, offset, pages, span, from, expand_arrival, pull, packer_fill.contains(&site))?;
                 break 'arm;
             }
-            Op::Roll { src, by, .. } => { eprintln!("libskamandros: {}: roll {src} by {by:?} has no mover lowering", ttStatus::TT_TODO_COLLECTIVE); return Err(ttStatus::TT_TODO_COLLECTIVE); }
+            Op::Roll { src, by, .. } => {
+                eprintln!("libskamandros: {}: roll {src} by {by:?} has no mover lowering", ttStatus::TT_TODO_COLLECTIVE);
+                return Err(ttStatus::TT_TODO_COLLECTIVE);
+            }
             Op::Load { buffer, offset, shape: access, into } => {
                 // A seed writes an accumulator, not a value of its own: it
                 // always lands in `DstId`, in the accumulator's own rows. A block
@@ -2640,7 +2790,10 @@ pub(super) fn lower_one(
                 }
                 let (dtype, page) = match cb_page_of(k, buffer) {
                     Some(pair) => pair,
-                    None => { eprintln!("libskamandros: {}: load buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
+                    None => {
+                        eprintln!("libskamandros: {}: load buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
                 };
                 let unit_shape = access_shape(access)?;
                 // The page's shape is its layout. A narrow value that lands in
@@ -2836,7 +2989,15 @@ pub(super) fn lower_one(
                     }
                     let (bits, from) = match *k.at(src) {
                         Op::Const { bits, dtype, .. } => (bits, dtype),
-                        _ => { let _ = src; eprintln!( "libskamandros: {}: store to accumulator {buffer} from {src}, which is {:?}, not a const", ttStatus::TT_TODO_ACC_STORE, k.at(src) ); return Err(ttStatus::TT_TODO_ACC_STORE); }
+                        _ => {
+                            let _ = src;
+                            eprintln!(
+                                "libskamandros: {}: store to accumulator {buffer} from {src}, which is {:?}, not a const",
+                                ttStatus::TT_TODO_ACC_STORE,
+                                k.at(src)
+                            );
+                            return Err(ttStatus::TT_TODO_ACC_STORE);
+                        }
                     };
                     let acc_dtype = k.dtype(buffer);
                     if from != acc_dtype {
@@ -2954,7 +3115,10 @@ pub(super) fn lower_one(
                 }
                 let (dtype, page) = match cb_page_of(k, buffer) {
                     Some(pair) => pair,
-                    None => { eprintln!("libskamandros: {}: store buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
+                    None => {
+                        eprintln!("libskamandros: {}: store buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
                 };
                 let unit_shape = access_shape(access)?;
                 // The page's shape is its layout, as on the load side.
@@ -3027,7 +3191,11 @@ pub(super) fn lower_one(
                     // 2026-12-15). Quasar advances nothing here: its
                     // `PackRows` walk (`PACR0_TILE_INC`) moves the L1 tile.
                     match m.target {
-                        Target::Quasar => { if t == 0 { push_pack_base(m, cb, po, pe)?; } }
+                        Target::Quasar => {
+                            if t == 0 {
+                                push_pack_base(m, cb, po, pe)?;
+                            }
+                        }
                         Target::Blackhole => push_pack_base(m, cb, po, pe)?,
                     }
                     m.push(Core::Pack, Op::PackRows { rows, last: true });

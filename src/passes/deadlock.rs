@@ -174,7 +174,6 @@ fn pc_offset_of(pc: usize, imm: i32) -> usize {
 
 /// The value of `d = a op b` in RISC-V, or `None` when either operand is
 /// unknown.
-#[rustfmt::skip]
 fn iarith_of(regs: &[Option<u32>; 32], op: crate::kernel::IOp, a: u8, b: u8) -> Option<u32> {
     use crate::kernel::IOp;
     let a = reg_of(regs, a)?;
@@ -187,9 +186,27 @@ fn iarith_of(regs: &[Option<u32>; 32], op: crate::kernel::IOp, a: u8, b: u8) -> 
         IOp::Mulhsu => (((a as i32 as i64) * b as i64) >> 32) as u32,
         IOp::Mulhu => ((a as u64 * b as u64) >> 32) as u32,
         IOp::Divu => a.checked_div(b).unwrap_or(u32::MAX),
-        IOp::Remu => { if b == 0 { a } else { a % b } }
-        IOp::Div => { if b == 0 { u32::MAX } else { (a as i32).wrapping_div(b as i32) as u32 } }
-        IOp::Rem => { if b == 0 { a } else { (a as i32).wrapping_rem(b as i32) as u32 } }
+        IOp::Remu => {
+            if b == 0 {
+                a
+            } else {
+                a % b
+            }
+        }
+        IOp::Div => {
+            if b == 0 {
+                u32::MAX
+            } else {
+                (a as i32).wrapping_div(b as i32) as u32
+            }
+        }
+        IOp::Rem => {
+            if b == 0 {
+                a
+            } else {
+                (a as i32).wrapping_rem(b as i32) as u32
+            }
+        }
         IOp::And => a & b,
         IOp::Or => a | b,
         IOp::Xor => a ^ b,
@@ -233,7 +250,6 @@ impl Role {
     }
 
     /// One op. `false` means it is not runnable right now.
-    #[rustfmt::skip]
     fn step(&mut self, pace: &mut Pace) -> bool {
         let Some(op) = self.ops.get(self.pc) else {
             self.done = true;
@@ -266,12 +282,29 @@ impl Role {
             // guard it could not compute keeps the old law -- run the taken
             // path on the first reach so its pushes are visible, skip it
             // afterwards.
-            Op::VirtBne { a, b, target } => { let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) { (Some(a), Some(b)) => a != b, _ => self.taken.insert(self.pc), }; if take { self.pc = target_of(&self.targets, self.pc, target); } else { self.pc += 1; } true }
+            Op::VirtBne { a, b, target } => {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => self.taken.insert(self.pc),
+                };
+                if take {
+                    self.pc = target_of(&self.targets, self.pc, target);
+                } else {
+                    self.pc += 1;
+                }
+                true
+            }
             Op::VirtBgeu { a, b, target } => {
                 let mut reset_trips = false;
                 let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
                     (Some(a), Some(b)) => a >= b,
-                    _ => { let n = self.unknown_loops.entry(self.pc).or_insert(0); *n += 1; let done = *n >= self.reg_trips.max(1); reset_trips = done; done }
+                    _ => {
+                        let n = self.unknown_loops.entry(self.pc).or_insert(0);
+                        *n += 1;
+                        let done = *n >= self.reg_trips.max(1);
+                        reset_trips = done;
+                        done
+                    }
                 };
                 if reset_trips {
                     self.unknown_loops.remove(&self.pc);
@@ -283,13 +316,59 @@ impl Role {
                 }
                 true
             }
-            Op::VirtJal { d, target } => { if d != 0 { set_reg_of(&mut self.regs, d, Some((self.pc as u32 + 1).wrapping_mul(4))); } self.pc = target_of(&self.targets, self.pc, target); true }
-            Op::Bne { a, b, imm } => { let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) { (Some(a), Some(b)) => a != b, _ => self.taken.insert(self.pc), }; self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 }; true }
-            Op::Beq { a, b, imm } => { let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) { (Some(a), Some(b)) => a == b, _ => self.taken.insert(self.pc), }; self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 }; true }
-            Op::Bltu { a, b, imm } => { let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) { (Some(a), Some(b)) => a < b, _ => self.taken.insert(self.pc), }; self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 }; true }
-            Op::Bgeu { a, b, imm } => { let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) { (Some(a), Some(b)) => a >= b, _ => self.taken.insert(self.pc), }; self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 }; true }
-            Op::Jal { d, imm } => { if d != 0 { set_reg_of(&mut self.regs, d, Some((self.pc as u32 + 1).wrapping_mul(4))); } self.pc = pc_offset_of(self.pc, imm); true }
-            Op::Lui { d, imm20 } => { set_reg_of(&mut self.regs, d, Some(imm20 << 12)); self.pc += 1; true }
+            Op::VirtJal { d, target } => {
+                if d != 0 {
+                    set_reg_of(&mut self.regs, d, Some((self.pc as u32 + 1).wrapping_mul(4)));
+                }
+                self.pc = target_of(&self.targets, self.pc, target);
+                true
+            }
+            Op::Bne { a, b, imm } => {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => self.taken.insert(self.pc),
+                };
+                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
+                true
+            }
+            Op::Beq { a, b, imm } => {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => self.taken.insert(self.pc),
+                };
+                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
+                true
+            }
+            Op::Bltu { a, b, imm } => {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
+                    (Some(a), Some(b)) => a < b,
+                    _ => self.taken.insert(self.pc),
+                };
+                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
+                true
+            }
+            Op::Bgeu { a, b, imm } => {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
+                    (Some(a), Some(b)) => a >= b,
+                    _ => self.taken.insert(self.pc),
+                };
+                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
+                true
+            }
+            Op::Jal { d, imm } => {
+                if d != 0 {
+                    set_reg_of(&mut self.regs, d, Some((self.pc as u32 + 1).wrapping_mul(4)));
+                }
+                self.pc = pc_offset_of(self.pc, imm);
+                true
+            }
+            Op::Lui { d, imm20 } => {
+                set_reg_of(&mut self.regs, d, Some(imm20 << 12));
+                self.pc += 1;
+                true
+            }
+            Op::CbReserve { cb, n } => {
+                let cb_counters = pace.cb_counters(cb.0);
                 // The counters are L1 halfwords: a CB whose consumer has run
                 // ahead of its producer wraps, and `reserve_back`'s unsigned
                 // compare then admits the producer. The model has to wrap the
@@ -297,40 +376,139 @@ impl Role {
                 // tt-metal keeps `fifo_num_pages - (received - acked)` in a
                 // `uint16_t` (`dataflow_api.h:421-424`), and the emitted poll
                 // truncates to 16 bits (`riscv.rs::cb::reserve_back`).
-            Op::CbReserve { cb, n } => { let cb_counters = pace.cb_counters(cb.0); let in_flight = cb_counters.received.wrapping_sub(cb_counters.acked) & 0xFFFF; let free = cb_counters.pages.wrapping_sub(in_flight) & 0xFFFF; if free < n { return false; } self.pc += 1; true }
-            Op::CbPush { cb, n } => { let cb_counters = pace.cb_counters_mut(cb.0); cb_counters.received = cb_counters.received.wrapping_add(n) & 0xFFFF; self.pc += 1; true }
-            Op::CbWait { cb, n } => { let cb_counters = pace.cb_counters(cb.0); if (cb_counters.received.wrapping_sub(cb_counters.acked) & 0xFFFF) < n { return false; } self.pc += 1; true }
-            Op::CbPop { cb, n } => { let cb_counters = pace.cb_counters_mut(cb.0); cb_counters.acked = cb_counters.acked.wrapping_add(n) & 0xFFFF; self.pc += 1; true }
+                let in_flight = cb_counters.received.wrapping_sub(cb_counters.acked) & 0xFFFF;
+                let free = cb_counters.pages.wrapping_sub(in_flight) & 0xFFFF;
+                if free < n {
+                    return false;
+                }
+                self.pc += 1;
+                true
+            }
+            Op::CbPush { cb, n } => {
+                let cb_counters = pace.cb_counters_mut(cb.0);
+                cb_counters.received = cb_counters.received.wrapping_add(n) & 0xFFFF;
+                self.pc += 1;
+                true
+            }
+            Op::CbWait { cb, n } => {
+                let cb_counters = pace.cb_counters(cb.0);
+                if (cb_counters.received.wrapping_sub(cb_counters.acked) & 0xFFFF) < n {
+                    return false;
+                }
+                self.pc += 1;
+                true
+            }
+            Op::CbPop { cb, n } => {
+                let cb_counters = pace.cb_counters_mut(cb.0);
+                cb_counters.acked = cb_counters.acked.wrapping_add(n) & 0xFFFF;
+                self.pc += 1;
+                true
+            }
+            Op::SemPost { sem } => {
+                let (value, max) = pace.sem(sem);
                 // `SEMPOST` **saturates** at the semaphore's maximum; it does
                 // not stall the thread (`riscv.rs`: "`SEMPOST`: increment
                 // `sem`, saturating at 15"). A blocking post here changed the
                 // reachable states and hid a real cycle: the `gdn_fused` body
                 //  passed the model and wedged the card.
-            Op::SemPost { sem } => { let (value, max) = pace.sem(sem); pace.set_sem(sem, (value + 1).min(max)); self.pc += 1; true }
-            Op::SemWait { sem, before } => { let (value, _) = pace.sem(sem); if value == u32::from(before) { return false; } pace.set_sem(sem, value - 1); self.pc += 1; true }
-            Op::SemWaitNoGet { sem, before } => { let (value, _) = pace.sem(sem); if value == u32::from(before) { return false; } self.pc += 1; true }
-            Op::SemGet { sem } => { let (value, _) = pace.sem(sem); pace.set_sem(sem, value.saturating_sub(1)); self.pc += 1; true }
-            Op::SemWaitFree { sem } => { let (value, max) = pace.sem(sem); if value >= max { return false; } self.pc += 1; true }
+                pace.set_sem(sem, (value + 1).min(max));
+                self.pc += 1;
+                true
+            }
+            Op::SemWait { sem, before } => {
+                let (value, _) = pace.sem(sem);
+                if value == u32::from(before) {
+                    return false;
+                }
+                pace.set_sem(sem, value - 1);
+                self.pc += 1;
+                true
+            }
+            Op::SemWaitNoGet { sem, before } => {
+                let (value, _) = pace.sem(sem);
+                if value == u32::from(before) {
+                    return false;
+                }
+                self.pc += 1;
+                true
+            }
+            Op::SemGet { sem } => {
+                let (value, _) = pace.sem(sem);
+                pace.set_sem(sem, value.saturating_sub(1));
+                self.pc += 1;
+                true
+            }
+            Op::SemWaitFree { sem } => {
+                let (value, max) = pace.sem(sem);
+                if value >= max {
+                    return false;
+                }
+                self.pc += 1;
+                true
+            }
             // The L1 l1_semaphore is one flag per excess edge: the producer sets it
             // after its engine work, the consumer polls it and clears it. The
             // model runs it as a produced/taken pair with a capacity of one, the
             // same state `SemPost`/`SemWait` keep for the Sync Unit.
+            Op::L1Post { at } => {
                 // A l1_semaphore word is a flag: the store sets it to one, full or
                 // not (`encode.rs`: a plain `sw` of `1`); it does not wait.
-            Op::L1Post { at } => { pace.set_l1(at, 1); self.pc += 1; true }
-            Op::L1WaitFree { at } => { let (value, max) = pace.l1(at); if value >= max { return false; } self.pc += 1; true }
-            Op::L1Wait { at } => { let (value, _) = pace.l1(at); if value == 0 { return false; } pace.set_l1(at, value - 1); self.pc += 1; true }
-            Op::TensixSync => { self.pc += 1; true }
+                pace.set_l1(at, 1);
+                self.pc += 1;
+                true
+            }
+            Op::L1WaitFree { at } => {
+                let (value, max) = pace.l1(at);
+                if value >= max {
+                    return false;
+                }
+                self.pc += 1;
+                true
+            }
+            Op::L1Wait { at } => {
+                let (value, _) = pace.l1(at);
+                if value == 0 {
+                    return false;
+                }
+                pace.set_l1(at, value - 1);
+                self.pc += 1;
+                true
+            }
+            Op::TensixSync => {
+                self.pc += 1;
+                true
+            }
             // The scalar register file: the ops `lower` emits to compute a
             // loop bound or a branch guard (`Li`, a launch argument, and
             // `IArith` over them). Without these a guard has no value.
-            Op::Li { reg, value } => { set_reg_of(&mut self.regs, reg, Some(value)); self.pc += 1; true }
+            Op::Li { reg, value } => {
+                set_reg_of(&mut self.regs, reg, Some(value));
+                self.pc += 1;
+                true
+            }
             // The peephole pass writes a 12-bit literal as `addi x, x0, imm`;
             // the guard/loop-bound model reads it like the literal it came from.
-            Op::Addi { d, s, imm } => { let value = reg_of(&self.regs, s).map(|v| v.wrapping_add(imm as u32)); set_reg_of(&mut self.regs, d, value); self.pc += 1; true }
-            Op::LoadArg { reg, .. } => { set_reg_of(&mut self.regs, reg, Some(self.arg_value)); self.pc += 1; true }
-            Op::IArith { op, d, a, b } => { let value = iarith_of(&self.regs, op, a, b); set_reg_of(&mut self.regs, d, value); self.pc += 1; true }
-            _ => { self.pc += 1; true }
+            Op::Addi { d, s, imm } => {
+                let value = reg_of(&self.regs, s).map(|v| v.wrapping_add(imm as u32));
+                set_reg_of(&mut self.regs, d, value);
+                self.pc += 1;
+                true
+            }
+            Op::LoadArg { reg, .. } => {
+                set_reg_of(&mut self.regs, reg, Some(self.arg_value));
+                self.pc += 1;
+                true
+            }
+            Op::IArith { op, d, a, b } => {
+                let value = iarith_of(&self.regs, op, a, b);
+                set_reg_of(&mut self.regs, d, value);
+                self.pc += 1;
+                true
+            }
+            _ => {
+                self.pc += 1;
+                true
+            }
         }
     }
 }
@@ -348,7 +526,6 @@ struct Pace {
 }
 
 impl Pace {
-    #[rustfmt::skip]
     fn new(m: &Kernel) -> Self {
         // A cb a role waits on before it publishes it is loop-carried: the wait
         // of trip i consumes the push of trip i-1, so the body enters with one
@@ -366,8 +543,15 @@ impl Pace {
                     continue;
                 }
                 match op {
-                    Op::CbWait { cb, n } | Op::CbPop { cb, n } => { if !pushed.contains(&cb.0) { let e = waiting.entry(cb.0).or_insert(0); *e = (*e).max(*n); } }
-                    Op::CbPush { cb, .. } => { pushed.insert(cb.0); }
+                    Op::CbWait { cb, n } | Op::CbPop { cb, n } => {
+                        if !pushed.contains(&cb.0) {
+                            let e = waiting.entry(cb.0).or_insert(0);
+                            *e = (*e).max(*n);
+                        }
+                    }
+                    Op::CbPush { cb, .. } => {
+                        pushed.insert(cb.0);
+                    }
                     _ => {}
                 }
             }
@@ -703,12 +887,21 @@ fn symbolic_trips(m: &Kernel) -> u32 {
 
 /// Refuse a machine kernel whose launch cannot finish.
 impl Kernel {
-    #[rustfmt::skip]
     pub fn check_deadlock(&self) -> Result<(), ttStatus> {
         check_niu_barriers(self)?;
         match self.stalled() {
             Ok(()) => Ok(()),
-            Err(blocked) => { eprintln!("skamandros: deadlock deadlock, every core is blocked:"); for (core, op) in blocked { match op { Some(op) => eprintln!("  {core:?}: {op:?}"), None => eprintln!("  {core:?}: finished"), } } eprintln!("libskamandros: the roles' waits form a cycle"); Err(ttStatus::TT_ERROR_CB_DEADLOCK) }
+            Err(blocked) => {
+                eprintln!("skamandros: deadlock deadlock, every core is blocked:");
+                for (core, op) in blocked {
+                    match op {
+                        Some(op) => eprintln!("  {core:?}: {op:?}"),
+                        None => eprintln!("  {core:?}: finished"),
+                    }
+                }
+                eprintln!("libskamandros: the roles' waits form a cycle");
+                Err(ttStatus::TT_ERROR_CB_DEADLOCK)
+            }
         }
     }
 }
@@ -727,7 +920,6 @@ impl Kernel {
 /// is legal: its target is the seed, which is already met. The seed itself is
 /// the encoder's prologue, once per program, and is asserted by the encoder
 /// tests.
-#[rustfmt::skip]
 fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
     use crate::riscv::reg;
     use tt_isa::arch::blackhole::noc::niu::initiator;
@@ -748,14 +940,34 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
                     }
                     match op {
                         Op::Increment { reg: r } if *r == reg::S5 => pending = true,
-                        Op::Li { reg: r, value } => { last_li.insert(*r, *value); }
+                        Op::Li { reg: r, value } => {
+                            last_li.insert(*r, *value);
+                        }
                         // The peephole pass materialises a 12-bit literal as the
                         // one-word hardware `addi x, x0, imm`; it is the same
                         // constant for this control-word check.
-                        Op::Addi { d: r, s, imm } if *s == crate::riscv::reg::ZERO => { last_li.insert(*r, *imm as u32); }
-                        Op::Sw { value, at, .. } if *at == initiator::CMD_CTRL as i32 => { if last_li.get(value) == Some(&1) { pending = false; } }
-                        Op::NiuReadsFlushed { issued: r, .. } => { if core != Core::Reader || *r != reg::S5 || pending { eprintln!( "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves" ); return Err(ttStatus::TT_ERROR_CB_DEADLOCK); } }
-                        Op::NiuWritesFlushed { issued: r, .. } if (core != Core::Writer || *r != reg::S5 || pending) => { eprintln!( "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves" ); return Err(ttStatus::TT_ERROR_CB_DEADLOCK); }
+                        Op::Addi { d: r, s, imm } if *s == crate::riscv::reg::ZERO => {
+                            last_li.insert(*r, *imm as u32);
+                        }
+                        Op::Sw { value, at, .. } if *at == initiator::CMD_CTRL as i32 => {
+                            if last_li.get(value) == Some(&1) {
+                                pending = false;
+                            }
+                        }
+                        Op::NiuReadsFlushed { issued: r, .. } => {
+                            if core != Core::Reader || *r != reg::S5 || pending {
+                                eprintln!(
+                                    "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                                );
+                                return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
+                            }
+                        }
+                        Op::NiuWritesFlushed { issued: r, .. } if (core != Core::Writer || *r != reg::S5 || pending) => {
+                            eprintln!(
+                                "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
+                            );
+                            return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
+                        }
                         _ => {}
                     }
                 }

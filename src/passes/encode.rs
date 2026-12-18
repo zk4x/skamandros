@@ -253,7 +253,6 @@ struct ControlTargets {
 }
 
 impl ControlTargets {
-    #[rustfmt::skip]
     fn for_ops(ops: &[(OpId, Op)]) -> Self {
         let mut targets = Self::default();
         let mut pos_of: HashMap<OpId, usize> = HashMap::new();
@@ -262,8 +261,15 @@ impl ControlTargets {
         }
         for (i, (_, op)) in ops.iter().enumerate() {
             match *op {
-                Op::VirtJal { target, .. } => { targets.jump_targets.insert(target); if pos_of.get(&target).is_some_and(|&top| top < i) { targets.loop_heads.insert(target); } }
-                Op::VirtBgeu { target, .. } => { targets.loop_ends.insert(target); }
+                Op::VirtJal { target, .. } => {
+                    targets.jump_targets.insert(target);
+                    if pos_of.get(&target).is_some_and(|&top| top < i) {
+                        targets.loop_heads.insert(target);
+                    }
+                }
+                Op::VirtBgeu { target, .. } => {
+                    targets.loop_ends.insert(target);
+                }
                 Op::VirtBne { .. } => {}
                 _ => {}
             }
@@ -388,7 +394,6 @@ fn timeline_probe(out: &mut Stream, ops: &[(OpId, Op)], pos: usize) {
     out.rv(rv::addi(reg::SP, reg::SP, 16));
 }
 
-#[rustfmt::skip]
 fn timeline_role_name(role: u8) -> &'static str {
     match role {
         6 => "reader",
@@ -396,7 +401,10 @@ fn timeline_role_name(role: u8) -> &'static str {
         8 => "math",
         9 => "pack",
         10 => "writer",
-        other => { let _ = other; "unknown" }
+        other => {
+            let _ = other;
+            "unknown"
+        }
     }
 }
 
@@ -409,7 +417,6 @@ fn refuse(status: ttStatus, args: std::fmt::Arguments<'_>) -> ttStatus {
 
 /// Encode one integer-scratch op. Returns `false` when `op` is not one, so a
 /// role encoder can fall through to its own instruction set.
-#[rustfmt::skip]
 fn encode_int(op: &Op, out: &mut Stream, targets: &mut ControlTargets, core_info: u32) -> Result<bool, ttStatus> {
     match op.clone() {
         Op::Li { reg, value } => out.li(reg, value),
@@ -429,9 +436,23 @@ fn encode_int(op: &Op, out: &mut Stream, targets: &mut ControlTargets, core_info
         // Symbolic branches: a long conditional branch inverts the condition
         // over the `jal` to the target, and an unconditional one is a `jal`.
         // Their word offsets resolve after the role is laid out.
-        Op::VirtBne { a, b, target } => { out.rv(rv::beq(a, b, 8)); let site = out.len(); out.rv(rv::jal(reg::ZERO, 0)); targets.pending.push((site, reg::ZERO, target)); }
-        Op::VirtBgeu { a, b, target } => { out.rv(rv::bltu(a, b, 8)); let site = out.len(); out.rv(rv::jal(reg::ZERO, 0)); targets.pending.push((site, reg::ZERO, target)); }
-        Op::VirtJal { d, target } => { let site = out.len(); out.rv(rv::jal(d, 0)); targets.pending.push((site, d, target)); }
+        Op::VirtBne { a, b, target } => {
+            out.rv(rv::beq(a, b, 8));
+            let site = out.len();
+            out.rv(rv::jal(reg::ZERO, 0));
+            targets.pending.push((site, reg::ZERO, target));
+        }
+        Op::VirtBgeu { a, b, target } => {
+            out.rv(rv::bltu(a, b, 8));
+            let site = out.len();
+            out.rv(rv::jal(reg::ZERO, 0));
+            targets.pending.push((site, reg::ZERO, target));
+        }
+        Op::VirtJal { d, target } => {
+            let site = out.len();
+            out.rv(rv::jal(d, 0));
+            targets.pending.push((site, d, target));
+        }
         // A full fence: the `MOP_CFG` words must be visible to the expander
         // before the `MOP` that reads them reaches it (`tt-firmware`'s
         // `load_mop_config` is the nine stores and then its `publish()`).
@@ -449,23 +470,60 @@ fn encode_int(op: &Op, out: &mut Stream, targets: &mut ControlTargets, core_info
         // Plain RISC-V like the store above, so shared for the same reason:
         // an expand's arrival flag is polled by whatever core consumes the
         // page, which is not always the reader.
+        Op::L1PollNonZero { base, reg } => {
+            let top = out.len();
+            out.rv(0x0ff0_000f);
+            out.rv(rv::lw(reg, base, 0));
             // `reg = (reg == 0)`; loop while it is 1.
-        Op::L1PollNonZero { base, reg } => { let top = out.len(); out.rv(0x0ff0_000f); out.rv(rv::lw(reg, base, 0)); out.rv(rv::sltiu(reg, reg, 1)); let here = out.len(); out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4)); }
-        Op::L1PollBelow { base, reg, bound } => { let top = out.len(); out.rv(0x0ff0_000f); out.rv(rv::lw(reg, base, 0)); let here = out.len(); out.rv(rv::bltu(reg, bound, ((top as i32) - (here as i32)) * 4)); }
+            out.rv(rv::sltiu(reg, reg, 1));
+            let here = out.len();
+            out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4));
+        }
+        Op::L1PollBelow { base, reg, bound } => {
+            let top = out.len();
+            out.rv(0x0ff0_000f);
+            out.rv(rv::lw(reg, base, 0));
+            let here = out.len();
+            out.rv(rv::bltu(reg, bound, ((top as i32) - (here as i32)) * 4));
+        }
+        Op::L1Post { at } => {
             // The address is a compile-time L1 word (`plan_cbs`), so no
             // register has to carry it across the program: load it here, set
             // the flag. The `TensixSync` immediately before this op is what
             // orders the engine work the flag announces.
-        Op::L1Post { at } => { out.li(reg::T0, at); out.li(reg::T1, 1); out.rv(rv::sw(reg::T1, reg::T0, 0)); }
+            out.li(reg::T0, at);
+            out.li(reg::T1, 1);
+            out.rv(rv::sw(reg::T1, reg::T0, 0));
+        }
+        Op::L1WaitFree { at } => {
             // Wait until the consumer has taken the flag. Every poll flushes
             // the L0 data cache (`invalidate_l1_cache` is `fence` on
             // Blackhole): the word is written by another thread.
-        Op::L1WaitFree { at } => { out.li(reg::T0, at); let top = out.len(); out.rv(FENCE); out.rv(rv::lw(reg::T1, reg::T0, 0)); let here = out.len(); out.rv(rv::bne(reg::T1, reg::ZERO, ((top as i32) - (here as i32)) * 4)); }
+            out.li(reg::T0, at);
+            let top = out.len();
+            out.rv(FENCE);
+            out.rv(rv::lw(reg::T1, reg::T0, 0));
+            let here = out.len();
+            out.rv(rv::bne(reg::T1, reg::ZERO, ((top as i32) - (here as i32)) * 4));
+        }
+        Op::L1Wait { at } => {
             // Wait for the producer's post, then take it (clear the flag),
             // exactly where `SEMWAIT`+`SEMGET` sat: before the consumer's next
             // access.
-        Op::L1Wait { at } => { out.li(reg::T0, at); let top = out.len(); out.rv(FENCE); out.rv(rv::lw(reg::T1, reg::T0, 0)); out.rv(rv::sltiu(reg::T1, reg::T1, 1)); let here = out.len(); out.rv(rv::bne(reg::T1, reg::ZERO, ((top as i32) - (here as i32)) * 4)); out.li(reg::T1, 0); out.rv(rv::sw(reg::T1, reg::T0, 0)); }
-        Op::LoadCoord { reg, axis } => { out.li(reg, core_info + u32::from(axis) * 4); out.rv(rv::lw(reg, reg, 0)); }
+            out.li(reg::T0, at);
+            let top = out.len();
+            out.rv(FENCE);
+            out.rv(rv::lw(reg::T1, reg::T0, 0));
+            out.rv(rv::sltiu(reg::T1, reg::T1, 1));
+            let here = out.len();
+            out.rv(rv::bne(reg::T1, reg::ZERO, ((top as i32) - (here as i32)) * 4));
+            out.li(reg::T1, 0);
+            out.rv(rv::sw(reg::T1, reg::T0, 0));
+        }
+        Op::LoadCoord { reg, axis } => {
+            out.li(reg, core_info + u32::from(axis) * 4);
+            out.rv(rv::lw(reg, reg, 0));
+        }
         Op::IArith { op, d, a, b } => match op {
             IOp::Add => out.rv(rv::add(d, a, b)),
             IOp::Sub => out.rv(rv::sub(d, a, b)),
@@ -487,8 +545,14 @@ fn encode_int(op: &Op, out: &mut Stream, targets: &mut ControlTargets, core_info
             IOp::Slt => out.rv(rv::slt(d, a, b)),
             // `eq`/`ne` are two words: the difference, then "is it zero" /
             // "is it not zero". A bool scalar is `1`/`0`, so no widening step.
-            IOp::Eq => { out.rv(rv::xor(d, a, b)); out.rv(rv::sltiu(d, d, 1)); }
-            IOp::Ne => { out.rv(rv::xor(d, a, b)); out.rv(rv::sltu(d, reg::ZERO, d)); }
+            IOp::Eq => {
+                out.rv(rv::xor(d, a, b));
+                out.rv(rv::sltiu(d, d, 1));
+            }
+            IOp::Ne => {
+                out.rv(rv::xor(d, a, b));
+                out.rv(rv::sltu(d, reg::ZERO, d));
+            }
         },
         _ => return Ok(false),
     }
@@ -591,7 +655,6 @@ fn encode_of(m: &Kernel, tail: bool) -> Result<Words, ttStatus> {
 /// high word, `a6` = the CB interface table. The reader runs on RISCV B and the
 /// writer on RISCV NC, and the two data movers use opposite NoCs
 /// (`brisc_noc_id = 1 - ncrisc's`).
-#[rustfmt::skip]
 fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Result<(), ttStatus> {
     let ops: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
     if ops.is_empty() {
@@ -610,23 +673,34 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     // `s10`/`s11`, held across the copy's requests.
     out.keep_callee(&[reg::S10, reg::S11]);
     match m.target {
+        Target::Blackhole => {
             // Both movers keep a software count in `s5`: the reader its reads
             // (`noc_reads_num_issued`), the writer the acknowledgements its writes
             // expect (`noc_nonposted_writes_acked`).
-        Target::Blackhole => { out.keep_callee(&[reg::S5]); }
+            out.keep_callee(&[reg::S5]);
+        }
         Target::Quasar => {}
     }
     let niu = if outbound { Niu::Noc1 } else { Niu::Noc0 };
     out.asm(|a| {
         match m.target {
+            Target::Blackhole => {
                 // `t5` is the initiator's register block, `t3` this tile's own NoC
                 // word; a Quasar mover has neither, so it only reads its cb table.
+                a.li(reg::T5, niu.base() as u32);
+                a.word(rv::lw(reg::T3, reg::A0, crate::passes::mover::ARG_TILE as i32 * 4));
                 // `s5` starts where this NIU's own completion counter stands: for
                 // the reader `RD_RESP_RECEIVED` (tt-metal's
                 // `noc_reads_num_issued`), for the writer `WR_ACK_RECEIVED`
                 // (`noc_nonposted_writes_acked`), both seeded by
                 // `noc_local_state_init`.
-            Target::Blackhole => { a.li(reg::T5, niu.base() as u32); a.word(rv::lw(reg::T3, reg::A0, crate::passes::mover::ARG_TILE as i32 * 4)); let seeded = if outbound { tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED } else { tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED }; a.word(rv::lw(reg::S5, reg::T5, seeded as i32)); }
+                let seeded = if outbound {
+                    tt_isa::arch::blackhole::noc::niu::WR_ACK_RECEIVED
+                } else {
+                    tt_isa::arch::blackhole::noc::niu::RD_RESP_RECEIVED
+                };
+                a.word(rv::lw(reg::S5, reg::T5, seeded as i32));
+            }
             Target::Quasar => {}
         }
         a.word(rv::lw(reg::A6, reg::A0, crate::passes::mover::ARG_IFACE as i32 * 4));
@@ -656,11 +730,19 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
             // answered. The counter is cumulative from reset and `issued` was
             // seeded from it when the program started, so the comparison holds
             // whatever a previous launch left behind.
+            Op::NiuReadsFlushed { received, issued } => {
                 // `Counters.md:42-43`: after writing `NOC_CMD_CTRL`, read it
                 // back before the first counter read, or the counter read may
                 // be ordered before the issue and see a stale value.
                 // `SKAM_NO_FENCE` is the control that omits it (see `fence`).
-            Op::NiuReadsFlushed { received, issued } => { if fence { out.rv(rv::lw(reg::T4, reg::T5, tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32)); } let top = out.len(); out.rv(rv::lw(reg::T4, reg::T5, received)); let here = out.len(); out.rv(rv::bne(reg::T4, issued, ((top as i32) - (here as i32)) * 4)); }
+                if fence {
+                    out.rv(rv::lw(reg::T4, reg::T5, tt_isa::arch::blackhole::noc::niu::initiator::CMD_CTRL as i32));
+                }
+                let top = out.len();
+                out.rv(rv::lw(reg::T4, reg::T5, received));
+                let here = out.len();
+                out.rv(rv::bne(reg::T4, issued, ((top as i32) - (here as i32)) * 4));
+            }
             // The writer's barrier: the ack count first (tt-metal's
             // `ncrisc_noc_nonposted_writes_flushed`), then this NIU's per-ID
             // level (the counter `firmware/src/lib.rs::drain` uses for the same
@@ -707,7 +789,12 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
             } else {
                 issue::cmdbuf_issue(buffer)
             }),
-            Op::RoccPoll { write, reg } => { let top = out.len(); out.rv(if write { issue::scmdbuf_wr_sent(reg) } else { issue::scmdbuf_tr_ack(reg) }); let here = out.len(); out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4)); }
+            Op::RoccPoll { write, reg } => {
+                let top = out.len();
+                out.rv(if write { issue::scmdbuf_wr_sent(reg) } else { issue::scmdbuf_tr_ack(reg) });
+                let here = out.len();
+                out.rv(rv::bne(reg, reg::ZERO, ((top as i32) - (here as i32)) * 4));
+            }
             // The cb operations are ordinary ops of the machine kernel: the
             // lowering puts each one on the core that performs it. (The L1
             // polls live in `encode_int` for the same reason.)
@@ -727,7 +814,9 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
                 rv::cb::pop_front(a, reg::A6, u32::from(cb.0), n, [reg::T0, reg::T1, reg::T2, reg::T6])?;
                 Ok(())
             })?,
-            other => { return Err(refuse(ttStatus::TT_ERROR_MOVER_PROGRAM, format_args!("the mover program has no encoding for {other:?}"))); }
+            other => {
+                return Err(refuse(ttStatus::TT_ERROR_MOVER_PROGRAM, format_args!("the mover program has no encoding for {other:?}")));
+            }
         }
     }
     targets.finish(out)?;
@@ -751,7 +840,10 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     .into_iter()
     .filter(|r| {
         out.elems.iter().any(|e| match e {
-            Elem::Riscv(w) => { let r = u32::from(*r); ((w >> 7) & 31) == r || ((w >> 15) & 31) == r || ((w >> 20) & 31) == r }
+            Elem::Riscv(w) => {
+                let r = u32::from(*r);
+                ((w >> 7) & 31) == r || ((w >> 15) & 31) == r || ((w >> 20) & 31) == r
+            }
             _ => false,
         })
     })
@@ -826,20 +918,22 @@ fn done_check(out: &mut Stream, done: u32) -> Result<(), ttStatus> {
     Ok(())
 }
 
-#[rustfmt::skip]
 fn encode_mop_sync(out: &mut Stream) -> Result<(), ttStatus> {
     let done = match <Blackhole as Arch>::SPECIALS {
         tt_isa::arch::Specials::Blackhole(s) => s.mop_expander_done_check,
-        tt_isa::arch::Specials::Quasar => { return Err(crate::status::internal_bug("encode: a MOP sync reached a Quasar machine kernel")); }
+        tt_isa::arch::Specials::Quasar => {
+            return Err(crate::status::internal_bug("encode: a MOP sync reached a Quasar machine kernel"));
+        }
     };
     done_check(out, done as u32)
 }
 
-#[rustfmt::skip]
 fn encode_tensix_sync(out: &mut Stream) -> Result<(), ttStatus> {
     let done = match <Blackhole as Arch>::SPECIALS {
         tt_isa::arch::Specials::Blackhole(s) => s.coprocessor_done_check,
-        tt_isa::arch::Specials::Quasar => { return Err(crate::status::internal_bug("encode: a Tensix sync reached a Quasar machine kernel")); }
+        tt_isa::arch::Specials::Quasar => {
+            return Err(crate::status::internal_bug("encode: a Tensix sync reached a Quasar machine kernel"));
+        }
     };
     done_check(out, done as u32)
 }
@@ -882,11 +976,12 @@ fn semaphore(index: u8) -> Result<Semaphore, ttStatus> {
 /// The RISC-V address of semaphore `index`'s `SemaphoreAccess` word: a load
 /// reads its value, a store of an even value posts it and of an odd one gets
 /// it (`tt-isa/src/tensix.rs`, "RISCV access to semaphores").
-#[rustfmt::skip]
 fn semaphore_access(index: u8) -> u64 {
     let base = match <Blackhole as Arch>::SPECIALS {
         tt_isa::arch::Specials::Blackhole(s) => s.semaphore_access,
-        tt_isa::arch::Specials::Quasar => { unreachable!("a Quasar machine kernel has no Blackhole semaphore-access word") }
+        tt_isa::arch::Specials::Quasar => {
+            unreachable!("a Quasar machine kernel has no Blackhole semaphore-access word")
+        }
     };
     base + 4 * u64::from(index)
 }
@@ -897,13 +992,20 @@ fn semaphore_access(index: u8) -> u64 {
 
 /// The semaphore ops every Blackhole compute role encodes identically. Returns
 /// `false` when `op` is not one, so a role encoder can fall through.
-#[rustfmt::skip]
 fn encode_sem(op: &Op, out: &mut Stream) -> Result<bool, ttStatus> {
     match op.clone() {
-        Op::SemWait { sem, .. } => { out.extend(sync::take(semaphore(sem)?, Before::EVERYTHING)); }
-        Op::SemWaitNoGet { sem, .. } => { out.push(sync::wait_nonzero(semaphore(sem)?, Before::EVERYTHING)); }
-        Op::SemGet { sem } => { out.push(sync::get(semaphore(sem)?)); }
-        Op::SemWaitFree { sem } => { out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING)); }
+        Op::SemWait { sem, .. } => {
+            out.extend(sync::take(semaphore(sem)?, Before::EVERYTHING));
+        }
+        Op::SemWaitNoGet { sem, .. } => {
+            out.push(sync::wait_nonzero(semaphore(sem)?, Before::EVERYTHING));
+        }
+        Op::SemGet { sem } => {
+            out.push(sync::get(semaphore(sem)?));
+        }
+        Op::SemWaitFree { sem } => {
+            out.push(sync::wait_below_max(semaphore(sem)?, Before::EVERYTHING));
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -912,17 +1014,25 @@ fn encode_sem(op: &Op, out: &mut Stream) -> Result<bool, ttStatus> {
 /// The control ops the unpacker and the packer encode identically: the config
 /// and MOP words, the engine drains and the syncs. Returns `false` when `op`
 /// is not one, so a role encoder can fall through.
-#[rustfmt::skip]
 fn encode_ctrl(op: &Op, out: &mut Stream) -> Result<bool, ttStatus> {
     match op.clone() {
         Op::Wrcfg { input, cfg } => out.push(backend::write_word(u32::from(input), cfg).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?),
         Op::Stallwait { block, cond } => out.push(backend::stallwait(block, cond).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?),
-        Op::Mop { template, count, mask_lo } => { out.push(backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?) }
+        Op::Mop { template, count, mask_lo } => {
+            out.push(backend::mop(u32::from(template), u32::from(count), u32::from(mask_lo)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?)
+        }
         Op::MopCfg { mask_hi } => out.push(backend::mop_cfg(u32::from(mask_hi)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?),
         Op::RdCfg { gpr, cfg } => out.push(encode::rdcfg(u32::from(gpr), u32::from(cfg)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?),
         Op::AddDmaReg { d, a, b } => out.push(encode::adddmareg(u32::from(d), u32::from(a), u32::from(b)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?),
-        Op::Replay { index, count, exec, load } => { out.push(encode::replay(u32::from(index), u32::from(count), u32::from(exec), u32::from(load)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?) }
-        Op::WaitUnpacker { unit } => { out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?); if unit == 1 { out.push(tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?); } }
+        Op::Replay { index, count, exec, load } => {
+            out.push(encode::replay(u32::from(index), u32::from(count), u32::from(exec), u32::from(load)).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?)
+        }
+        Op::WaitUnpacker { unit } => {
+            out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+            if unit == 1 {
+                out.push(tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+            }
+        }
         Op::WaitPacker => out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?),
         Op::Nop => out.push(backend::nop()),
         Op::TensixSync => encode_tensix_sync(out)?,
@@ -1010,7 +1120,6 @@ struct UnpackState {
     override_set: Option<bool>,
 }
 
-#[rustfmt::skip]
 fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_info: u32, tail: bool) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
@@ -1084,7 +1193,19 @@ fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core
         }
         match op.clone() {
             Op::Setdst { reg } => state.dst_row = u32::from(reg) * DstId::ROWS,
-            Op::Setadcx { unit, first, count } | Op::SetadcxWord { unit, first, count } => { let word = matches!(*op, Op::SetadcxWord { .. }); let kind = if word { "SetadcxWord" } else { "Setadcx" }; if count == 0 { return Err(refuse(ttStatus::TT_ERROR_UNPACK_ZERO_RANGE, format_args!("{kind} on unit {unit} has count 0"))); } let u = usize::from(unit); state.x0[u] = first; state.x1[u] = first + count - 1; if word { out.push(set_adc_x_unpack(unit, first, first + count - 1)?); } }
+            Op::Setadcx { unit, first, count } | Op::SetadcxWord { unit, first, count } => {
+                let word = matches!(*op, Op::SetadcxWord { .. });
+                let kind = if word { "SetadcxWord" } else { "Setadcx" };
+                if count == 0 {
+                    return Err(refuse(ttStatus::TT_ERROR_UNPACK_ZERO_RANGE, format_args!("{kind} on unit {unit} has count 0")));
+                }
+                let u = usize::from(unit);
+                state.x0[u] = first;
+                state.x1[u] = first + count - 1;
+                if word {
+                    out.push(set_adc_x_unpack(unit, first, first + count - 1)?);
+                }
+            }
             Op::Setadczw { u0, u1, z0, z1, w0, w1 } => {
                 let mut entry = encode::Setadczw::ZERO;
                 if u0 {
@@ -1163,8 +1284,12 @@ fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core
                 }
                 let mut words = ConfigWords::new();
                 match cfg {
-                    UnpackCfg::Src { dtype, haloize, add_dest_cntr, ch1_z_stride } => { src_unpack_config(&mut words, unit, dtype, haloize, add_dest_cntr, ch1_z_stride, tail)? }
-                    UnpackCfg::DstId { elements, row, add_dest_cntr, ch1_z_stride, .. } => { unpack_config(&mut words, elements, row, dtype, dst_is_16_bit, add_dest_cntr, ch1_z_stride, tail)? }
+                    UnpackCfg::Src { dtype, haloize, add_dest_cntr, ch1_z_stride } => {
+                        src_unpack_config(&mut words, unit, dtype, haloize, add_dest_cntr, ch1_z_stride, tail)?
+                    }
+                    UnpackCfg::DstId { elements, row, add_dest_cntr, ch1_z_stride, .. } => {
+                        unpack_config(&mut words, elements, row, dtype, dst_is_16_bit, add_dest_cntr, ch1_z_stride, tail)?
+                    }
                 }
                 // Write the bank through `SETDMAREG`/`WRCFG`, the same
                 // encoded configuration program the math and pack roles use.
@@ -1180,10 +1305,24 @@ fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core
                 continue;
             }
             Op::SetDmaReg { value, target, high } => set_dma_reg(out, value, target, high)?,
+            Op::Unpacr { unit, count, flip, addr_mode } => {
+                if count == 0 {
+                    return Err(refuse(ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS, format_args!("Unpacr on unit {unit} has count 0")));
+                }
+                let u = usize::from(unit);
+                state.x0[u] = 0;
+                state.x1[u] = count - 1;
+                out.push(set_adc_x_unpack(unit, state.x0[u], state.x1[u])?);
                 // Always named: the address counters outlive the program, so a
                 // face a previous kernel left behind would be read again.
-            Op::Unpacr { unit, count, flip, addr_mode } => { if count == 0 { return Err(refuse(ttStatus::TT_ERROR_UNPACK_ZERO_ELEMENTS, format_args!("Unpacr on unit {unit} has count 0"))); } let u = usize::from(unit); state.x0[u] = 0; state.x1[u] = count - 1; out.push(set_adc_x_unpack(unit, state.x0[u], state.x1[u])?); out.push(set_adc_z_unpack(unit, state.face[u])?); out.push(unpack_instruction(unit, flip, addr_mode)?); }
+                out.push(set_adc_z_unpack(unit, state.face[u])?);
+                out.push(unpack_instruction(unit, flip, addr_mode)?);
+            }
             Op::UnpacrWord { unit, flip, addr_mode } => out.push(unpack_instruction(unit, flip, addr_mode)?),
+            Op::UnpacrNopSetDvalid { unit } => {
+                if unit > 1 {
+                    return Err(refuse(ttStatus::TT_ERROR_UNPACR, format_args!("UnpacrNopSetDvalid names unpacker {unit}, which is not 0 or 1")));
+                }
                 // tt-metal's `_llk_unpack_set_srcb_dummy_valid_`:
                 // `TTI_UNPACR_NOP(unit, 0, 0, SET_DVALID, 0, 1, 0, 0, UNP_ZEROSRC)`.
                 // tt-isa's `UNPACR_NOP_ZEROSRC_BH` carries the zero source and
@@ -1192,29 +1331,45 @@ fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core
                 // together with a clearing mode ttsim refuses. The word here is
                 // the one tt-metal emits, and `tensix_decode_unpacr_nop` accepts
                 // it (`unpack_pop=1`, `src_clr_val_ctrl=0`).
-            Op::UnpacrNopSetDvalid { unit } => { if unit > 1 { return Err(refuse(ttStatus::TT_ERROR_UNPACR, format_args!("UnpacrNopSetDvalid names unpacker {unit}, which is not 0 or 1"))); } let nop = encode::unpacr_nop_zerosrc(u32::from(unit), 1, 0, 0).map_err(|_| ttStatus::TT_ERROR_UNPACR)?; out.push(Instruction::new(nop.word() | (1 << 8), nop.def())); }
+                let nop = encode::unpacr_nop_zerosrc(u32::from(unit), 1, 0, 0).map_err(|_| ttStatus::TT_ERROR_UNPACR)?;
+                out.push(Instruction::new(nop.word() | (1 << 8), nop.def()));
+            }
+            Op::UnpacrFace { .. } => {
                 // `UNPACR_FACE` is a Quasar instruction: Blackhole's `UNPACR`
                 // has no face operands, so there is no word to emit here. The
                 // lowering only emits it on the Quasar target; reaching this
                 // arm is an internal bug, named.
-            Op::UnpacrFace { .. } => { return Err(crate::status::internal_bug("encode: UnpacrFace reached the Blackhole unpacker program; `UNPACR_FACE` is Quasar-only")); }
+                return Err(crate::status::internal_bug("encode: UnpacrFace reached the Blackhole unpacker program; `UNPACR_FACE` is Quasar-only"));
+            }
+            Op::CbWait { cb, n } => {
                 // A circular-buffer operation can move a cb's pointer; the base words no longer
                 // name the pages they were computed from.
-            Op::CbWait { cb, n } => { out.asm(|a| rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?; }
+                out.asm(|a| rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
+            }
+            Op::CbPop { cb, n } => {
                 // The page is only free once both unpackers have read it.
+                out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
                 // A page the Matrix Unit read is released only once its own
                 // unpacker has drained too.
+                out.push(tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.asm(|a| {
                     // `pop_front` is RISC-V `lw`/`sh`, which a pushed
                     // `STALLWAIT` does not hold back: without the coprocessor
                     // drain the page is acked while the `UNPACR` may still be
                     // reading it, and the producer refills it under the
                     // unpacker. The packer's push drains the same way.
-            Op::CbPop { cb, n } => { out.push(wait_for_unpacker0(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?); out.push(tt_isa::arch::blackhole::backend::wait_for_unpacker1(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?); out.asm(|a| { rv::coprocessor_done(a); rv::cb::pop_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]) })?; }
+                    rv::coprocessor_done(a);
+                    rv::cb::pop_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6])
+                })?;
+            }
+            Op::CbReserve { cb, n } => {
                 // A circular-buffer operation can move a cb's pointer; the base words no longer
                 // name the pages they were computed from. The unpacker is the
                 // producer here: it evaluates a computed scalar itself and
                 // publishes one page per trip (`stage_computed_scalar`).
-            Op::CbReserve { cb, n } => { out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?; }
+                out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
+            }
+            Op::CbPush { cb, n } => {
                 // The count this push publishes says the page is *readable*.
                 // `PACR` only enqueues it: the packer retires it later, so the
                 // push has to wait for the pipeline to drain first, exactly as
@@ -1223,28 +1378,44 @@ fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core
                 // consumer's `cb_wait_front` can pass on the count and its
                 // `UNPACR` read the page before the packer wrote it, which is
                 // a value that moves between runs.
-            Op::CbPush { cb, n } => { out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?); out.asm(|a| rv::cb::push_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]))?; }
+                out.push(wait_for_packer(Before::EVERYTHING).map_err(|_| ttStatus::TT_ERROR_STALLWAIT)?);
+                out.asm(|a| rv::cb::push_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]))?;
+            }
+            Op::SemPost { sem } => {
                 // The data a post announces must have *finished*, not merely
                 // been issued: `SEMPOST` can run as soon as the Sync Unit sees
                 // it, so the pipelines that write this role's operands drain
                 // first (tt-isa's `post_after`; tt-metal's
                 // `tile_regs_commit`'s `STALLWAIT(PACK, MATH)`). Both unpackers
                 // write `Src` here, so both drain.
-            Op::SemPost { sem } => { out.extend(post_after_drained(cond::UNPACKER0_BUSY | cond::UNPACKER1_BUSY, semaphore(sem)?)?); }
+                out.extend(post_after_drained(cond::UNPACKER0_BUSY | cond::UNPACKER1_BUSY, semaphore(sem)?)?);
+            }
+            Op::SemPostBare { sem } => {
                 // tt-metal's `semaphore_post` is a RISC store, not `SEMPOST`:
                 // `pc_buf_base[PC_BUF_SEMAPHORE_BASE + sem] = 0`, "LSB clear →
                 // SEMPOST: increment (cap at 15)" (`ckernel.h:268-277`). The
                 // store is what makes the credit visible to the RISC spin
                 // immediately, before the `UNPACR` it belongs to has executed.
-            Op::SemPostBare { sem } => { out.li(reg::T0, semaphore_access(sem) as u32); out.rv(rv::sw(reg::ZERO, reg::T0, 0)); }
+                out.li(reg::T0, semaphore_access(sem) as u32);
+                out.rv(rv::sw(reg::ZERO, reg::T0, 0));
+            }
+            Op::SemPollBelow { sem, bound } => {
                 // tt-metal's `wait_for_next_context`: a RISC spin
                 // `while (semaphore_read(sem) >= bound) {}`
                 // (`cunpack_common.h:163-168`). `semaphore_read` is a plain
                 // load of the semaphore's `SemaphoreAccess` word
                 // (`tt-isa/src/tensix.rs`, "RISCV access to semaphores"); the
                 // loop only touches `T0`, `T1` and `T2`.
-            Op::SemPollBelow { sem, bound } => { out.li(reg::T0, semaphore_access(sem) as u32); out.li(reg::T2, u32::from(bound)); let top = out.len(); out.rv(rv::lw(reg::T1, reg::T0, 0)); let here = out.len(); out.rv(rv::bgeu(reg::T1, reg::T2, ((top as i32) - (here as i32)) * 4)); }
-            other => { return Err(refuse(ttStatus::TT_ERROR_UNPACK_OP, format_args!("the unpacker program has no encoding for {other:?}"))); }
+                out.li(reg::T0, semaphore_access(sem) as u32);
+                out.li(reg::T2, u32::from(bound));
+                let top = out.len();
+                out.rv(rv::lw(reg::T1, reg::T0, 0));
+                let here = out.len();
+                out.rv(rv::bgeu(reg::T1, reg::T2, ((top as i32) - (here as i32)) * 4));
+            }
+            other => {
+                return Err(refuse(ttStatus::TT_ERROR_UNPACK_OP, format_args!("the unpacker program has no encoding for {other:?}")));
+            }
         }
     }
     targets.finish(out)?;
@@ -1311,11 +1482,12 @@ fn thread_config(out: &mut Stream) -> Result<(), ttStatus> {
     Ok(())
 }
 
-#[rustfmt::skip]
 fn thread_entry(field: tt_isa::cfg::ThreadConfigField, value: u16) -> Result<Instruction, ttStatus> {
     let entry = match ThreadConfigEntry::zeroed(field.addr32()).set(field, value) {
         Ok(entry) => entry,
-        Err(_) => { return Err(crate::status::internal_bug(format_args!("encode: thread config value {value} does not fit {field:?}"))); }
+        Err(_) => {
+            return Err(crate::status::internal_bug(format_args!("encode: thread config value {value} does not fit {field:?}")));
+        }
     };
     match entry.encode() {
         Ok(instruction) => Ok(instruction),
@@ -1334,12 +1506,13 @@ fn config_seed(words: &mut ConfigWords, at: u16, value: u32) -> Result<(), ttSta
 }
 
 /// The instructions that write `words` into `Config`, sized to fit.
-#[rustfmt::skip]
 fn config_program(words: &ConfigWords) -> Result<Vec<Instruction>, ttStatus> {
     let mut buf = vec![tt_isa::arch::blackhole::sfpu::nop(); words.program_len()];
     let n = match words.program(SCRATCH_GPR, &mut buf) {
         Ok(n) => n,
-        Err(e) => { return Err(crate::status::internal_bug(format_args!("encode: the config program does not fit its buffer: {e}"))); }
+        Err(e) => {
+            return Err(crate::status::internal_bug(format_args!("encode: the config program does not fit its buffer: {e}")));
+        }
     };
     buf.truncate(n);
     Ok(buf)
@@ -1354,13 +1527,14 @@ fn stallwait(block_mask: u32, condition: u32) -> Result<Instruction, ttStatus> {
 
 /// The `SFPLOAD`/`SFPSTORE` lane format of one element: the conversion the lane
 /// makes on the way in or out.
-#[rustfmt::skip]
 fn lane_format(dtype: DType) -> u32 {
     match dtype {
         DType::F32 | DType::Tf32 => tt_isa::arch::blackhole::sfpu::mod0_fmt::FP32,
         DType::I32 | DType::Bool => tt_isa::arch::blackhole::sfpu::mod0_fmt::INT32,
         DType::Bf16 => tt_isa::arch::blackhole::sfpu::mod0_fmt::BF16,
-        DType::Bf8 | DType::Bf4 => { todo!("a packed element has no lane format: only the unpacker expands it") }
+        DType::Bf8 | DType::Bf4 => {
+            todo!("a packed element has no lane format: only the unpacker expands it")
+        }
     }
 }
 
@@ -1579,7 +1753,6 @@ fn unpack_config(
 /// There is no `f32` `Src` register: an `f32` operand must be named `tf32` in
 /// the program, which `Kernel::check` enforces. One that reaches here anyway
 /// is refused, not silently written as the `tf32` register.
-#[rustfmt::skip]
 fn src_unpack_config(
     words: &mut ConfigWords,
     unit: u8,
@@ -1597,7 +1770,10 @@ fn src_unpack_config(
         // step is needed between the unpack and the Matrix Unit.
         DType::Bf8 => DATA_FORMAT_BFP8_B,
         DType::Bf4 => DATA_FORMAT_BFP4_B,
-        _ => { let _ = dtype; return Err(refuse(ttStatus::TT_ERROR_DATAPATH_DTYPE, format_args!("a Src unpack of dtype {dtype:?}, which has no Src register format"))); }
+        _ => {
+            let _ = dtype;
+            return Err(refuse(ttStatus::TT_ERROR_DATAPATH_DTYPE, format_args!("a Src unpack of dtype {dtype:?}, which has no Src register format")));
+        }
     };
     let haloize = u32::from(haloize);
     let add_dest_cntr = u32::from(add_dest_cntr);
@@ -1773,13 +1949,14 @@ fn set_adc_x_unpack(unit: u8, first: u32, last: u32) -> Result<Instruction, ttSt
     base.x0_val(first).x1_val(last).encode().map_err(|_| ttStatus::TT_ERROR_SETADCXX)
 }
 
-#[rustfmt::skip]
 fn set_adc_z_unpack(unit: u8, face: u32) -> Result<Instruction, ttStatus> {
     let base = encode::Setadczw::ZERO;
     let base = match unit {
         0 => base.u0(1),
         1 => base.u1(1),
-        _ => { return Err(refuse(ttStatus::TT_ERROR_SETADCZW, format_args!("Setadczw names unpacker {unit}, which is not 0 or 1"))); }
+        _ => {
+            return Err(refuse(ttStatus::TT_ERROR_SETADCZW, format_args!("Setadczw names unpacker {unit}, which is not 0 or 1")));
+        }
     };
     base.z0(1).z0_val(face).encode().map_err(|_| ttStatus::TT_ERROR_SETADCZW)
 }
@@ -1837,7 +2014,6 @@ fn encode_math(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
 /// One math op at `row_delta` (always zero now: repeats loop with a runtime
 /// `INCRWC` step instead of unrolling, so nothing steps rows at encode time
 /// anymore).
-#[rustfmt::skip]
 fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream) -> Result<(), ttStatus> {
     fn bad(e: impl std::fmt::Display, op: &Op) -> ttStatus {
         let _ = (e, op);
@@ -1845,65 +2021,149 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
     }
     let bad_isa = |e: tt_isa::isa::EncodeError| bad(e, op);
     match op.clone() {
+        Op::Sfpload { lreg, reg, at, dtype } => {
             // AddrMod 7: tt-metal's SFPU absolute-row entry, zero-advance by
             // the hw-configure invariant the lowering programs at kernel start.
-        Op::Sfpload { lreg, reg, at, dtype } => { out.push(encode::sfpload(u32::from(lreg), lane_format(dtype), 7, dst_row(reg, at, row_delta)).map_err(bad_isa)?); }
-        Op::Sfpstore { lreg, reg, at, dtype } => { out.push(encode::sfpstore(u32::from(lreg), lane_format(dtype), 7, dst_row(reg, at, row_delta)).map_err(bad_isa)?); }
-        Op::LaneConst { lreg, bits } => { let halves = tt_isa::arch::blackhole::sfpu::load_f32(u32::from(lreg), bits).map_err(|e| bad(e, op))?; for i in halves { out.push(i); } }
-        Op::UnarySfp { op: UnarySfpOp::Neg, a, d } => { out.push(encode::sfpmov(u32::from(a), u32::from(d), 1).map_err(bad_isa)?); }
-        Op::UnarySfp { op: UnarySfpOp::Abs, a, d } => { out.push(encode::sfpabs(u32::from(a), u32::from(d), 1).map_err(bad_isa)?); }
-        Op::BinarySfp { op: BinarySfpOp::Add, a, b, d } => { out.push(tt_isa::arch::blackhole::sfpu::add(u32::from(a), u32::from(b), u32::from(d)).map_err(|e| bad(e, op))?); }
-        Op::BinarySfp { op: BinarySfpOp::Sub, a, b, d } => { out.push(tt_isa::arch::blackhole::sfpu::sub(u32::from(a), u32::from(b), u32::from(d)).map_err(|e| bad(e, op))?); }
-        Op::BinarySfp { op: BinarySfpOp::Mul, a, b, d } => { out.push(tt_isa::arch::blackhole::sfpu::mul(u32::from(a), u32::from(b), u32::from(d)).map_err(|e| bad(e, op))?); }
-        Op::BinarySfp { op: BinarySfpOp::BitAnd, a, b, d } => { out.push(encode::sfpand(u32::from(b), u32::from(a), u32::from(d), 1).map_err(bad_isa)?); }
-        Op::BinarySfp { op: BinarySfpOp::BitOr, a, b, d } => { out.push(encode::sfpor(u32::from(b), u32::from(a), u32::from(d), 1).map_err(bad_isa)?); }
-        Op::BinarySfp { op: BinarySfpOp::BitXor, a, b, d } => { out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?); out.push(encode::sfpxor(u32::from(b), u32::from(d)).map_err(bad_isa)?); }
-        Op::UnarySfp { op: UnarySfpOp::BitNot, a, d } => { out.push(encode::sfpnot(u32::from(a), u32::from(d)).map_err(bad_isa)?); }
+            out.push(encode::sfpload(u32::from(lreg), lane_format(dtype), 7, dst_row(reg, at, row_delta)).map_err(bad_isa)?);
+        }
+        Op::Sfpstore { lreg, reg, at, dtype } => {
+            out.push(encode::sfpstore(u32::from(lreg), lane_format(dtype), 7, dst_row(reg, at, row_delta)).map_err(bad_isa)?);
+        }
+        Op::LaneConst { lreg, bits } => {
+            let halves = tt_isa::arch::blackhole::sfpu::load_f32(u32::from(lreg), bits).map_err(|e| bad(e, op))?;
+            for i in halves {
+                out.push(i);
+            }
+        }
+        Op::UnarySfp { op: UnarySfpOp::Neg, a, d } => {
+            out.push(encode::sfpmov(u32::from(a), u32::from(d), 1).map_err(bad_isa)?);
+        }
+        Op::UnarySfp { op: UnarySfpOp::Abs, a, d } => {
+            out.push(encode::sfpabs(u32::from(a), u32::from(d), 1).map_err(bad_isa)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Add, a, b, d } => {
+            out.push(tt_isa::arch::blackhole::sfpu::add(u32::from(a), u32::from(b), u32::from(d)).map_err(|e| bad(e, op))?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Sub, a, b, d } => {
+            out.push(tt_isa::arch::blackhole::sfpu::sub(u32::from(a), u32::from(b), u32::from(d)).map_err(|e| bad(e, op))?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Mul, a, b, d } => {
+            out.push(tt_isa::arch::blackhole::sfpu::mul(u32::from(a), u32::from(b), u32::from(d)).map_err(|e| bad(e, op))?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::BitAnd, a, b, d } => {
+            out.push(encode::sfpand(u32::from(b), u32::from(a), u32::from(d), 1).map_err(bad_isa)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::BitOr, a, b, d } => {
+            out.push(encode::sfpor(u32::from(b), u32::from(a), u32::from(d), 1).map_err(bad_isa)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::BitXor, a, b, d } => {
+            out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
+            out.push(encode::sfpxor(u32::from(b), u32::from(d)).map_err(bad_isa)?);
+        }
+        Op::UnarySfp { op: UnarySfpOp::BitNot, a, d } => {
+            out.push(encode::sfpnot(u32::from(a), u32::from(d)).map_err(bad_isa)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Shl, a, b, d } => {
             // `SFPSHFT` shifts its destination in place, so the value is moved
             // in first and the amount's lane is the `VC` operand.
-        Op::BinarySfp { op: BinarySfpOp::Shl, a, b, d } => { out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?); out.push(encode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(bad_isa)?); }
+            out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
+            out.push(encode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Shr, a, b, d } => {
+            out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
             // A negative amount is the logical right shift; `SFPIADD`'s
             // two's-complement form negates the amount in its own lane
             // (`VC - VD`, with `VC` the integer zero), the same step zyx's
             // `tt_sfp_integer` takes.
-        Op::BinarySfp { op: BinarySfpOp::Shr, a, b, d } => { out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?); out.push(encode::sfpiadd(0, tt_isa::arch::blackhole::sfpu::LREG_ZERO, u32::from(b), 6).map_err(bad_isa)?); out.push(encode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(bad_isa)?); }
+            out.push(encode::sfpiadd(0, tt_isa::arch::blackhole::sfpu::LREG_ZERO, u32::from(b), 6).map_err(bad_isa)?);
+            out.push(encode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::IAdd, a, b, d } => {
             // `SFPIADD` adds into its destination, so one operand is moved in:
             // `VC + VD`. Modifier 4 is `CC_NONE`: the lane flags are not this
             // instruction's business.
-        Op::BinarySfp { op: BinarySfpOp::IAdd, a, b, d } => { out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?); out.push(encode::sfpiadd(0, u32::from(a), u32::from(d), 4).map_err(bad_isa)?); }
+            out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
+            out.push(encode::sfpiadd(0, u32::from(a), u32::from(d), 4).map_err(bad_isa)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::ISub, a, b, d } => {
             // `VC - VD` in two's complement, with the flags left alone (6 is
             // `ARG_2SCOMP_LREG_DST | CC_NONE`).
-        Op::BinarySfp { op: BinarySfpOp::ISub, a, b, d } => { out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?); out.push(encode::sfpiadd(0, u32::from(a), u32::from(d), 6).map_err(bad_isa)?); }
+            out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
+            out.push(encode::sfpiadd(0, u32::from(a), u32::from(d), 6).map_err(bad_isa)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Setexp, a, b, d } => {
             // The exponent comes from the destination lane's low eight bits, so
             // it is moved in first; the sign and mantissa then come from `a`.
-        Op::BinarySfp { op: BinarySfpOp::Setexp, a, b, d } => { out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?); out.push(encode::sfpsetexp(0, u32::from(a), u32::from(d), 0).map_err(bad_isa)?); }
-        Op::SfpGt { mod1, vc, vd, .. } => { out.push(encode::sfpgt(u32::from(vc), u32::from(vd), mod1).map_err(bad_isa)?); }
-        Op::SfpLe { mod1, vc, vd, .. } => { out.push(encode::sfple(u32::from(vc), u32::from(vd), mod1).map_err(bad_isa)?); }
-        Op::SfpMov { a, d } => { out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?); }
-        Op::SfpAbs { mod1, a, d } => { out.push(encode::sfpabs(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?); }
-        Op::SfpCast { mod1, a, d } => { out.push(encode::sfpcast(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?); }
-        Op::SfpExexp { mod1, a, d } => { out.push(encode::sfpexexp(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?); }
-        Op::SfpExman { mod1, a, d } => { out.push(encode::sfpexman(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?); }
-        Op::SfpIadd { imm, a, d, mod1 } => { out.push(encode::sfpiadd(imm, u32::from(a), u32::from(d), mod1).map_err(bad_isa)?); }
+            out.push(encode::sfpmov(u32::from(b), u32::from(d), 0).map_err(bad_isa)?);
+            out.push(encode::sfpsetexp(0, u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
+        }
+        Op::SfpGt { mod1, vc, vd, .. } => {
+            out.push(encode::sfpgt(u32::from(vc), u32::from(vd), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpLe { mod1, vc, vd, .. } => {
+            out.push(encode::sfple(u32::from(vc), u32::from(vd), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpMov { a, d } => {
+            out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
+        }
+        Op::SfpAbs { mod1, a, d } => {
+            out.push(encode::sfpabs(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpCast { mod1, a, d } => {
+            out.push(encode::sfpcast(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpExexp { mod1, a, d } => {
+            out.push(encode::sfpexexp(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpExman { mod1, a, d } => {
+            out.push(encode::sfpexman(u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpIadd { imm, a, d, mod1 } => {
+            out.push(encode::sfpiadd(imm, u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpShft { mod1, amount, a, d } => {
             // `SFPSHFT` shifts its destination in place, so the value moves in
             // first and the amount's lane is `VC`.
-        Op::SfpShft { mod1, amount, a, d } => { out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?); out.push(encode::sfpshft(0, u32::from(amount), u32::from(d), mod1).map_err(bad_isa)?); }
+            out.push(encode::sfpmov(u32::from(a), u32::from(d), 0).map_err(bad_isa)?);
+            out.push(encode::sfpshft(0, u32::from(amount), u32::from(d), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpSetcc { mod1, a } => {
             // `VD` is only the backdoor-load gate, not a destination.
-        Op::SfpSetcc { mod1, a } => { out.push(encode::sfpsetcc(0, u32::from(a), 0, mod1).map_err(bad_isa)?); }
-        Op::SfpEncc { first, second, mod1 } => { out.push(encode::sfpencc(first, second, mod1).map_err(bad_isa)?); }
+            out.push(encode::sfpsetcc(0, u32::from(a), 0, mod1).map_err(bad_isa)?);
+        }
+        Op::SfpEncc { first, second, mod1 } => {
+            out.push(encode::sfpencc(first, second, mod1).map_err(bad_isa)?);
+        }
+        Op::SfpArecip { mod1, a, d } => {
             // `VC` is the value; `VB` is only read by the conditional mode, so
             // it is left zero. The simulator refuses a non-zero `VB` in the
             // unconditional mode (`tensix_sfparecip: imm12_math=4`), which is
             // what made the first `mod` attempt abort.
-        Op::SfpArecip { mod1, a, d } => { out.push(encode::sfparecip(0, u32::from(a), u32::from(d), mod1).map_err(bad_isa)?); }
+            out.push(encode::sfparecip(0, u32::from(a), u32::from(d), mod1).map_err(bad_isa)?);
+        }
+        Op::SfpMul24 { upper, a, b, d } => {
             // `VC` must be the constant zero for the multiply to be a plain
             // 24x24 product (`SFPMUL24.md`: the other modes are noncontractual).
-        Op::SfpMul24 { upper, a, b, d } => { out.push( encode::Sfpmul24::ZERO .va(u32::from(a)) .vb(u32::from(b)) .vc(tt_isa::arch::blackhole::sfpu::LREG_ZERO) .vd(u32::from(d)) .mod1(u32::from(upper)) .encode() .map_err(bad_isa)?, ); }
-        Op::SfpMad { mod1, a, b, c, d } => { out.push(tt_isa::arch::blackhole::sfpu::mad(u32::from(a), u32::from(b), u32::from(c), u32::from(d), mod1).map_err(|e| bad(e, op))?); }
+            out.push(
+                encode::Sfpmul24::ZERO
+                    .va(u32::from(a))
+                    .vb(u32::from(b))
+                    .vc(tt_isa::arch::blackhole::sfpu::LREG_ZERO)
+                    .vd(u32::from(d))
+                    .mod1(u32::from(upper))
+                    .encode()
+                    .map_err(bad_isa)?,
+            );
+        }
+        Op::SfpMad { mod1, a, b, c, d } => {
+            out.push(tt_isa::arch::blackhole::sfpu::mad(u32::from(a), u32::from(b), u32::from(c), u32::from(d), mod1).map_err(|e| bad(e, op))?);
+        }
+        Op::SfpStochRnd { mod1, a, d } => {
             // `VC` is the value. `VB` is the stalling work-around the page
             // describes (repeat `VC`), but the simulator refuses anything but
             // zero there, and it is not read for the result.
-        Op::SfpStochRnd { mod1, a, d } => { out.push(encode::Sfpstochrnd::ZERO.rounding_mode(0).vb(0).vc(u32::from(a)).vd(u32::from(d)).mod1(mod1).encode().map_err(bad_isa)?); }
+            out.push(encode::Sfpstochrnd::ZERO.rounding_mode(0).vb(0).vc(u32::from(a)).vd(u32::from(d)).mod1(mod1).encode().map_err(bad_isa)?);
+        }
         Op::Mvmul {
             reg,
             at,
@@ -1939,14 +2199,31 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                 Bcast::Scalar => (1, 1),
             };
             let encoded = match op {
-                ElwOp::Add => { encode::Elwadd::ZERO.add_dst(u32::from(accum)).broadcast_src_b_row(brow).broadcast_src_b_col0(col).addr_mod(addr_mod).dst_row(row).encode() }
-                ElwOp::Sub => { encode::Elwsub::ZERO.add_dst(u32::from(accum)).broadcast_src_b_row(brow).broadcast_src_b_col0(col).addr_mod(addr_mod).dst_row(row).encode() }
+                ElwOp::Add => {
+                    encode::Elwadd::ZERO.add_dst(u32::from(accum)).broadcast_src_b_row(brow).broadcast_src_b_col0(col).addr_mod(addr_mod).dst_row(row).encode()
+                }
+                ElwOp::Sub => {
+                    encode::Elwsub::ZERO.add_dst(u32::from(accum)).broadcast_src_b_row(brow).broadcast_src_b_col0(col).addr_mod(addr_mod).dst_row(row).encode()
+                }
                 ElwOp::Mul => encode::Elwmul::ZERO.broadcast_src_b_row(brow).broadcast_src_b_col0(col).addr_mod(addr_mod).dst_row(row).encode(),
             };
             out.push(encoded.map_err(bad_isa)?);
         }
-        Op::Gapool { flip_src_b, flip_src_a, addr_mod, reg, at, src_banks: _ } => { out.push(encode::gapool(u32::from(flip_src_b), u32::from(flip_src_a), addr_mod, dst_row(reg, at, row_delta)).map_err(bad_isa)?); }
-        Op::Gmpool { flip_src_b, flip_src_a, addr_mod, arg_max, reg, at, src_banks: _ } => { out.push( encode::Gmpool::ZERO .flip_src_b(u32::from(flip_src_b)) .flip_src_a(u32::from(flip_src_a)) .addr_mod(addr_mod) .arg_max(arg_max) .dst_row(dst_row(reg, at, row_delta)) .encode() .map_err(bad_isa)?, ); }
+        Op::Gapool { flip_src_b, flip_src_a, addr_mod, reg, at, src_banks: _ } => {
+            out.push(encode::gapool(u32::from(flip_src_b), u32::from(flip_src_a), addr_mod, dst_row(reg, at, row_delta)).map_err(bad_isa)?);
+        }
+        Op::Gmpool { flip_src_b, flip_src_a, addr_mod, arg_max, reg, at, src_banks: _ } => {
+            out.push(
+                encode::Gmpool::ZERO
+                    .flip_src_b(u32::from(flip_src_b))
+                    .flip_src_a(u32::from(flip_src_a))
+                    .addr_mod(addr_mod)
+                    .arg_max(arg_max)
+                    .dst_row(dst_row(reg, at, row_delta))
+                    .encode()
+                    .map_err(bad_isa)?,
+            );
+        }
         Op::Movd2b {
             use_dst32b_lo,
             src_row,
@@ -1991,25 +2268,56 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                     .map_err(bad_isa)?,
             );
         }
-        Op::Movb2a { src_a_row, addr_mod, move4_rows, src_b_row } => { out.push(encode::movb2_a(src_a_row, addr_mod, u32::from(move4_rows), src_b_row).map_err(bad_isa)?); }
-        Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at } => { out.push( encode::Mova2D::ZERO .use_dst32b_lo(u32::from(use_dst32b_lo)) .src_row(src_row) .addr_mod(addr_mod) .move8_rows(u32::from(move8_rows)) .dst_row(dst_row(reg, at, row_delta)) .encode() .map_err(bad_isa)?, ); }
-        Op::Trnspsrcb => { out.push(encode::trnspsrcb().map_err(bad_isa)?); }
-        Op::Zerosrc { zero_val, write_mode, bank_mask, clear_src_b, clear_src_a } => { out.push( zerosrc(u32::from(zero_val), u32::from(write_mode), u32::from(bank_mask), u32::from(clear_src_b), u32::from(clear_src_a)).map_err(bad_isa)?, ); }
+        Op::Movb2a { src_a_row, addr_mod, move4_rows, src_b_row } => {
+            out.push(encode::movb2_a(src_a_row, addr_mod, u32::from(move4_rows), src_b_row).map_err(bad_isa)?);
+        }
+        Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at } => {
+            out.push(
+                encode::Mova2D::ZERO
+                    .use_dst32b_lo(u32::from(use_dst32b_lo))
+                    .src_row(src_row)
+                    .addr_mod(addr_mod)
+                    .move8_rows(u32::from(move8_rows))
+                    .dst_row(dst_row(reg, at, row_delta))
+                    .encode()
+                    .map_err(bad_isa)?,
+            );
+        }
+        Op::Trnspsrcb => {
+            out.push(encode::trnspsrcb().map_err(bad_isa)?);
+        }
+        Op::Zerosrc { zero_val, write_mode, bank_mask, clear_src_b, clear_src_a } => {
+            out.push(
+                zerosrc(u32::from(zero_val), u32::from(write_mode), u32::from(bank_mask), u32::from(clear_src_b), u32::from(clear_src_a)).map_err(bad_isa)?,
+            );
+        }
+        Op::AluAccCtrl { fp32, zero_flag_src } => {
             // The `DstId` width the moves address and the denormal policy of the
             // `Src` reads: tt-metal clears `Fp32_enabled` around the high-half
             // `MOVD2B`/`MOVB2D` transposes on Blackhole (issue #449), and keeps
             // source denormals so the low-half bits survive the moves.
+            let mut words = ConfigWords::new();
+            config_set(&mut words, alu::ALU_ACC_CTRL_Fp32_enabled, u32::from(fp32))?;
+            config_set(&mut words, alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, u32::from(zero_flag_src))?;
+            out.extend(config_program(&words)?);
             // The `WRCFG` is a configuration-unit write; nothing on this thread
             // may read the word until it lands. `WRCFG.md`'s own separation is
             // one `NOP` (in `config_program`), which is not a fence: the
             // downstream `MOVD2B`/`MOVB2A` of the transpose read the previous
             // flag for their first face. The config-unit wait `reset_config`
             // uses is the full one.
-        Op::AluAccCtrl { fp32, zero_flag_src } => { let mut words = ConfigWords::new(); config_set(&mut words, alu::ALU_ACC_CTRL_Fp32_enabled, u32::from(fp32))?; config_set(&mut words, alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, u32::from(zero_flag_src))?; out.extend(config_program(&words)?); out.push(stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?); }
+            out.push(stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?);
+        }
+        Op::SrcAFormat { format } => {
             // The moves take `SrcA`'s format while
             // `DISABLE_IMPLIED_SRCA_FMT` is set; the override pair is the
             // field the format switch writes.
-        Op::SrcAFormat { format } => { let mut words = ConfigWords::new(); config_set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcA_override, 1)?; config_set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcA_val, format)?; out.extend(config_program(&words)?); out.push(stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?); }
+            let mut words = ConfigWords::new();
+            config_set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcA_override, 1)?;
+            config_set(&mut words, alu::ALU_FORMAT_SPEC_REG_SrcA_val, format)?;
+            out.extend(config_program(&words)?);
+            out.push(stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?);
+        }
         Op::Setrwc { src_a, src_b, dst, flip_src_a, flip_src_b, dst_cr } => {
             out.push(
                 encode::Setrwc::ZERO
@@ -2027,14 +2335,20 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
                     .map_err(bad_isa)?,
             );
         }
-        Op::Incrwc { src_a, src_b, dst } => { out.push(encode::Incrwc::ZERO.dst_cr(0).src_b_cr(0).src_a_cr(0).dst_inc(dst).src_b_inc(src_b).src_a_inc(src_a).encode().map_err(bad_isa)?); }
+        Op::Incrwc { src_a, src_b, dst } => {
+            out.push(encode::Incrwc::ZERO.dst_cr(0).src_b_cr(0).src_a_cr(0).dst_inc(dst).src_b_inc(src_b).src_a_inc(src_a).encode().map_err(bad_isa)?);
+        }
+        Op::ZeroaccSpecific { reg, row } => {
             // `TTI_ZEROACC(p_zeroacc::CLR_16ROWS, 0, 0, ADDR_MOD_1, where)`:
             // sixteen consecutive rows at `where * 16` (the eltwise binary
             // kernel's normal dest clear, `llk_math_eltwise_binary.h:570-575`
             // — the per-row CLR_SPECIFIC fallback is 16-bit-bank-boundary
             // only, and mode 4 (32b one-row) is not modelled by ttsim).
             // `where` packs four registers per unit: imm10 = reg*4 + row/16.
-        Op::ZeroaccSpecific { reg, row } => { out.push(encode::zeroacc(1, 0, 1, u32::from(reg) * 4 + row / 16).map_err(|e| bad(e, op))?); out.push(backend::stallwait(block::SFPU | block::SYNC, cond::MATRIX_BUSY).map_err(|e| bad(e, op))?); }
+            out.push(encode::zeroacc(1, 0, 1, u32::from(reg) * 4 + row / 16).map_err(|e| bad(e, op))?);
+            out.push(backend::stallwait(block::SFPU | block::SYNC, cond::MATRIX_BUSY).map_err(|e| bad(e, op))?);
+        }
+        Op::ZeroaccAll { .. } | Op::ZeroaccHalf { .. } => {
             // `TTI_ZEROACC(p_zeroacc::CLR_ALL | CLR_HALF,
             // is_fp32_dest_acc_en, 0, ADDR_MOD_1, where)`
             // (`_llk_math_clear_dest_section_`, `llk_math_common.h:129-136`;
@@ -2044,31 +2358,50 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
             // not read by either mode. The stall below the clear is tt-metal's
             // own (`llk_math_common.h:135`): the SFPU and the sync unit must
             // not run past it.
+            let slots = if dst_is_16_bit { 16 } else { 8 };
+            let (mode, where_) = match op.clone() {
                 // `dest_offset_id % 2`: the half the region's base sits in.
-        Op::ZeroaccAll { .. } | Op::ZeroaccHalf { .. } => { let slots = if dst_is_16_bit { 16 } else { 8 }; let (mode, where_) = match op.clone() { Op::ZeroaccHalf { reg } => (2u32, u32::from(reg) / (slots / 2)), _ => (3u32, 0u32), }; out.push(encode::zeroacc(mode, u32::from(!dst_is_16_bit), 1, where_).map_err(|e| bad(e, op))?); out.push(backend::stallwait(block::SFPU | block::SYNC, cond::MATRIX_BUSY).map_err(|e| bad(e, op))?); }
+                Op::ZeroaccHalf { reg } => (2u32, u32::from(reg) / (slots / 2)),
+                _ => (3u32, 0u32),
+            };
+            out.push(encode::zeroacc(mode, u32::from(!dst_is_16_bit), 1, where_).map_err(|e| bad(e, op))?);
+            out.push(backend::stallwait(block::SFPU | block::SYNC, cond::MATRIX_BUSY).map_err(|e| bad(e, op))?);
+        }
+        Op::ThreadWord { addr, value } => {
             // A whole `ThreadConfig` word: `SETC16` carries the composed value
             // and `0` leaves every other field of the entry clear.
-        Op::ThreadWord { addr, value } => { out.push(backend::set_thread_entry(addr, value).map_err(|e| bad(e, op))?); }
+            out.push(backend::set_thread_entry(addr, value).map_err(|e| bad(e, op))?);
+        }
+        Op::SetDstTarget { reg } => {
             // `set_dst_write_addr<DstTileShape::Tile32x32,
             // UnpackDestination::SrcRegs>` (`cmath_common.h:263-284`): the
             // tile's register shifted by the tile size, written with
             // `TT_SETC16` to `DEST_TARGET_REG_CFG_MATH_Offset`
             // (`cmath_common.h:282`).
-        Op::SetDstTarget { reg } => { out.push(backend::set_thread_entry(DEST_TARGET_REG_CFG_MATH_OFFSET, (u32::from(reg) * DstId::ROWS) as u16).map_err(|e| bad(e, op))?); }
-        Op::Stallwait { block, cond } => { out.push(backend::stallwait(block, cond).map_err(|e| bad(e, op))?); }
-        Op::WaitMatrix => { out.push(backend::wait_for_matrix(Before::EVERYTHING).map_err(|e| bad(e, op))?); }
+            out.push(backend::set_thread_entry(DEST_TARGET_REG_CFG_MATH_OFFSET, (u32::from(reg) * DstId::ROWS) as u16).map_err(|e| bad(e, op))?);
+        }
+        Op::Stallwait { block, cond } => {
+            out.push(backend::stallwait(block, cond).map_err(|e| bad(e, op))?);
+        }
+        Op::WaitMatrix => {
+            out.push(backend::wait_for_matrix(Before::EVERYTHING).map_err(|e| bad(e, op))?);
+        }
+        Op::WaitSrcValid => {
             // `TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU |
             // p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD)`
             // (`llk_math_transpose_dest.h:179`; the constants are
             // `ckernel_instr_params.h:283,288,289,293`). `MATRIX_BUSY`,
             // `SFPU_BUSY` and the two `_VLD` conditions share the SHJ
             // conditions ttsim models as 0x80/0x100.
-        Op::WaitSrcValid => { out.push(stallwait(block::MATRIX, cond::MATRIX_BUSY | cond::SFPU_BUSY | 0x80 | 0x100)?); }
+            out.push(stallwait(block::MATRIX, cond::MATRIX_BUSY | cond::SFPU_BUSY | 0x80 | 0x100)?);
+        }
+        Op::SemPost { sem } => {
             // Both the SFPU and the Matrix Unit (the FPU's `ELW`s and the
             // matmul/pool ops) write `DstId`, so both pipelines drain before the
             // section is announced; a post waiting on the SFPU alone lets an
             // `ELW`'s result be packed while it is still in flight.
-        Op::SemPost { sem } => { out.extend(post_after_drained(cond::SFPU_BUSY | cond::MATRIX_BUSY, semaphore(sem)?)?); }
+            out.extend(post_after_drained(cond::SFPU_BUSY | cond::MATRIX_BUSY, semaphore(sem)?)?);
+        }
         other => return Err(refuse(ttStatus::TT_ERROR_NOT_MATH, format_args!("the math core has no encoding for {other:?}"))),
     }
     Ok(())
@@ -2078,7 +2411,6 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
 // The pack core (T2)
 // ---------------------------------------------------------------------------
 
-#[rustfmt::skip]
 fn encode_pack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_info: u32) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
@@ -2139,13 +2471,24 @@ fn encode_pack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
             // encoded by the shared semaphore/control helpers
         } else {
             match op.clone() {
-                Op::SemPost { sem } => { out.extend(sync::post_after(sync::Unit::Packer, semaphore(sem)?)); }
-                Op::CbReserve { cb, n } => { out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?; }
+                Op::SemPost { sem } => {
+                    out.extend(sync::post_after(sync::Unit::Packer, semaphore(sem)?));
+                }
+                Op::CbReserve { cb, n } => {
+                    out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
+                }
+                Op::CbPush { cb, n } => {
                     // The page is only visible to the writer once the pack has
                     // written it: the `STALLWAIT` holds back later pushed work, and
                     // the coprocessor check holds this core's store back until the
                     // packer has retired and its L1 writes have landed.
-                Op::CbPush { cb, n } => { out.push(wait_for_packer(Before::EVERYTHING).map_err(|e| crate::status::internal_bug(format_args!("encode: packer wait: {e}")))?); out.asm(|a| { rv::coprocessor_done(a); Ok(()) })?; out.asm(|a| rv::cb::push_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]))?; }
+                    out.push(wait_for_packer(Before::EVERYTHING).map_err(|e| crate::status::internal_bug(format_args!("encode: packer wait: {e}")))?);
+                    out.asm(|a| {
+                        rv::coprocessor_done(a);
+                        Ok(())
+                    })?;
+                    out.asm(|a| rv::cb::push_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]))?;
+                }
                 Op::SetDmaReg { value, target, high } => set_dma_reg(out, value, target, high)?,
                 Op::SetPackConfig { dtype, mask, l1_acc } => {
                     // A bf16 page out of a 32-bit `DstId` is the packer's own early
@@ -2204,8 +2547,20 @@ fn encode_pack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
                     out.push(encode::Setadc::ZERO.pk(1).channel(0).xyzw(3).new_value(u32::from(reg)).encode().map_err(|_| ttStatus::TT_ERROR_PACK_OP)?);
                     last_offset = Some(reg);
                 }
-                Op::PackRows { rows, last } => { if rows == 0 { let status = ttStatus::TT_ERROR_PACK_ZERO_ROWS; eprintln!("libskamandros: {status}: PackRows names 0 rows (last = {last})"); return Err(status); } pack_rows(out, rows, last)?; }
-                other => { let _ = other; let status = ttStatus::TT_ERROR_PACK_OP; eprintln!("libskamandros: {status}: the packer program has no encoding for {other:?}"); return Err(status); }
+                Op::PackRows { rows, last } => {
+                    if rows == 0 {
+                        let status = ttStatus::TT_ERROR_PACK_ZERO_ROWS;
+                        eprintln!("libskamandros: {status}: PackRows names 0 rows (last = {last})");
+                        return Err(status);
+                    }
+                    pack_rows(out, rows, last)?;
+                }
+                other => {
+                    let _ = other;
+                    let status = ttStatus::TT_ERROR_PACK_OP;
+                    eprintln!("libskamandros: {status}: the packer program has no encoding for {other:?}");
+                    return Err(status);
+                }
             }
         }
         if let Some(before) = before {
@@ -2565,12 +2920,16 @@ fn quasar_unpack_bd(unit: u8) -> u32 {
 /// `fp32_dest_acc_en` and every buffer `Float32` the conditional format is
 /// `Tf32` (4), and a bf16 buffer unpacks as itself (5). It is *not* the `DstId`
 /// format: a 32-bit accumulator is `Float32` (0).
-#[rustfmt::skip]
 fn src_register_format(dtype: DType) -> Result<u32, ttStatus> {
     match dtype {
         DType::Bf16 => Ok(DATA_FORMAT_BF16),
         DType::Tf32 => Ok(DATA_FORMAT_TF32),
-        _ => { let _ = dtype; let status = ttStatus::TT_ERROR_DATAPATH_DTYPE; eprintln!("libskamandros: {status}: a Src unpack of dtype {dtype:?}, which has no register format"); Err(status) }
+        _ => {
+            let _ = dtype;
+            let status = ttStatus::TT_ERROR_DATAPATH_DTYPE;
+            eprintln!("libskamandros: {status}: a Src unpack of dtype {dtype:?}, which has no register format");
+            Err(status)
+        }
     }
 }
 
@@ -2583,7 +2942,6 @@ fn src_register_format(dtype: DType) -> Result<u32, ttStatus> {
 /// `UNPACR0_FACE`/`UNPACR1_FACE`. Both are the same hardware path; only the
 /// counters they use differ, and `set_dat_valid` is the bank handover the
 /// Matrix Unit waits for.
-#[rustfmt::skip]
 fn quasar_unpack_src(
     out: &mut Stream,
     unit: u8,
@@ -2656,9 +3014,19 @@ fn quasar_unpack_src(
             };
             out.push(i.map_err(quasar_unusable)?);
         }
-        QUASAR_TILE_ELEMENTS if !transpose => { let i = match unit { 0 => qencode::unpacr0_tile_inc(0, 1, bd, dvalid), _ => qencode::unpacr1_tile_inc(0, 1, bd, dvalid), }; out.push(i.map_err(quasar_unusable)?); }
-        QUASAR_TILE_ELEMENTS => { return Err(quasar_shape("a whole-tile transposing unpack (the faces must be permuted one at a time)")); }
-        _ => { return Err(quasar_shape("a `Src` run that is neither a face nor a tile")); }
+        QUASAR_TILE_ELEMENTS if !transpose => {
+            let i = match unit {
+                0 => qencode::unpacr0_tile_inc(0, 1, bd, dvalid),
+                _ => qencode::unpacr1_tile_inc(0, 1, bd, dvalid),
+            };
+            out.push(i.map_err(quasar_unusable)?);
+        }
+        QUASAR_TILE_ELEMENTS => {
+            return Err(quasar_shape("a whole-tile transposing unpack (the faces must be permuted one at a time)"));
+        }
+        _ => {
+            return Err(quasar_shape("a `Src` run that is neither a face nor a tile"));
+        }
     }
     Ok(())
 }
@@ -2920,7 +3288,6 @@ fn quasar_thread_word_op(op: &Op, out: &mut Stream) -> Result<bool, ttStatus> {
     Ok(false)
 }
 
-#[rustfmt::skip]
 fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
@@ -2956,8 +3323,12 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Res
             continue;
         }
         match op.clone() {
+            Op::Setdst { reg } => {
                 // The `DstId` tile an unpack-to-`DstId` lands in.
-            Op::Setdst { reg } => { state.dst_tile = u32::from(reg); out.push(qencode::set_dst_tile_face_row_idx(QUASAR_TILE_SEL, QUASAR_ENGINE_UNP_A, u32::from(reg)).map_err(quasar_unusable)?); }
+                state.dst_tile = u32::from(reg);
+                out.push(qencode::set_dst_tile_face_row_idx(QUASAR_TILE_SEL, QUASAR_ENGINE_UNP_A, u32::from(reg)).map_err(quasar_unusable)?);
+            }
+            Op::Setadcx { unit, first, count } => {
                 // A descriptor-decoded unpack covers its own x/y/z: one whole
                 // tile from element 0. The one narrower run Quasar can express
                 // is a single face — the transpose's walk — and it programs no
@@ -2972,7 +3343,11 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Res
                 // `llk_lib/llk_unpack_unary_operand.h:165-193`). Record the run
                 // for the next `UnpackConfig`/`Unpacr`; any other narrow run
                 // would need a descriptor per shape, which nothing lowers yet.
-            Op::Setadcx { unit, first, count } => { if unit != 0 || first != 0 || (count != QUASAR_TILE_ELEMENTS && count != QUASAR_FACE_ELEMENTS) { return Err(quasar_shape("an element run narrower than a tile")); } state.face_run[usize::from(unit)] = count == QUASAR_FACE_ELEMENTS; }
+                if unit != 0 || first != 0 || (count != QUASAR_TILE_ELEMENTS && count != QUASAR_FACE_ELEMENTS) {
+                    return Err(quasar_shape("an element run narrower than a tile"));
+                }
+                state.face_run[usize::from(unit)] = count == QUASAR_FACE_ELEMENTS;
+            }
             Op::Setadczw { u0, u1, z0, z1, .. } => {
                 // The face the next unpack reads, and the face it is written
                 // to. On `Src` these are the `UNPACR{0,1}_FACE` operands, so
@@ -3122,7 +3497,10 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Res
                             match next {
                                 Op::UnpackConfig { unit: u2, to_src: t, .. } if *u2 == unit => to_src = *t,
                                 Op::Setadczw { .. } | Op::QuasarUnpackBase { .. } | Op::Setadcx { .. } => {}
-                                Op::Unpacr { unit: u2, .. } if *u2 == unit && to_src => { last = false; break; }
+                                Op::Unpacr { unit: u2, .. } if *u2 == unit && to_src => {
+                                    last = false;
+                                    break;
+                                }
                                 _ => break,
                             }
                         }
@@ -3234,16 +3612,34 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Res
                         .map_err(quasar_unusable)?,
                 );
             }
-            Op::CbWait { cb, n } => { out.asm(|a| rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?; }
+            Op::CbWait { cb, n } => {
+                out.asm(|a| rv::cb::wait_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
+            }
+            Op::CbPop { cb, n } => {
+                out.push(qbackend::stallwait(qbackend::block::SYNC, idle).map_err(quasar_unusable)?);
+                out.asm(|a| {
                     // The cb's pop is a store, which a pushed `STALLWAIT` does
                     // not hold back: `tensix_sync` retires this hart's queued
                     // instructions before the page is handed back.
-            Op::CbPop { cb, n } => { out.push(qbackend::stallwait(qbackend::block::SYNC, idle).map_err(quasar_unusable)?); out.asm(|a| { rv::coprocessor_done_quasar(a); rv::cb::pop_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]) })?; }
-            Op::SemPost { sem } => { out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle)); }
-            Op::SemWait { sem, .. } => { out.extend(qbackend::take_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, block, idle)); }
-            Op::SemWaitNoGet { sem, .. } => { out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, block, idle)); }
-            Op::SemGet { sem } => { out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle)); }
-            Op::SemWaitFree { sem } => { out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, block, idle)); }
+                    rv::coprocessor_done_quasar(a);
+                    rv::cb::pop_front(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6])
+                })?;
+            }
+            Op::SemPost { sem } => {
+                out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
+            }
+            Op::SemWait { sem, .. } => {
+                out.extend(qbackend::take_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, block, idle));
+            }
+            Op::SemWaitNoGet { sem, .. } => {
+                out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, block, idle));
+            }
+            Op::SemGet { sem } => {
+                out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle));
+            }
+            Op::SemWaitFree { sem } => {
+                out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, block, idle));
+            }
             // `Op::TensixSync`: the producer's done-check, placed by reg_sync
             // between `L1WaitFree` and `L1Post` on every L1-carried edge
             // (reg_sync.rs:1082), so the engine work the flag announces is
@@ -3262,7 +3658,12 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Res
             // `tt_llk_blackhole/common/inc/ckernel.h:223-226`) against its own
             // base. [`rv::coprocessor_done_quasar`] is this transcription,
             // already carried by the `CbPop` arm above and `CbPush` below.
-            Op::TensixSync => { out.asm(|a| { rv::coprocessor_done_quasar(a); Ok(()) })?; }
+            Op::TensixSync => {
+                out.asm(|a| {
+                    rv::coprocessor_done_quasar(a);
+                    Ok(())
+                })?;
+            }
             other => return Err(quasar_unsupported(&other)),
         }
     }
@@ -3278,7 +3679,6 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Res
 /// `64 = tile_index << get_dest_tile_size_log2(Tile32x32)`). Within a section the
 /// SFPU's own counter steps by two per row pair, which is exactly the `at` the
 /// lowering names, so the address the loop below emits is Blackhole's.
-#[rustfmt::skip]
 fn encode_math_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
@@ -3360,11 +3760,21 @@ fn encode_math_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
             continue;
         }
         match op.clone() {
-            Op::SemPost { sem } => { out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle)); }
-            Op::SemWait { sem, .. } => { out.extend(qbackend::take_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, block, idle)); }
-            Op::SemWaitNoGet { sem, .. } => { out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, block, idle)); }
-            Op::SemGet { sem } => { out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle)); }
-            Op::SemWaitFree { sem } => { out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, block, idle)); }
+            Op::SemPost { sem } => {
+                out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
+            }
+            Op::SemWait { sem, .. } => {
+                out.extend(qbackend::take_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, block, idle));
+            }
+            Op::SemWaitNoGet { sem, .. } => {
+                out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, block, idle));
+            }
+            Op::SemGet { sem } => {
+                out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle));
+            }
+            Op::SemWaitFree { sem } => {
+                out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, block, idle));
+            }
             // `Op::TensixSync`: the producer's done-check, placed by reg_sync
             // between `L1WaitFree` and `L1Post` on every L1-carried edge
             // (reg_sync.rs:1082), so the engine work the flag announces is
@@ -3383,7 +3793,12 @@ fn encode_math_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
             // `tt_llk_blackhole/common/inc/ckernel.h:223-226`) against its own
             // base. [`rv::coprocessor_done_quasar`] is this transcription,
             // the one the `CbPop`/`CbPush` arms carry.
-            Op::TensixSync => { out.asm(|a| { rv::coprocessor_done_quasar(a); Ok(()) })?; }
+            Op::TensixSync => {
+                out.asm(|a| {
+                    rv::coprocessor_done_quasar(a);
+                    Ok(())
+                })?;
+            }
             Op::Elw { bcast, .. } => {
                 // tt-metal's quasar broadcast MOP
                 // (`llk_math_eltwise_binary_broadcast.h:91-97`): a ROW/COL
@@ -3470,18 +3885,47 @@ fn quasar_compare_value(out: &mut Stream, greater: bool, fp32: bool, mod1: u32, 
     Ok(())
 }
 
-#[rustfmt::skip]
 fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Option<DstId>, out: &mut Stream) -> Result<(), ttStatus> {
     match op.clone() {
+        Op::SetDstTarget { reg } => {
             // The section mechanism: writes the Sec1 dest-target word, the
             // same register every row-naming op here routes through.
-        Op::SetDstTarget { reg } => { quasar_section(out, section, reg)?; }
-        Op::Sfpload { lreg, reg, at, dtype } => { quasar_section(out, section, reg)?; out.push( qencode::Sfpload::ZERO .lreg_ind(u32::from(lreg)) .instr_mod0(lane_format(dtype)) .sfpu_addr_mode(QUASAR_SFPU_ADDR_MOD) .done(0) .dest_reg_addr(at + row_delta) .encode() .map_err(quasar_unusable)?, ); }
-        Op::Sfpstore { lreg, reg, at, dtype } => { quasar_section(out, section, reg)?; out.push( qencode::Sfpstore::ZERO .lreg_ind(u32::from(lreg)) .instr_mod0(lane_format(dtype)) .sfpu_addr_mode(QUASAR_SFPU_ADDR_MOD) .done(0) .dest_reg_addr(at + row_delta) .encode() .map_err(quasar_unusable)?, ); }
+            quasar_section(out, section, reg)?;
+        }
+        Op::Sfpload { lreg, reg, at, dtype } => {
+            quasar_section(out, section, reg)?;
+            out.push(
+                qencode::Sfpload::ZERO
+                    .lreg_ind(u32::from(lreg))
+                    .instr_mod0(lane_format(dtype))
+                    .sfpu_addr_mode(QUASAR_SFPU_ADDR_MOD)
+                    .done(0)
+                    .dest_reg_addr(at + row_delta)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
+        Op::Sfpstore { lreg, reg, at, dtype } => {
+            quasar_section(out, section, reg)?;
+            out.push(
+                qencode::Sfpstore::ZERO
+                    .lreg_ind(u32::from(lreg))
+                    .instr_mod0(lane_format(dtype))
+                    .sfpu_addr_mode(QUASAR_SFPU_ADDR_MOD)
+                    .done(0)
+                    .dest_reg_addr(at + row_delta)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
         Op::UnarySfp { op: UnarySfpOp::Neg, a, d } => out.push(qencode::sfpmov(u32::from(a), u32::from(d), 1).map_err(quasar_unusable)?),
         Op::UnarySfp { op: UnarySfpOp::Abs, a, d } => out.push(qencode::sfpabs(u32::from(a), u32::from(d), 1).map_err(quasar_unusable)?),
         Op::UnarySfp { op: UnarySfpOp::BitNot, a, d } => out.push(qencode::sfpnot(u32::from(a), u32::from(d)).map_err(quasar_unusable)?),
-        Op::LaneConst { lreg, bits } => { for i in tt_isa::arch::quasar::sfpu::load_f32(u32::from(lreg), bits).map_err(quasar_unusable)? { out.push(i); } }
+        Op::LaneConst { lreg, bits } => {
+            for i in tt_isa::arch::quasar::sfpu::load_f32(u32::from(lreg), bits).map_err(quasar_unusable)? {
+                out.push(i);
+            }
+        }
         // The lane-register set. tt-metal builds its SFPU elementwise ops from
         // these, and `SFPMAD` covers add, subtract and multiply too (with `VC`
         // the constant one, or zero for the product), so these sequences follow
@@ -3489,24 +3933,55 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
         Op::BinarySfp { op: BinarySfpOp::Add, a, b, d } => out.push(qsfpu::add(u32::from(a), u32::from(b), u32::from(d)).map_err(quasar_unusable)?),
         Op::BinarySfp { op: BinarySfpOp::Sub, a, b, d } => out.push(qsfpu::sub(u32::from(a), u32::from(b), u32::from(d)).map_err(quasar_unusable)?),
         Op::BinarySfp { op: BinarySfpOp::Mul, a, b, d } => out.push(qsfpu::mul(u32::from(a), u32::from(b), u32::from(d)).map_err(quasar_unusable)?),
+        Op::BinarySfp { op: BinarySfpOp::BitAnd, a, b, d } => {
             // Quasar's `SFPAND` is the in-place form `VD = VD & VC`: move the
             // first operand in, then and the second into it.
-        Op::BinarySfp { op: BinarySfpOp::BitAnd, a, b, d } => { out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpand(u32::from(b), u32::from(d)).map_err(quasar_unusable)?); }
-        Op::BinarySfp { op: BinarySfpOp::BitOr, a, b, d } => { out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpor(u32::from(b), u32::from(d)).map_err(quasar_unusable)?); }
-        Op::BinarySfp { op: BinarySfpOp::BitXor, a, b, d } => { out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpxor(u32::from(b), u32::from(d)).map_err(quasar_unusable)?); }
-        Op::BinarySfp { op: BinarySfpOp::Shl, a, b, d } => { out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?); }
+            out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+            out.push(qencode::sfpand(u32::from(b), u32::from(d)).map_err(quasar_unusable)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::BitOr, a, b, d } => {
+            out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+            out.push(qencode::sfpor(u32::from(b), u32::from(d)).map_err(quasar_unusable)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::BitXor, a, b, d } => {
+            out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+            out.push(qencode::sfpxor(u32::from(b), u32::from(d)).map_err(quasar_unusable)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Shl, a, b, d } => {
+            out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+            out.push(qencode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Shr, a, b, d } => {
+            out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
             // A negative amount is the logical right shift; `SFPIADD`'s
             // two's-complement form negates the amount in its own lane.
-        Op::BinarySfp { op: BinarySfpOp::Shr, a, b, d } => { out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpiadd(0, qsfpu::LREG_ZERO, u32::from(b), 6).map_err(quasar_unusable)?); out.push(qencode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?); }
-        Op::BinarySfp { op: BinarySfpOp::IAdd, a, b, d } => { out.push(qencode::sfpmov(u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpiadd(0, u32::from(a), u32::from(d), 4).map_err(quasar_unusable)?); }
+            out.push(qencode::sfpiadd(0, qsfpu::LREG_ZERO, u32::from(b), 6).map_err(quasar_unusable)?);
+            out.push(qencode::sfpshft(0, u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::IAdd, a, b, d } => {
+            out.push(qencode::sfpmov(u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
+            out.push(qencode::sfpiadd(0, u32::from(a), u32::from(d), 4).map_err(quasar_unusable)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::ISub, a, b, d } => {
             // `VC - VD` in two's complement, with the flags left alone (6 is
             // `ARG_2SCOMP_LREG_DST | CC_NONE`). The subtrahend moves in first:
             // the instruction's own register is the minuend.
-        Op::BinarySfp { op: BinarySfpOp::ISub, a, b, d } => { out.push(qencode::sfpmov(u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpiadd(0, u32::from(a), u32::from(d), 6).map_err(quasar_unusable)?); }
-        Op::BinarySfp { op: BinarySfpOp::Setexp, a, b, d } => { out.push(qencode::sfpmov(u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpsetexp(0, u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); }
-        Op::SfpMov { a, d } => { out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); }
-        Op::SfpAbs { mod1, a, d } => { out.push(qencode::sfpabs(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?); }
-        Op::SfpCast { mod1, a, d } => { out.push(qencode::sfpcast(u32::from(a), u32::from(d), quasar_cast_mode(mod1)).map_err(quasar_unusable)?); }
+            out.push(qencode::sfpmov(u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
+            out.push(qencode::sfpiadd(0, u32::from(a), u32::from(d), 6).map_err(quasar_unusable)?);
+        }
+        Op::BinarySfp { op: BinarySfpOp::Setexp, a, b, d } => {
+            out.push(qencode::sfpmov(u32::from(b), u32::from(d), 0).map_err(quasar_unusable)?);
+            out.push(qencode::sfpsetexp(0, u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+        }
+        Op::SfpMov { a, d } => {
+            out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+        }
+        Op::SfpAbs { mod1, a, d } => {
+            out.push(qencode::sfpabs(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpCast { mod1, a, d } => {
+            out.push(qencode::sfpcast(u32::from(a), u32::from(d), quasar_cast_mode(mod1)).map_err(quasar_unusable)?);
+        }
         // Blackhole's value-writing comparison form, `SFPGT`/`SFPLE` with
         // `SET_VD` (modifier bit 3). Quasar's simulator has no encoding for it
         // (`tensix_sfpgt: instr_mod1=8`), so the same answer is built from the
@@ -3516,27 +3991,57 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
         // and both writes follow the comparison, so no operand scratch is
         // needed — which matters, because the lowering's `SFPGT` destination is
         // one of the comparison's operands.
-        Op::SfpGt { mod1: mod1 @ 8..=15, fp32, vc, vd } => { quasar_compare_value(out, true, fp32, mod1, vc, vd)?; }
-        Op::SfpLe { mod1: mod1 @ 8..=15, fp32, vc, vd } => { quasar_compare_value(out, false, fp32, mod1, vc, vd)?; }
+        Op::SfpGt { mod1: mod1 @ 8..=15, fp32, vc, vd } => {
+            quasar_compare_value(out, true, fp32, mod1, vc, vd)?;
+        }
+        Op::SfpLe { mod1: mod1 @ 8..=15, fp32, vc, vd } => {
+            quasar_compare_value(out, false, fp32, mod1, vc, vd)?;
+        }
+        Op::SfpGt { mod1, fp32, vc, vd } => {
             // Quasar's `SFPGT` names the `imm12_math` operand Blackhole's does
             // not, and its low bit selects the comparison mode: fp32 or
             // two's-complement `int32` (`assembly.yaml#SFPGT`).
-        Op::SfpGt { mod1, fp32, vc, vd } => { out.push(qencode::sfpgt(u32::from(fp32), u32::from(vc), u32::from(vd), mod1).map_err(quasar_unusable)?); }
-        Op::SfpLe { mod1, fp32, vc, vd } => { out.push(qencode::sfple(u32::from(fp32), u32::from(vc), u32::from(vd), mod1).map_err(quasar_unusable)?); }
-        Op::SfpExexp { mod1, a, d } => { out.push(qencode::sfpexexp(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?); }
-        Op::SfpExman { mod1, a, d } => { out.push(qencode::sfpexman(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?); }
-        Op::SfpIadd { imm, a, d, mod1 } => { out.push(qencode::sfpiadd(imm, u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?); }
-        Op::SfpShft { mod1, amount, a, d } => { out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); out.push(qencode::sfpshft(0, u32::from(amount), u32::from(d), mod1).map_err(quasar_unusable)?); }
-        Op::SfpSetcc { mod1, a } => { out.push(qencode::sfpsetcc(0, u32::from(a), mod1).map_err(quasar_unusable)?); }
+            out.push(qencode::sfpgt(u32::from(fp32), u32::from(vc), u32::from(vd), mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpLe { mod1, fp32, vc, vd } => {
+            out.push(qencode::sfple(u32::from(fp32), u32::from(vc), u32::from(vd), mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpExexp { mod1, a, d } => {
+            out.push(qencode::sfpexexp(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpExman { mod1, a, d } => {
+            out.push(qencode::sfpexman(u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpIadd { imm, a, d, mod1 } => {
+            out.push(qencode::sfpiadd(imm, u32::from(a), u32::from(d), mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpShft { mod1, amount, a, d } => {
+            out.push(qencode::sfpmov(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+            out.push(qencode::sfpshft(0, u32::from(amount), u32::from(d), mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpSetcc { mod1, a } => {
+            out.push(qencode::sfpsetcc(0, u32::from(a), mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpEncc { first, second, mod1 } => {
             // Quasar's `SFPENCC` names one 12-bit `imm12_math` where Blackhole
             // names a 2-bit `Imm2` and a `VD`; the lowering's `second` is the
             // zero `VD`, so the same bits are written.
-        Op::SfpEncc { first, second, mod1 } => { if second != 0 { return Err(quasar_unsupported(op)); } out.push(qencode::sfpencc(first, mod1).map_err(quasar_unusable)?); }
+            if second != 0 {
+                return Err(quasar_unsupported(op));
+            }
+            out.push(qencode::sfpencc(first, mod1).map_err(quasar_unusable)?);
+        }
+        Op::SfpArecip { mod1, a, d } => {
             // Quasar spells the approximate reciprocal as `SFPNONLINEAR`
             // (`assembly.yaml`: mod1 0 = recip, 1 = recip-neg, 2 = relu,
             // 3 = sqrt, 4 = exp, 5 = tanh); the lowering emits only the
             // unconditional mode 0, the others refuse by name.
-        Op::SfpArecip { mod1, a, d } => { if mod1 != 0 { return Err(quasar_unsupported(op)); } out.push(qencode::sfpnonlinear(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?); }
+            if mod1 != 0 {
+                return Err(quasar_unsupported(op));
+            }
+            out.push(qencode::sfpnonlinear(u32::from(a), u32::from(d), 0).map_err(quasar_unusable)?);
+        }
+        Op::SfpMul24 { upper, a, b, d } => {
             // Quasar's `SFPMUL24` (`assembly.yaml`): mod1 bit 0 selects the
             // high half, bits 2/3 the indirect-register forms the lowering
             // never emits, so the BH op's `upper` is the whole modifier.
@@ -3545,14 +4050,39 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             // but the zero register there (`tensix_sfpmul24: lreg_c=0`,
             // measured 2026-12-15) — the plain-multiply mode's `VC = LREG_ZERO`
             // requirement, same as Blackhole's. Set the field the def omits.
-        Op::SfpMul24 { upper, a, b, d } => { let w = qencode::sfpmul24(u32::from(a), u32::from(b), u32::from(d), u32::from(upper)).map_err(quasar_unusable)?; out.push(tt_isa::isa::Instruction::new(w.word() | (qsfpu::LREG_ZERO << 8), w.def())); }
+            let w = qencode::sfpmul24(u32::from(a), u32::from(b), u32::from(d), u32::from(upper)).map_err(quasar_unusable)?;
+            out.push(tt_isa::isa::Instruction::new(w.word() | (qsfpu::LREG_ZERO << 8), w.def()));
+        }
+        Op::SfpStochRnd { mod1, a, d } => {
             // The same conversion-mode modifier on both chips (`SFP_STOCH_RND`
             // in Quasar's `assembly.yaml`). The descale source is the zero
             // register here: the Quasar simulator refuses `lreg_b=0`
             // (`tensix_sfp_stoch_rnd`, measured 2026-12-15) where Blackhole's
             // refuses the non-zero form.
-        Op::SfpStochRnd { mod1, a, d } => { out.push( qencode::SfpStochRnd::ZERO .rnd_mode(0) .imm8_math(0) .lreg_b(qsfpu::LREG_ZERO) .lreg_c(u32::from(a)) .lreg_dest(u32::from(d)) .instr_mod1(mod1) .encode() .map_err(quasar_unusable)?, ); }
-        Op::SfpMad { mod1, a, b, c, d } => { out.push( qencode::Sfpmad::ZERO .lreg_a(u32::from(a)) .lreg_b(u32::from(b)) .lreg_c(u32::from(c)) .lreg_dest(u32::from(d)) .instr_mod1(mod1) .encode() .map_err(quasar_unusable)?, ); }
+            out.push(
+                qencode::SfpStochRnd::ZERO
+                    .rnd_mode(0)
+                    .imm8_math(0)
+                    .lreg_b(qsfpu::LREG_ZERO)
+                    .lreg_c(u32::from(a))
+                    .lreg_dest(u32::from(d))
+                    .instr_mod1(mod1)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
+        Op::SfpMad { mod1, a, b, c, d } => {
+            out.push(
+                qencode::Sfpmad::ZERO
+                    .lreg_a(u32::from(a))
+                    .lreg_b(u32::from(b))
+                    .lreg_c(u32::from(c))
+                    .lreg_dest(u32::from(d))
+                    .instr_mod1(mod1)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
         // The Matrix Unit. `MVMUL` carries the destination row, the
         // address-modifier index, the `instr_mod19` code and the two
         // `clear_dvalid` bits, and the lowering's fields map across one for
@@ -3561,7 +4091,11 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
         // one `MVMUL` writes eight `DstId` rows and does not step `DstId` by
         // itself, so the tile's rows are laid out by address modifiers 0..5
         // rather than by the `at` the MIR carries.
-        Op::Mvmul { reg, at, addr_mod, flip_a, flip_b, b_transpose: _, src_banks: _ } => { let clear = u32::from(flip_a) | (u32::from(flip_b) << 1); let row = quasar_dst_row(out, section, reg, at, row_delta)?; out.push(qencode::mvmul(clear, 0, addr_mod, row).map_err(quasar_unusable)?); }
+        Op::Mvmul { reg, at, addr_mod, flip_a, flip_b, b_transpose: _, src_banks: _ } => {
+            let clear = u32::from(flip_a) | (u32::from(flip_b) << 1);
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            out.push(qencode::mvmul(clear, 0, addr_mod, row).map_err(quasar_unusable)?);
+        }
         Op::Elw { op, bcast, addr_mod, clear, accum, reg, at, src_banks: _ } => {
             // `instr_mod19` is the broadcast code, the same four values as
             // Blackhole's two broadcast bits (`ELW_ARGS`, `assembly.yaml`):
@@ -3580,17 +4114,77 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             };
             out.push(encoded.map_err(quasar_unusable)?);
         }
+        Op::Gapool { flip_src_b, flip_src_a, addr_mod, reg, at, src_banks: _ } => {
+            let clear = u32::from(flip_src_a) | (u32::from(flip_src_b) << 1);
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            out.push(
+                qencode::Gapool::ZERO
+                    .clear_dvalid(clear)
                     // 1 is the 16x16 pool the reducer uses; Blackhole's encoding
                     // fixes the same bit (`isa::blackhole::defs::GAPOOL`'s
                     // constant field at bit 19).
-        Op::Gapool { flip_src_b, flip_src_a, addr_mod, reg, at, src_banks: _ } => { let clear = u32::from(flip_src_a) | (u32::from(flip_src_b) << 1); let row = quasar_dst_row(out, section, reg, at, row_delta)?; out.push( qencode::Gapool::ZERO .clear_dvalid(clear) .instr_mod19(1) .pool_addr_mode(addr_mod) .rsvd(0) .dst(row) .encode() .map_err(quasar_unusable)?, ); }
+                    .instr_mod19(1)
+                    .pool_addr_mode(addr_mod)
+                    .rsvd(0)
+                    .dst(row)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
+        Op::Gmpool { flip_src_b, flip_src_a, addr_mod, arg_max, reg, at, src_banks: _ } => {
             // Quasar's `GMPOOL` has no argument-index field: bit 14 is reserved
             // and must be zero, where Blackhole carries `ArgMax` there.
-        Op::Gmpool { flip_src_b, flip_src_a, addr_mod, arg_max, reg, at, src_banks: _ } => { if arg_max != 0 { return Err(quasar_shape("an arg-max pool")); } let clear = u32::from(flip_src_a) | (u32::from(flip_src_b) << 1); let row = quasar_dst_row(out, section, reg, at, row_delta)?; out.push(qencode::Gmpool::ZERO.clear_dvalid(clear).instr_mod19(1).pool_addr_mode(addr_mod).rsvd(0).dst(row).encode().map_err(quasar_unusable)?); }
-        Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at } => { let row = quasar_dst_row(out, section, reg, at, row_delta)?; out.push( qencode::Mova2D::ZERO .dest_32b_lo(u32::from(use_dst32b_lo)) .src(src_row) .addr_mode(addr_mod) .instr_mod(quasar_move(MoveKind::EightOrNone, move8_rows)) .dst(row) .encode() .map_err(quasar_unusable)?, ); }
-        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, transpose, reg, at } => { let row = quasar_dst_row(out, section, reg, at, row_delta)?; out.push( qencode::Movd2B::ZERO .dest_32b_lo(u32::from(use_dst32b_lo)) .src(src_row) .addr_mode(addr_mod) .instr_mod(if move8_rows { 2 } else { quasar_move(MoveKind::FourOrNone, move4_rows) }) .transpose(u32::from(transpose)) .dst(row) .encode() .map_err(quasar_unusable)?, ); }
-        Op::Movb2d { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, reg, at } => { let row = quasar_dst_row(out, section, reg, at, row_delta)?; out.push( qencode::Movb2D::ZERO .dest_32b_lo(u32::from(use_dst32b_lo)) .src(src_row) .addr_mode(addr_mod) .transfer_sz(if move8_rows { 2 } else { quasar_move(MoveKind::FourOrNone, move4_rows) }) .bcast_datum0(0) .dst(row) .encode() .map_err(quasar_unusable)?, ); }
-        Op::Movb2a { src_a_row, addr_mod, move4_rows, src_b_row } => { out.push(qencode::movb2_a(src_a_row, addr_mod, quasar_move(MoveKind::FourOrNone, move4_rows), src_b_row).map_err(quasar_unusable)?); }
+            if arg_max != 0 {
+                return Err(quasar_shape("an arg-max pool"));
+            }
+            let clear = u32::from(flip_src_a) | (u32::from(flip_src_b) << 1);
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            out.push(qencode::Gmpool::ZERO.clear_dvalid(clear).instr_mod19(1).pool_addr_mode(addr_mod).rsvd(0).dst(row).encode().map_err(quasar_unusable)?);
+        }
+        Op::Mova2d { use_dst32b_lo, src_row, addr_mod, move8_rows, reg, at } => {
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            out.push(
+                qencode::Mova2D::ZERO
+                    .dest_32b_lo(u32::from(use_dst32b_lo))
+                    .src(src_row)
+                    .addr_mode(addr_mod)
+                    .instr_mod(quasar_move(MoveKind::EightOrNone, move8_rows))
+                    .dst(row)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
+        Op::Movd2b { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, transpose, reg, at } => {
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            out.push(
+                qencode::Movd2B::ZERO
+                    .dest_32b_lo(u32::from(use_dst32b_lo))
+                    .src(src_row)
+                    .addr_mode(addr_mod)
+                    .instr_mod(if move8_rows { 2 } else { quasar_move(MoveKind::FourOrNone, move4_rows) })
+                    .transpose(u32::from(transpose))
+                    .dst(row)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
+        Op::Movb2d { use_dst32b_lo, src_row, addr_mod, move8_rows, move4_rows, reg, at } => {
+            let row = quasar_dst_row(out, section, reg, at, row_delta)?;
+            out.push(
+                qencode::Movb2D::ZERO
+                    .dest_32b_lo(u32::from(use_dst32b_lo))
+                    .src(src_row)
+                    .addr_mode(addr_mod)
+                    .transfer_sz(if move8_rows { 2 } else { quasar_move(MoveKind::FourOrNone, move4_rows) })
+                    .bcast_datum0(0)
+                    .dst(row)
+                    .encode()
+                    .map_err(quasar_unusable)?,
+            );
+        }
+        Op::Movb2a { src_a_row, addr_mod, move4_rows, src_b_row } => {
+            out.push(qencode::movb2_a(src_a_row, addr_mod, quasar_move(MoveKind::FourOrNone, move4_rows), src_b_row).map_err(quasar_unusable)?);
+        }
         Op::Zerosrc { zero_val, write_mode, bank_mask, clear_src_b, clear_src_a } => {
             let src_mask = u32::from(clear_src_a) | (u32::from(clear_src_b) << 1);
             out.push(
@@ -3609,17 +4203,29 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
                     .map_err(quasar_unusable)?,
             );
         }
+        Op::Setrwc { src_a, src_b, dst, flip_src_a, flip_src_b, dst_cr } => {
             // Quasar's `SETRWC` writes one `rwc_val` to *every* counter its
             // mask names (`SETRWC_ARGS`, `assembly.yaml`), where Blackhole's
             // carries a separate value per counter. The MIR's three values are
             // always equal (a reset), and anything else has no encoding here.
+            if src_a != src_b || src_b != dst {
+                let _ = (src_a, src_b, dst);
+                return Err(quasar_shape("a `SETRWC` with per-counter values"));
+            }
             // `bit_mask` names the counters: `SrcA`, `SrcB`, `DstId` and the
             // fidelity counter — tt-metal's `p_setrwc::SET_ABD_F`, which is
             // what `_reset_counters_` and every Blackhole `SETRWC` here set.
             // `clear_ab_vld` is the pair of data-valid clears, `rwc_cr` names
             // the Dest carriage return.
-        Op::Setrwc { src_a, src_b, dst, flip_src_a, flip_src_b, dst_cr } => { if src_a != src_b || src_b != dst { let _ = (src_a, src_b, dst); return Err(quasar_shape("a `SETRWC` with per-counter values")); } out.push( qencode::setrwc(u32::from(flip_src_a) | (u32::from(flip_src_b) << 1), if dst_cr { 0b0100 } else { 0 }, src_a, 0b1111) .map_err(quasar_unusable)?, ); }
-        Op::Incrwc { src_a, src_b, dst } => { out.push(qencode::incrwc(0, src_a, src_b, dst).map_err(quasar_unusable)?); }
+            out.push(
+                qencode::setrwc(u32::from(flip_src_a) | (u32::from(flip_src_b) << 1), if dst_cr { 0b0100 } else { 0 }, src_a, 0b1111)
+                    .map_err(quasar_unusable)?,
+            );
+        }
+        Op::Incrwc { src_a, src_b, dst } => {
+            out.push(qencode::incrwc(0, src_a, src_b, dst).map_err(quasar_unusable)?);
+        }
+        Op::ZeroaccAll { .. } => {
             // Quasar's clear-all-dest, the Blackhole instruction's twin: op
             // 0x10 with the same field layout and the same five operands in
             // the same order (`TT_OP_ZEROACC`,
@@ -3639,7 +4245,9 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             // `ZEROACC` issues on the math core itself
             // (`assembly.yaml#ZEROACC`'s `ex_resource: INSTISSUE`,
             // `assembly.yaml:729`) and `zeroacc()` issues none.
-        Op::ZeroaccAll { .. } => { out.push(Instruction::with_operands(&tt_isa::isa::quasar::defs::ZEROACC, &[3, u32::from(!dst_is_16_bit), 0, 0, 0]).map_err(quasar_unusable)?); }
+            out.push(Instruction::with_operands(&tt_isa::isa::quasar::defs::ZEROACC, &[3, u32::from(!dst_is_16_bit), 0, 0, 0]).map_err(quasar_unusable)?);
+        }
+        Op::ZeroaccSpecific { reg, row } => {
             // The per-row sibling of `ZeroaccAll` above: clear the 16-row
             // face at `row` of `DstId` register `reg`. Quasar's mode table
             // carries the same 16-row mode under the same number:
@@ -3676,7 +4284,12 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             // for 16-bit fills (`lower.rs:1655`), so the bit is 0 on every
             // path that reaches it. No stall follows — `ex_resource:
             // INSTISSUE` (`assembly.yaml:729`), as for `ZeroaccAll` above.
-        Op::ZeroaccSpecific { reg, row } => { out.push( Instruction::with_operands(&tt_isa::isa::quasar::defs::ZEROACC, &[1, u32::from(!dst_is_16_bit), 0, 1, u32::from(reg) * 4 + row / 16]) .map_err(quasar_unusable)?, ); }
+            out.push(
+                Instruction::with_operands(&tt_isa::isa::quasar::defs::ZEROACC, &[1, u32::from(!dst_is_16_bit), 0, 1, u32::from(reg) * 4 + row / 16])
+                    .map_err(quasar_unusable)?,
+            );
+        }
+        Op::AluAccCtrl { fp32, zero_flag_src } => {
             // `_configure_alu_formats_` (`llk_math_common.h:81-116`) writes the
             // whole ALU block at once, the zero flags included; Quasar's word 3
             // is not modeled. `MEASURED`: qsr refuses a TRISC store to it
@@ -3684,18 +4297,36 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             // which is the field these sequences switch around a `MOVD2B`/
             // `MOVB2D` pair. The deviation is the simulator's, not a choice:
             // word 3 is where tt-metal's own block write lands too.
-        Op::AluAccCtrl { fp32, zero_flag_src } => { let _ = zero_flag_src; quasar_config(out, &[(qalu::ALU_ACC_CTRL_Fp32_enabled.addr32(), u32::from(fp32))])?; }
+            let _ = zero_flag_src;
+            quasar_config(out, &[(qalu::ALU_ACC_CTRL_Fp32_enabled.addr32(), u32::from(fp32))])?;
+        }
+        Op::SrcAFormat { format } => {
             // `ALU_FORMAT_SPEC_REG_SrcA_override`/`_val`: the override is what
             // makes the manual switch take effect (word 0 on both chips).
-        Op::SrcAFormat { format } => { quasar_config( out, &[ (qalu::ALU_FORMAT_SPEC_REG_SrcA_override.addr32(), 1), (qalu::ALU_FORMAT_SPEC_REG_SrcA_val.addr32(), format), ], )?; }
-        Op::ThreadWord { addr, value } => { let at = quasar_thread_word(addr)?; quasar_config(out, &[(at, u32::from(value))])?; }
-        Op::QuasarStallwait { block, waits } => { out.push(qbackend::stallwait(block, &waits).map_err(quasar_unusable)?); }
+            quasar_config(
+                out,
+                &[
+                    (qalu::ALU_FORMAT_SPEC_REG_SrcA_override.addr32(), 1),
+                    (qalu::ALU_FORMAT_SPEC_REG_SrcA_val.addr32(), format),
+                ],
+            )?;
+        }
+        Op::ThreadWord { addr, value } => {
+            let at = quasar_thread_word(addr)?;
+            quasar_config(out, &[(at, u32::from(value))])?;
+        }
+        Op::QuasarStallwait { block, waits } => {
+            out.push(qbackend::stallwait(block, &waits).map_err(quasar_unusable)?);
+        }
+        Op::WaitMatrix => {
             // `STALLWAIT(STALL_SFPU, 0, 0, MATH)`, exactly what
             // `_llk_math_sfpu_start_` issues before the SFPU touches rows the
             // Matrix Unit has just written (`ckernel_sfpu.h:49-56`). The class
             // mask is held back until the unit drains; a semaphore circular-buffer operation
             // after this one adds its own `STALLWAIT(STALL_SYNC, MATH)`.
-        Op::WaitMatrix => { out.push(qbackend::stallwait(qbackend::block::SFPU, &[qbackend::res::MATH]).map_err(quasar_unusable)?); }
+            out.push(qbackend::stallwait(qbackend::block::SFPU, &[qbackend::res::MATH]).map_err(quasar_unusable)?);
+        }
+        Op::WaitSrcValid => {
             // Quasar's transpose wait, `TTI_STALLWAIT(p_stall::STALL_MATH,
             // p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD)`
             // (`tt_llk_quasar/llk_lib/llk_math_transpose_dest.h:237`) — the
@@ -3713,7 +4344,10 @@ fn quasar_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, section: &mut Op
             // drains the preceding math instructions so their source-bank
             // release has landed before `SRCB_VLD` tests it
             // (`llk_math_transpose_dest.h:234-236`).
-        Op::WaitSrcValid => { out.push( qbackend::stallwait(qbackend::block::MATH, &[qbackend::res::SRCB_VLD, qbackend::res::SFPU, qbackend::res::MATH]).map_err(quasar_unusable)?, ); }
+            out.push(
+                qbackend::stallwait(qbackend::block::MATH, &[qbackend::res::SRCB_VLD, qbackend::res::SFPU, qbackend::res::MATH]).map_err(quasar_unusable)?,
+            );
+        }
         other => return Err(quasar_unsupported(&other)),
     }
     Ok(())
@@ -3809,7 +4443,6 @@ fn quasar_thread_word(addr: u16) -> Result<u16, ttStatus> {
 
 /// The pack hart's program: one `PACR0_TILE_INC` per tile out of `DstId`
 /// (`_llk_pack_mop_config_`, `llk_pack.h:27-40`).
-#[rustfmt::skip]
 fn encode_pack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
@@ -3843,7 +4476,16 @@ fn encode_pack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
             continue;
         }
         match op.clone() {
-            Op::CbReserve { cb, n } => { out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?; }
+            Op::CbReserve { cb, n } => {
+                out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
+            }
+            Op::QuasarPackBase { cb, offset, extra } => {
+                let info = &m.cbs[cb];
+                let format = quasar_l1_format(info.dtype);
+                if bd != Some((cb, format)) {
+                    quasar_bd(out, QUASAR_PACK_BD, info.base, format)?;
+                    bd = Some((cb, format));
+                }
                 // The lowering's page (`offset` plus a run-time page `extra`),
                 // exactly as the unpack side names its source page. The write
                 // pointer only moves at `CbPush`, so a block of two stores under
@@ -3852,7 +4494,8 @@ fn encode_pack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
                 // deriving it from the write pointer wrote both tiles to page 0
                 // (measured: `two_live_values_pack...` page 0 held tile 1's
                 // value `-0.0`, `a_ring_returns...` all four pages wrong).
-            Op::QuasarPackBase { cb, offset, extra } => { let info = &m.cbs[cb]; let format = quasar_l1_format(info.dtype); if bd != Some((cb, format)) { quasar_bd(out, QUASAR_PACK_BD, info.base, format)?; bd = Some((cb, format)); } quasar_named_page(out, set_dst_tile_word(QUASAR_ENGINE_PACK0), cb, info, offset, extra)?; }
+                quasar_named_page(out, set_dst_tile_word(QUASAR_ENGINE_PACK0), cb, info, offset, extra)?;
+            }
             Op::SetPackConfig { dtype, mask, l1_acc } => {
                 // The packer's input is the math `DstId` in the bank's own format
                 // for the value's dtype — `Int32` for an integer body, the float
@@ -3930,15 +4573,41 @@ fn encode_pack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
                     pack_mask = Some(mask);
                 }
             }
+            Op::SetPackOffset { reg, at } => {
                 // The `DstId` tile the packer reads; a partial tile is not lowered.
-            Op::SetPackOffset { reg, at } => { if at != 0 { return Err(quasar_shape("a pack that starts inside a tile")); } out.push(qencode::set_src_tile_face_row_idx(QUASAR_TILE_SEL, QUASAR_ENGINE_PACK0, u32::from(reg)).map_err(quasar_unusable)?); }
-            Op::PackRows { rows, .. } => { if rows != DstId::ROWS { return Err(quasar_shape("a pack shorter than a tile")); } out.push(qencode::pacr0_tile_inc(1, 0, QUASAR_PACK_BD, 0).map_err(quasar_unusable)?); }
-            Op::CbPush { cb, n } => { out.push(qbackend::stallwait(qbackend::block::SYNC, idle).map_err(quasar_unusable)?); out.asm(|a| { rv::coprocessor_done_quasar(a); rv::cb::push_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6]) })?; }
-            Op::SemPost { sem } => { out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle)); }
-            Op::SemWait { sem, .. } => { out.extend(qbackend::take_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, quasar_block(Core::Pack), idle)); }
-            Op::SemWaitNoGet { sem, .. } => { out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, quasar_block(Core::Pack), idle)); }
-            Op::SemGet { sem } => { out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle)); }
-            Op::SemWaitFree { sem } => { out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, quasar_block(Core::Pack), idle)); }
+                if at != 0 {
+                    return Err(quasar_shape("a pack that starts inside a tile"));
+                }
+                out.push(qencode::set_src_tile_face_row_idx(QUASAR_TILE_SEL, QUASAR_ENGINE_PACK0, u32::from(reg)).map_err(quasar_unusable)?);
+            }
+            Op::PackRows { rows, .. } => {
+                if rows != DstId::ROWS {
+                    return Err(quasar_shape("a pack shorter than a tile"));
+                }
+                out.push(qencode::pacr0_tile_inc(1, 0, QUASAR_PACK_BD, 0).map_err(quasar_unusable)?);
+            }
+            Op::CbPush { cb, n } => {
+                out.push(qbackend::stallwait(qbackend::block::SYNC, idle).map_err(quasar_unusable)?);
+                out.asm(|a| {
+                    rv::coprocessor_done_quasar(a);
+                    rv::cb::push_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2, reg::T6])
+                })?;
+            }
+            Op::SemPost { sem } => {
+                out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
+            }
+            Op::SemWait { sem, .. } => {
+                out.extend(qbackend::take_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, quasar_block(Core::Pack), idle));
+            }
+            Op::SemWaitNoGet { sem, .. } => {
+                out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_ZERO, quasar_block(Core::Pack), idle));
+            }
+            Op::SemGet { sem } => {
+                out.extend(qbackend::get_after(quasar_semaphore(sem)?, idle));
+            }
+            Op::SemWaitFree { sem } => {
+                out.extend(qbackend::wait_after(quasar_semaphore(sem)?, qbackend::cond::STALL_ON_MAX, quasar_block(Core::Pack), idle));
+            }
             // `Op::TensixSync`: the producer's done-check, placed by reg_sync
             // between `L1WaitFree` and `L1Post` on every L1-carried edge
             // (reg_sync.rs:1082), so the engine work the flag announces is
@@ -3957,7 +4626,12 @@ fn encode_pack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
             // `tt_llk_blackhole/common/inc/ckernel.h:223-226`) against its own
             // base. [`rv::coprocessor_done_quasar`] is this transcription,
             // the one the `CbPop`/`CbPush` arms carry.
-            Op::TensixSync => { out.asm(|a| { rv::coprocessor_done_quasar(a); Ok(()) })?; }
+            Op::TensixSync => {
+                out.asm(|a| {
+                    rv::coprocessor_done_quasar(a);
+                    Ok(())
+                })?;
+            }
             other => return Err(quasar_unsupported(&other)),
         }
     }

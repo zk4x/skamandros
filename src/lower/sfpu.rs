@@ -6,7 +6,6 @@
 use super::fpu::*;
 use super::*;
 
-#[rustfmt::skip]
 pub(super) fn lower_one(
     k: &Kernel,
     m: &mut Kernel,
@@ -38,11 +37,21 @@ pub(super) fn lower_one(
             Op::FillCb { cb, value } => {
                 let (dtype, page) = match cb_page_of(k, cb) {
                     Some(pair) => pair,
-                    None => { eprintln!("libskamandros: {}: fill cb {cb} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(cb)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
+                    None => {
+                        eprintln!("libskamandros: {}: fill cb {cb} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(cb));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
                 };
                 let bits = match *k.at(value) {
                     Op::Const { bits, dtype: from, .. } if from == dtype => bits,
-                    _ => { eprintln!( "libskamandros: {}: fill of cb {cb} from {value}: {:?} is not a const of the page dtype {dtype:?}", ttStatus::TT_ERROR_FILL_VALUE, k.at(value) ); return Err(ttStatus::TT_ERROR_FILL_VALUE); }
+                    _ => {
+                        eprintln!(
+                            "libskamandros: {}: fill of cb {cb} from {value}: {:?} is not a const of the page dtype {dtype:?}",
+                            ttStatus::TT_ERROR_FILL_VALUE,
+                            k.at(value)
+                        );
+                        return Err(ttStatus::TT_ERROR_FILL_VALUE);
+                    }
                 };
                 // The page is one tile: the fill writes every `DstId` row and the
                 // packer drains the whole region into it.
@@ -261,7 +270,16 @@ pub(super) fn lower_one(
                     let (tile, narrow) = match (k.shape(a), k.shape(b)) {
                         (RegShape::Tile, _) => (a, b),
                         (_, RegShape::Tile) => (b, a),
-                        _ => { let _ = (k.shape(a), k.shape(b)); eprintln!( "libskamandros: {}: binary {op:?} between {:?} and {:?} operands: neither is a tile to broadcast from", ttStatus::TT_TODO_BROADCAST, k.shape(a), k.shape(b) ); return Err(ttStatus::TT_TODO_BROADCAST); }
+                        _ => {
+                            let _ = (k.shape(a), k.shape(b));
+                            eprintln!(
+                                "libskamandros: {}: binary {op:?} between {:?} and {:?} operands: neither is a tile to broadcast from",
+                                ttStatus::TT_TODO_BROADCAST,
+                                k.shape(a),
+                                k.shape(b)
+                            );
+                            return Err(ttStatus::TT_TODO_BROADCAST);
+                        }
                     };
                     // The instruction is `SrcA op SrcB` and the tile is the
                     // one that can be `SrcA`, so a difference with the narrow
@@ -280,8 +298,14 @@ pub(super) fn lower_one(
                         RegShape::Scalar => Bcast::Scalar,
                         // `broadcast_pair` admits only one row/column/scalar
                         // against a tile; a run is a copy unit with no Src page.
-                        RegShape::RowRun { .. } => { let _ = at; eprintln!("libskamandros: {}: a broadcast with a row-run operand has no Src page", ttStatus::TT_TODO_ACCESS_SHAPE); return Err(ttStatus::TT_TODO_ACCESS_SHAPE); }
-                        RegShape::Tile | RegShape::Block { .. } => { return Err(crate::status::internal_bug("lower: a broadcast with two tile operands")); }
+                        RegShape::RowRun { .. } => {
+                            let _ = at;
+                            eprintln!("libskamandros: {}: a broadcast with a row-run operand has no Src page", ttStatus::TT_TODO_ACCESS_SHAPE);
+                            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                        }
+                        RegShape::Tile | RegShape::Block { .. } => {
+                            return Err(crate::status::internal_bug("lower: a broadcast with two tile operands"));
+                        }
                     };
                     let target = m.target;
                     fpu_broadcast(m, k, plan, alloc, acc_mask, param, loops, value, op, tile, narrow, bcast, at, target)?;
@@ -329,7 +353,11 @@ pub(super) fn lower_one(
                     // logical one (this is what zyx's `tt_sfp_integer` does for
                     // `BOp::And`/`Or` too).
                     crate::dtype::DType::Bool if matches!(op, BOp::And | BOp::Or) => crate::dtype::DType::Bool,
-                    other => { let _ = (op, other); eprintln!("libskamandros: {}: binary {op:?} on {other:?} has no lane dtype", ttStatus::TT_TODO_BINARY_DTYPE); return Err(ttStatus::TT_TODO_BINARY_DTYPE); }
+                    other => {
+                        let _ = (op, other);
+                        eprintln!("libskamandros: {}: binary {op:?} on {other:?} has no lane dtype", ttStatus::TT_TODO_BINARY_DTYPE);
+                        return Err(ttStatus::TT_TODO_BINARY_DTYPE);
+                    }
                 };
                 let rows = sfp_rows(shape, at)?;
                 let out = dst_reg(alloc, owner(k, value))?;
@@ -436,20 +464,53 @@ pub(super) fn lower_one(
                                 lb,
                                 match cb {
                                     Some(bits) => bits,
-                                    None => { return Err(crate::status::internal_bug("lower: a re-loaded shift amount is not a constant")); }
+                                    None => {
+                                        return Err(crate::status::internal_bug("lower: a re-loaded shift amount is not a constant"));
+                                    }
                                 },
                             ),
                         );
                     }
                     match op {
-                        BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge => { let mut cmp = Vec::new(); match op { BOp::Cmplt => sfp_lt(&mut cmp, la, lb, ld), BOp::Cmpgt => sfp_gt(&mut cmp, la, lb, ld), _ => sfp_ge(&mut cmp, la, lb, ld), } for op in cmp { m.push(Core::Math, op); } }
+                        BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge => {
+                            let mut cmp = Vec::new();
+                            match op {
+                                BOp::Cmplt => sfp_lt(&mut cmp, la, lb, ld),
+                                BOp::Cmpgt => sfp_gt(&mut cmp, la, lb, ld),
+                                _ => sfp_ge(&mut cmp, la, lb, ld),
+                            }
+                            for op in cmp {
+                                m.push(Core::Math, op);
+                            }
+                        }
                         // `a == b` is `!(a > b || a < b)`, two of the ordered
                         // tests this compiler already has, combined as
                         // sign-magnitude `-1`/`0` lanes. This is zyx's
                         // `tt_sfp_compare` shape without its NaN and `-0`
                         // specials, which the ordered tests do not carry either.
-                        BOp::Eq | BOp::NotEq => { let mut cmp = Vec::new(); sfp_gt(&mut cmp, la, lb, LRegId(3)); sfp_lt(&mut cmp, la, lb, LRegId(4)); for op in cmp { m.push(Core::Math, op); } m.push(Core::Math, Op::binary_sfp(BinarySfpOp::BitOr, LRegId(3), LRegId(4), ld)); if matches!(op, BOp::Eq) { m.push(Core::Math, Op::unary_sfp(UnarySfpOp::BitNot, ld, ld)); } }
-                        BOp::Max | BOp::Min => { let mut m_ops = Vec::new(); if matches!(op, BOp::Max) { sfp_max(&mut m_ops, la, lb, ld); } else { sfp_min(&mut m_ops, la, lb, ld); } for op in m_ops { m.push(Core::Math, op); } }
+                        BOp::Eq | BOp::NotEq => {
+                            let mut cmp = Vec::new();
+                            sfp_gt(&mut cmp, la, lb, LRegId(3));
+                            sfp_lt(&mut cmp, la, lb, LRegId(4));
+                            for op in cmp {
+                                m.push(Core::Math, op);
+                            }
+                            m.push(Core::Math, Op::binary_sfp(BinarySfpOp::BitOr, LRegId(3), LRegId(4), ld));
+                            if matches!(op, BOp::Eq) {
+                                m.push(Core::Math, Op::unary_sfp(UnarySfpOp::BitNot, ld, ld));
+                            }
+                        }
+                        BOp::Max | BOp::Min => {
+                            let mut m_ops = Vec::new();
+                            if matches!(op, BOp::Max) {
+                                sfp_max(&mut m_ops, la, lb, ld);
+                            } else {
+                                sfp_min(&mut m_ops, la, lb, ld);
+                            }
+                            for op in m_ops {
+                                m.push(Core::Math, op);
+                            }
+                        }
                         _ => m.push(
                             Core::Math,
                             Op::BinarySfp {
@@ -659,14 +720,16 @@ pub(super) fn convert_image(from: crate::dtype::DType, to: crate::dtype::DType, 
     }
 }
 
-#[rustfmt::skip]
 pub(super) fn scalar_const(k: &Kernel, v: crate::kernel::OpId) -> Option<u32> {
     match *k.op(v)? {
         Op::Const { dtype, bits } => Some(lane_image(dtype, bits)),
         // A `cast` of a constant is the conversion it names, so both spellings
         // reach the same immediate: `const bf16 0.3`, and `const f32 0.3`
         // followed by `cast ... to bf16`.
-        Op::Cast { src, dtype } => { let from = k.dtype(src); scalar_const(k, src).and_then(|bits| convert_image(from, dtype, bits)) }
+        Op::Cast { src, dtype } => {
+            let from = k.dtype(src);
+            scalar_const(k, src).and_then(|bits| convert_image(from, dtype, bits))
+        }
         _ => None,
     }
 }
@@ -1214,17 +1277,19 @@ pub(super) fn mod_body(role: &mut Vec<Op>, target: crate::kernel::Target) {
 /// Follow a bitcast to the value that owns the `DstId` slot: a bitcast has no
 /// home of its own. The definition is the value itself, so this is a walk of
 /// the chain, not a table.
-#[rustfmt::skip]
 pub(super) fn unary(op: UOp, at: OpId) -> Result<UnarySfpOp, ttStatus> {
     match op {
         UOp::Neg => Ok(UnarySfpOp::Neg),
         UOp::Abs => Ok(UnarySfpOp::Abs),
         UOp::BitNot => Ok(UnarySfpOp::BitNot),
-        other => { let _ = (at, other); eprintln!("libskamandros: {}: unary {other:?} at {at} has no SFPU instruction", ttStatus::TT_TODO_UNARY_SFPU); Err(ttStatus::TT_TODO_UNARY_SFPU) }
+        other => {
+            let _ = (at, other);
+            eprintln!("libskamandros: {}: unary {other:?} at {at} has no SFPU instruction", ttStatus::TT_TODO_UNARY_SFPU);
+            Err(ttStatus::TT_TODO_UNARY_SFPU)
+        }
     }
 }
 
-#[rustfmt::skip]
 pub(super) fn binary(op: BOp, at: OpId) -> Result<BinarySfpOp, ttStatus> {
     match op {
         BOp::Add => Ok(BinarySfpOp::Add),
@@ -1235,7 +1300,11 @@ pub(super) fn binary(op: BOp, at: OpId) -> Result<BinarySfpOp, ttStatus> {
         BOp::BitXor => Ok(BinarySfpOp::BitXor),
         BOp::BitShiftLeft => Ok(BinarySfpOp::Shl),
         BOp::BitShiftRight => Ok(BinarySfpOp::Shr),
-        other => { let _ = (at, other); eprintln!("libskamandros: {}: binary {other:?} at {at} has no SFPU instruction", ttStatus::TT_TODO_BINARY_SFPU); Err(ttStatus::TT_TODO_BINARY_SFPU) }
+        other => {
+            let _ = (at, other);
+            eprintln!("libskamandros: {}: binary {other:?} at {at} has no SFPU instruction", ttStatus::TT_TODO_BINARY_SFPU);
+            Err(ttStatus::TT_TODO_BINARY_SFPU)
+        }
     }
 }
 
@@ -1244,7 +1313,6 @@ pub(super) fn binary(op: BOp, at: OpId) -> Result<BinarySfpOp, ttStatus> {
 /// is the one scratch lane the sequence needs. Every lane the sequence names
 /// is an operand of some op, which is what lets the allocation passes see and
 /// reuse them.
-#[rustfmt::skip]
 pub(super) fn cast_lanes(from: DType, to: DType, a: LRegId, d: LRegId, t: LRegId) -> Result<Vec<Op>, ttStatus> {
     // Mode words from the vendored `sfpi_constants.h` (Blackhole).
     const CAST_INT32_TO_SM32: u32 = 3;
@@ -1259,11 +1327,16 @@ pub(super) fn cast_lanes(from: DType, to: DType, a: LRegId, d: LRegId, t: LRegId
     let zero = LRegId(tt_isa::arch::blackhole::sfpu::LREG_ZERO as u16);
     let mut out: Vec<Op> = Vec::new();
     match (from, to) {
-        (DType::F32, DType::F32) | (DType::I32, DType::I32) | (DType::Bool, DType::Bool) => { out.push(Op::SfpMov { a, d }); }
+        (DType::F32, DType::F32) | (DType::I32, DType::I32) | (DType::Bool, DType::Bool) => {
+            out.push(Op::SfpMov { a, d });
+        }
+        (DType::I32, DType::F32) => {
             // Two's complement to sign-magnitude, then sign-magnitude to FP32
             // (round to nearest even) -- the pair tt-metal's
             // `_calculate_typecast_int32_to_fp32_` splits into abs/cast/setsgn.
-        (DType::I32, DType::F32) => { out.push(Op::sfp_cast(CAST_INT32_TO_SM32, a, t)); out.push(Op::sfp_cast(CAST_INT32_TO_FP32_RNE, t, d)); }
+            out.push(Op::sfp_cast(CAST_INT32_TO_SM32, a, t));
+            out.push(Op::sfp_cast(CAST_INT32_TO_FP32_RNE, t, d));
+        }
         (DType::F32, DType::I32) => {
             // The exponent's lane flags decide which lanes saturate, so the
             // condition mask is on for the whole sequence.
@@ -1281,16 +1354,52 @@ pub(super) fn cast_lanes(from: DType, to: DType, a: LRegId, d: LRegId, t: LRegId
             out.push(Op::sfp_iadd(0, zero, d, IADD_2SCOMP_LREG_DST | IADD_CC_NONE));
             out.push(Op::sfp_encc(2, 0, MASK_ON));
         }
+        (DType::Bool, DType::I32) | (DType::Bool, DType::F32) => {
             // A comparison's true has the sign bit set and its false is zero,
             // so a logical shift by 31 is the C value: one or zero. A negative
             // amount in the lane is a right shift.
-        (DType::Bool, DType::I32) | (DType::Bool, DType::F32) => { out.push(Op::lane_const(t, (-31i32) as u32)); out.push(Op::sfp_shft(0, t, a, d)); if to == DType::F32 { out.push(Op::sfp_cast(CAST_INT32_TO_FP32_RNE, d, d)); } }
+            out.push(Op::lane_const(t, (-31i32) as u32));
+            out.push(Op::sfp_shft(0, t, a, d));
+            if to == DType::F32 {
+                out.push(Op::sfp_cast(CAST_INT32_TO_FP32_RNE, d, d));
+            }
+        }
+        (_, DType::Bool) => {
             // `x != 0`, with `-1.0f` as the true a comparison writes.
+            out.push(Op::sfp_encc(3, 0, MASK_ON));
+            let cond = if from == DType::F32 {
                 // `|x|` first: `-0.0` is zero and a NaN is not.
-        (_, DType::Bool) => { out.push(Op::sfp_encc(3, 0, MASK_ON)); let cond = if from == DType::F32 { out.push(Op::unary_sfp(UnarySfpOp::Abs, a, t)); t } else { a }; out.push(Op::SfpMov { a: zero, d }); out.push(Op::sfp_setcc(SETCC_NE0, cond)); out.push(Op::lane_const(d, 0xbf80_0000)); out.push(Op::sfp_encc(2, 0, MASK_ON)); }
-        (DType::Tf32, _) | (_, DType::Tf32) => { let _ = (a, d, t); eprintln!( "libskamandros: {}: cast {from:?} -> {to:?} touches tf32, which the datapath has no lane conversion for", ttStatus::TT_ERROR_DATAPATH_DTYPE ); return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE); }
-        (DType::Bf8, _) | (_, DType::Bf8) | (DType::Bf4, _) | (_, DType::Bf4) => { let _ = (a, d, t); eprintln!( "libskamandros: {}: cast {from:?} -> {to:?}: a packed page is expanded by the unpacker, not a lane element", ttStatus::TT_ERROR_DATAPATH_DTYPE ); return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE); }
-        (DType::Bf16, _) | (_, DType::Bf16) => { let _ = (a, d, t); eprintln!("libskamandros: {}: cast {from:?} -> {to:?}: no bf16 lane conversion is written", ttStatus::TT_TODO_CAST); return Err(ttStatus::TT_TODO_CAST); }
+                out.push(Op::unary_sfp(UnarySfpOp::Abs, a, t));
+                t
+            } else {
+                a
+            };
+            out.push(Op::SfpMov { a: zero, d });
+            out.push(Op::sfp_setcc(SETCC_NE0, cond));
+            out.push(Op::lane_const(d, 0xbf80_0000));
+            out.push(Op::sfp_encc(2, 0, MASK_ON));
+        }
+        (DType::Tf32, _) | (_, DType::Tf32) => {
+            let _ = (a, d, t);
+            eprintln!(
+                "libskamandros: {}: cast {from:?} -> {to:?} touches tf32, which the datapath has no lane conversion for",
+                ttStatus::TT_ERROR_DATAPATH_DTYPE
+            );
+            return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+        }
+        (DType::Bf8, _) | (_, DType::Bf8) | (DType::Bf4, _) | (_, DType::Bf4) => {
+            let _ = (a, d, t);
+            eprintln!(
+                "libskamandros: {}: cast {from:?} -> {to:?}: a packed page is expanded by the unpacker, not a lane element",
+                ttStatus::TT_ERROR_DATAPATH_DTYPE
+            );
+            return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+        }
+        (DType::Bf16, _) | (_, DType::Bf16) => {
+            let _ = (a, d, t);
+            eprintln!("libskamandros: {}: cast {from:?} -> {to:?}: no bf16 lane conversion is written", ttStatus::TT_TODO_CAST);
+            return Err(ttStatus::TT_TODO_CAST);
+        }
     }
     Ok(out)
 }

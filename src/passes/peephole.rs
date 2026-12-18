@@ -1,6 +1,5 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
-#![allow(clippy::possible_missing_else, clippy::collapsible_if)]
 
 //! Reader-local machine peepholes.
 //!
@@ -44,13 +43,14 @@ fn implicit_reads_mask(op: &Op) -> u32 {
     m
 }
 
-#[rustfmt::skip]
 fn full_reads_mask(op: &Op) -> u32 {
     let mut m = 0u32;
     match op {
         Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => m |= rbit(*bound),
         Op::Sw { value, base, .. } => m |= rbit(*value) | rbit(*base),
-        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => { m |= rbit(*a) | rbit(*b) }
+        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => {
+            m |= rbit(*a) | rbit(*b)
+        }
         Op::NiuReadsFlushed { issued, .. } => m |= rbit(*issued),
         Op::NiuWritesFlushed { issued, .. } => m |= rbit(*issued),
         Op::Increment { reg } => m |= rbit(*reg),
@@ -126,11 +126,18 @@ fn eval_iop(op: IOp, a: u32, b: u32) -> Option<u32> {
 }
 
 /// A register move expressed with existing machine ops: `d = src`.
-#[rustfmt::skip]
 fn move_source(op: &Op) -> Option<(u8, u8)> {
     match *op {
         Op::Addi { d, s, imm: 0 } if d != s => Some((d, s)),
-        Op::IArith { op: IOp::Add, d, a, b } | Op::IArith { op: IOp::Or, d, a, b } | Op::IArith { op: IOp::Xor, d, a, b } => { if a == reg::ZERO && d != b { Some((d, b)) } else if b == reg::ZERO && d != a { Some((d, a)) } else { None } }
+        Op::IArith { op: IOp::Add, d, a, b } | Op::IArith { op: IOp::Or, d, a, b } | Op::IArith { op: IOp::Xor, d, a, b } => {
+            if a == reg::ZERO && d != b {
+                Some((d, b))
+            } else if b == reg::ZERO && d != a {
+                Some((d, a))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -145,7 +152,6 @@ fn rocc_wr_reg_operand_zero(op: &Op) -> bool {
     matches!(op, Op::CmdbufWrReg { value: reg::ZERO, .. })
 }
 
-#[rustfmt::skip]
 fn op_words(op: &Op, fence: bool) -> Result<usize, ttStatus> {
     let n = match op {
         Op::Li { .. } => 2,
@@ -178,7 +184,10 @@ fn op_words(op: &Op, fence: bool) -> Result<usize, ttStatus> {
         Op::CbPush { .. } | Op::CbPop { .. } => 16,
         Op::CmdbufWrReg { .. } | Op::CmdbufIssue { .. } => 1,
         Op::RoccPoll { .. } => 2,
-        other => { eprintln!("libskamandros: {}: machine_peephole has no word length for {other:?}", ttStatus::TT_ERROR_MOVER_PROGRAM); return Err(ttStatus::TT_ERROR_MOVER_PROGRAM); }
+        other => {
+            eprintln!("libskamandros: {}: machine_peephole has no word length for {other:?}", ttStatus::TT_ERROR_MOVER_PROGRAM);
+            return Err(ttStatus::TT_ERROR_MOVER_PROGRAM);
+        }
     };
     Ok(n)
 }
@@ -194,13 +203,24 @@ fn set_known(known: &mut [Option<u32>; 32], reg: u8, value: Option<u32>) {
 }
 
 /// Forward constant propagation and algebraic identities over one straight run.
-#[rustfmt::skip]
 fn forward_run(run: &mut Vec<(usize, Op)>) -> bool {
     let mut known: [Option<u32>; 32] = [None; 32];
     known[reg::ZERO as usize] = Some(0);
     let mut changed = false;
     run.retain_mut(|(_, op)| match op {
-        Op::Li { reg: r, value } => { let (r, value) = (*r, *value); if r == reg::ZERO { changed = true; return false; } if get_known(&known, r) == Some(value) { changed = true; return false; } set_known(&mut known, r, Some(value)); true }
+        Op::Li { reg: r, value } => {
+            let (r, value) = (*r, *value);
+            if r == reg::ZERO {
+                changed = true;
+                return false;
+            }
+            if get_known(&known, r) == Some(value) {
+                changed = true;
+                return false;
+            }
+            set_known(&mut known, r, Some(value));
+            true
+        }
         Op::Addi { d, s, imm } => {
             let (d, s, imm) = (*d, *s, *imm);
             if d == reg::ZERO || (d == s && imm == 0) {
@@ -234,12 +254,43 @@ fn forward_run(run: &mut Vec<(usize, Op)>) -> bool {
             };
             let mut remove = false;
             match iop {
-                IOp::Add | IOp::Or | IOp::Xor => { if ka == Some(0) && d == b { remove = true; } if kb == Some(0) && d == a { remove = true; } }
-                IOp::Sub => { if kb == Some(0) && d == a { remove = true; } }
-                IOp::Sll | IOp::Srl => { if kb == Some(0) && d == a { remove = true; } }
-                IOp::And => { if ka == Some(0) || kb == Some(0) { res = Some(0); } }
-                IOp::Mul => { if kb == Some(1) && d == a { remove = true; } if ka == Some(1) && d == b { remove = true; } if ka == Some(0) || kb == Some(0) { res = Some(0); } }
-                IOp::Eq | IOp::Ne if a == b => { res = Some(u32::from(iop == IOp::Eq)); }
+                IOp::Add | IOp::Or | IOp::Xor => {
+                    if ka == Some(0) && d == b {
+                        remove = true;
+                    }
+                    if kb == Some(0) && d == a {
+                        remove = true;
+                    }
+                }
+                IOp::Sub => {
+                    if kb == Some(0) && d == a {
+                        remove = true;
+                    }
+                }
+                IOp::Sll | IOp::Srl => {
+                    if kb == Some(0) && d == a {
+                        remove = true;
+                    }
+                }
+                IOp::And => {
+                    if ka == Some(0) || kb == Some(0) {
+                        res = Some(0);
+                    }
+                }
+                IOp::Mul => {
+                    if kb == Some(1) && d == a {
+                        remove = true;
+                    }
+                    if ka == Some(1) && d == b {
+                        remove = true;
+                    }
+                    if ka == Some(0) || kb == Some(0) {
+                        res = Some(0);
+                    }
+                }
+                IOp::Eq | IOp::Ne if a == b => {
+                    res = Some(u32::from(iop == IOp::Eq));
+                }
                 _ => {}
             }
             if remove {
@@ -270,7 +321,15 @@ fn forward_run(run: &mut Vec<(usize, Op)>) -> bool {
                 true
             }
         }
-        other => { let w = full_writes_mask(other); for r in 0..32u8 { if (w & rbit(r)) != 0 { set_known(&mut known, r, None); } } true }
+        other => {
+            let w = full_writes_mask(other);
+            for r in 0..32u8 {
+                if (w & rbit(r)) != 0 {
+                    set_known(&mut known, r, None);
+                }
+            }
+            true
+        }
     });
     changed
 }
@@ -450,10 +509,12 @@ fn raw_branch_imm(op: &Op) -> Option<i32> {
 }
 
 /// Rewrite a raw branch's byte offset; `false` if the op kind changed.
-#[rustfmt::skip]
 fn set_raw_branch_imm(op: &mut Op, value: i32) -> bool {
     match op {
-        Op::Bne { imm, .. } | Op::Beq { imm, .. } | Op::Bltu { imm, .. } | Op::Bgeu { imm, .. } | Op::Jal { imm, .. } => { *imm = value; true }
+        Op::Bne { imm, .. } | Op::Beq { imm, .. } | Op::Bltu { imm, .. } | Op::Bgeu { imm, .. } | Op::Jal { imm, .. } => {
+            *imm = value;
+            true
+        }
         _ => false,
     }
 }
@@ -467,7 +528,6 @@ struct ForwardBranch {
 
 impl Kernel {
     /// Reader-only local peepholes, called from the strength-reduce stage.
-    #[rustfmt::skip]
     pub fn machine_peephole(&mut self) -> Result<(), ttStatus> {
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
         let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
@@ -481,7 +541,12 @@ impl Kernel {
         let mut candidates: Vec<(usize, crate::kernel::OpId)> = Vec::new();
         for (at, (core, op)) in self.positional().enumerate() {
             match op {
-                Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } | Op::VirtJal { target, .. } => { let at = pos_of.get(usize::from(*target)).copied().unwrap_or(usize::MAX); if at != usize::MAX { targeted[at] = true; } }
+                Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } | Op::VirtJal { target, .. } => {
+                    let at = pos_of.get(usize::from(*target)).copied().unwrap_or(usize::MAX);
+                    if at != usize::MAX {
+                        targeted[at] = true;
+                    }
+                }
                 _ => {}
             }
             if core == Core::Reader && !matches!(op, Op::Semset { .. }) {

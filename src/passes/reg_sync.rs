@@ -369,7 +369,6 @@ struct DstModel {
     stalls: Vec<(usize, Op)>,
 }
 
-#[rustfmt::skip]
 fn collect_dsts(kernel: &Kernel, ops: &[(Core, &Op)], recorded: &[bool]) -> Result<DstModel, ttStatus> {
     // The unpacker's `DstId` target, the packer's, and per unit whether the
     // unpacker is configured for `Src`: an `UNPACR` writes `DstId` only when its
@@ -440,11 +439,25 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, &Op)], recorded: &[bool]) -> Resu
         match **op {
             Op::Setdst { reg } => unpack_target = Some(reg),
             Op::UnpackConfig { unit, to_src: src, .. } => to_src[unit as usize] = src,
-            Op::Unpacr { unit, .. } | Op::UnpacrWord { unit, .. } | Op::UnpacrFace { unit, .. } => { if !to_src[unit as usize] { let Some(reg) = unpack_target else { return Err(crate::status::internal_bug("reg_sync: an unpack has no destination register")); }; touched.push((reg, true, at, None)); } }
+            Op::Unpacr { unit, .. } | Op::UnpacrWord { unit, .. } | Op::UnpacrFace { unit, .. } => {
+                if !to_src[unit as usize] {
+                    let Some(reg) = unpack_target else {
+                        return Err(crate::status::internal_bug("reg_sync: an unpack has no destination register"));
+                    };
+                    touched.push((reg, true, at, None));
+                }
+            }
             Op::Sfpstore { reg, .. } => touched.push((reg, true, at, Some(MathUnit::Sfpu))),
             Op::Sfpload { reg, .. } => touched.push((reg, false, at, Some(MathUnit::Sfpu))),
             Op::SetDstTarget { reg } if *role == Core::Math => math_target = Some(reg),
-            Op::Mop { .. } if *role == Core::Math => { let Some(reg) = math_target else { return Err(crate::status::internal_bug("reg_sync: a math MOP has no SetDstTarget register")); }; touched.push((reg, false, at, Some(MathUnit::Matrix))); let drain = next_math_wait_matrix[at].unwrap_or(at); touched.push((reg, true, drain, Some(MathUnit::Matrix))); }
+            Op::Mop { .. } if *role == Core::Math => {
+                let Some(reg) = math_target else {
+                    return Err(crate::status::internal_bug("reg_sync: a math MOP has no SetDstTarget register"));
+                };
+                touched.push((reg, false, at, Some(MathUnit::Matrix)));
+                let drain = next_math_wait_matrix[at].unwrap_or(at);
+                touched.push((reg, true, drain, Some(MathUnit::Matrix)));
+            }
             // The Matrix Unit's accumulator: `MVMUL` carries the register it
             // accumulates into. It reads the rows it writes -- that is what
             // `accumulate` means, and it is how a page the unpacker seeded into
@@ -452,8 +465,14 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, &Op)], recorded: &[bool]) -> Resu
             // `bmm_large_block_zm.cpp:56-68`) reaches the unit: the read comes
             // before the write, so the semaphore is the seed's write edge, not
             // the unit's own.
-            Op::Mvmul { reg, .. } => { touched.push((reg, false, at, Some(MathUnit::Matrix))); let drain = next_math_wait_matrix[at].unwrap_or(at); touched.push((reg, true, drain, Some(MathUnit::Matrix))); }
-            Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => { touched.push((reg, true, at, Some(MathUnit::Matrix))) }
+            Op::Mvmul { reg, .. } => {
+                touched.push((reg, false, at, Some(MathUnit::Matrix)));
+                let drain = next_math_wait_matrix[at].unwrap_or(at);
+                touched.push((reg, true, drain, Some(MathUnit::Matrix)));
+            }
+            Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => {
+                touched.push((reg, true, at, Some(MathUnit::Matrix)))
+            }
             // `MOVD2B` reads `DstId` into `SrcB`.
             Op::Movd2b { reg, .. } => touched.push((reg, false, at, Some(MathUnit::Matrix))),
             // A section clear is one write of the whole region it names: every
@@ -462,15 +481,36 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, &Op)], recorded: &[bool]) -> Resu
             // sections' producers and consumers are derived from these
             // accesses, so a clear that named one slot would leave the rest of
             // its section without a writer.
-            Op::ZeroaccAll { reg } => { let section = kernel.dsts.get(reg).map(|info| info.section).unwrap_or(0); for (other, info) in kernel.dsts.iter() { if section == 0 || info.section == section { touched.push((other, true, at, Some(MathUnit::Matrix))); } } }
-            Op::ZeroaccSpecific { reg, .. } => { touched.push((reg, true, at, Some(MathUnit::Matrix))); }
-            Op::ZeroaccHalf { reg } => { let half = u32::from(reg) / (u32::from(kernel.dst_slots()) / 2); for (other, _) in kernel.dsts.iter() { if u32::from(other) / (u32::from(kernel.dst_slots()) / 2) == half { touched.push((other, true, at, Some(MathUnit::Matrix))); } } }
+            Op::ZeroaccAll { reg } => {
+                let section = kernel.dsts.get(reg).map(|info| info.section).unwrap_or(0);
+                for (other, info) in kernel.dsts.iter() {
+                    if section == 0 || info.section == section {
+                        touched.push((other, true, at, Some(MathUnit::Matrix)));
+                    }
+                }
+            }
+            Op::ZeroaccSpecific { reg, .. } => {
+                touched.push((reg, true, at, Some(MathUnit::Matrix)));
+            }
+            Op::ZeroaccHalf { reg } => {
+                let half = u32::from(reg) / (u32::from(kernel.dst_slots()) / 2);
+                for (other, _) in kernel.dsts.iter() {
+                    if u32::from(other) / (u32::from(kernel.dst_slots()) / 2) == half {
+                        touched.push((other, true, at, Some(MathUnit::Matrix)));
+                    }
+                }
+            }
             // `SetPackOffset` only names the register; the transfer that reads
             // it is the `PACR`s of `PackRows`, and that is where the read
             // completes (so the release semaphore goes after them, not after the
             // setting).
             Op::SetPackOffset { reg, .. } => pack_target = Some(reg),
-            Op::PackRows { .. } => { let Some(reg) = pack_target else { return Err(crate::status::internal_bug("reg_sync: a pack has no source register")); }; touched.push((reg, false, at, None)); }
+            Op::PackRows { .. } => {
+                let Some(reg) = pack_target else {
+                    return Err(crate::status::internal_bug("reg_sync: a pack has no source register"));
+                };
+                touched.push((reg, false, at, None));
+            }
             _ => {}
         }
         for (reg, write, at, unit) in touched {
@@ -489,8 +529,23 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, &Op)], recorded: &[bool]) -> Resu
                     // `_llk_math_sfpu_start_` is `STALLWAIT(STALL_SFPU, MATH)`
                     // on Quasar), never one form translated into the other.
                     let stall = match kernel.target {
-                        crate::kernel::Target::Quasar => { use tt_isa::arch::quasar::backend::{block, res}; match (prev_unit, unit) { (MathUnit::Sfpu, MathUnit::Matrix) => Op::quasar_stallwait(block::MATH, [res::SFPU, 0, 0]), (MathUnit::Matrix, MathUnit::Sfpu) => Op::quasar_stallwait(block::SFPU, [res::MATH, 0, 0]), _ => unreachable!(), } }
-                        crate::kernel::Target::Blackhole => { use tt_isa::arch::blackhole::backend::{block, cond}; let (stall_block, stall_cond) = match (prev_unit, unit) { (MathUnit::Sfpu, MathUnit::Matrix) => (block::MATRIX, cond::SFPU_BUSY), (MathUnit::Matrix, MathUnit::Sfpu) => (block::SFPU, cond::MATRIX_BUSY), _ => unreachable!(), }; Op::stallwait(stall_block, stall_cond) }
+                        crate::kernel::Target::Quasar => {
+                            use tt_isa::arch::quasar::backend::{block, res};
+                            match (prev_unit, unit) {
+                                (MathUnit::Sfpu, MathUnit::Matrix) => Op::quasar_stallwait(block::MATH, [res::SFPU, 0, 0]),
+                                (MathUnit::Matrix, MathUnit::Sfpu) => Op::quasar_stallwait(block::SFPU, [res::MATH, 0, 0]),
+                                _ => unreachable!(),
+                            }
+                        }
+                        crate::kernel::Target::Blackhole => {
+                            use tt_isa::arch::blackhole::backend::{block, cond};
+                            let (stall_block, stall_cond) = match (prev_unit, unit) {
+                                (MathUnit::Sfpu, MathUnit::Matrix) => (block::MATRIX, cond::SFPU_BUSY),
+                                (MathUnit::Matrix, MathUnit::Sfpu) => (block::SFPU, cond::MATRIX_BUSY),
+                                _ => unreachable!(),
+                            };
+                            Op::stallwait(stall_block, stall_cond)
+                        }
                     };
                     stalls.push((at, stall));
                 }
@@ -987,7 +1042,6 @@ fn derive_handshakes(
     Ok((data, semaphores))
 }
 impl Kernel {
-    #[rustfmt::skip]
     pub fn reg_sync(&mut self) -> Result<(), ttStatus> {
         // Analyze the order as a vector, then insert the semaphores in place.
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
@@ -1168,7 +1222,13 @@ impl Kernel {
             let where_ = post_at(entry.post);
             let n = match counted_rank.get(&(entry.edge, at, where_)).copied() {
                 Some(n) => n,
-                None => { let count = counted_scope.entry((entry.edge, at)).or_insert(0); *count += 1; let n = *count; counted_rank.insert((entry.edge, at, where_), n); n }
+                None => {
+                    let count = counted_scope.entry((entry.edge, at)).or_insert(0);
+                    *count += 1;
+                    let n = *count;
+                    counted_rank.insert((entry.edge, at, where_), n);
+                    n
+                }
             };
             rank_by_epoch_scope.entry((entry.epoch, at)).or_insert(n);
         }
@@ -1284,7 +1344,11 @@ impl Kernel {
             // as page 3's raw value (the unpack item3's write landed inside the
             // pack engine's read of dst5, math item3's result landed after it).
             match self.target {
-                crate::kernel::Target::Blackhole => { if edge.producer == Core::Pack { post.insert(0, Op::WaitPacker); } }
+                crate::kernel::Target::Blackhole => {
+                    if edge.producer == Core::Pack {
+                        post.insert(0, Op::WaitPacker);
+                    }
+                }
                 crate::kernel::Target::Quasar => {}
             }
             for op in post.into_iter().rev() {

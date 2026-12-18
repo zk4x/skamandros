@@ -15359,12 +15359,3 @@ sweeps and fpu broadcast zero-fill sweeps.
   cloning a full `snapshot()`; the read-only helpers take `&[(Core, &Op)]`.
 - Nibble-block compile: `check_deadlock` ~205ms -> ~144ms, `strength_reduce`
   ~240ms -> ~120ms; full BH-sim e2e 145/0/49 in 11.84s.
-
-### Pass LOC compaction (2026-12-18)
-
-- Collapsed comment-free/commented short match arms onto one dense line with
-  comments lifted above the arm, preserving code semantics; affected functions
-  carry `#[rustfmt::skip]` and compact modules allow the resulting
-  `possible_missing_else`/`collapsible_if` style lints.
-- `loc src` Rust code lines: 31,804 -> 29,288 (CI gate < 30,000).
-- fmt/clippy clean; full BH-sim e2e 145 passed / 0 failed / 49 ignored in 13.65s.
