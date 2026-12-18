@@ -15509,3 +15509,19 @@ The remaining big reader levers (compile-time bank divisor / shorter
 address sequence, expand-handshake overlap or restructure) are still
 lowering-plan/design changes; no perf code changed this turn and the card
 was untouched. CI not run (NOTES-only commit; ttsim commit is its own repo).
+
+### Op immediate ALU variants for bf8: Slli/Srli/Slti/Andi (2026-12-18)
+
+Added the four immediate machine `Op` variants the bf8 reader/expand path
+uses (`src/op.rs`: `Slli`, `Srli`, `Slti`, `Andi`; `rv::slti` in
+`src/riscv.rs`), encoded in `passes/encode.rs`, displayed in `kernel.rs`,
+modelled in `passes/deadlock.rs`, classified in `passes/verify.rs`, and
+substituted/transparent in `passes/licm.rs`. `passes/algebraics.rs` now
+folds known constants through them, rewrites `IArith` `Sll`/`Srl`/`And`/
+`Slt` with a known constant into the immediate op (`Andi`/`Slti` only when
+the 12-bit signed immediate is exact), folds power-of-two `Mul`/`Div`/`Rem`
+to `Slli`/`Srli`/`Andi`, and keys them in CSE. No lowering plan change.
+Gates: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, full
+`cargo test --tests` on Blackhole sim (`TT_METAL_SIMULATOR=...`), including
+`words_bf8` and `a_block_matmuls_bf8_two_by_four`; card untouched. Next:
+generalize LICM as ordered.

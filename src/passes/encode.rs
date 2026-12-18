@@ -323,6 +323,10 @@ fn encode_int(op: &Op, out: &mut Stream, targets: &mut ControlTargets, core_info
         // store consumes its reload this way (`ckernel.h:213`):
         // `and x0, x0, raw` — any op that reads the load holds the pipeline.
         Op::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
+        Op::Slli { d, s, shamt } => out.rv(rv::slli(d, s, shamt)),
+        Op::Srli { d, s, shamt } => out.rv(rv::srli(d, s, shamt)),
+        Op::Slti { d, s, imm } => out.rv(rv::slti(d, s, imm)),
+        Op::Andi { d, s, imm } => out.rv(rv::andi(d, s, imm)),
         // Concrete RISC-V control flow.
         Op::Bne { a, b, imm } => out.rv(rv::bne(a, b, imm)),
         Op::Beq { a, b, imm } => out.rv(rv::beq(a, b, imm)),

@@ -254,6 +254,11 @@ pub fn sltiu(rd: u8, rs1: u8, imm: i32) -> u32 {
     i_type(imm, rs1, 3, rd, 0x13)
 }
 
+/// `slti rd, rs1, imm`: the immediate signed compare.
+pub fn slti(rd: u8, rs1: u8, imm: i32) -> u32 {
+    i_type(imm, rs1, 2, rd, 0x13)
+}
+
 /// `max rd, rs1, rs2`: the Zbb signed maximum, one instruction.
 pub fn max(rd: u8, rs1: u8, rs2: u8) -> u32 {
     r_type(0x05, rs2, rs1, 6, rd, 0x33)

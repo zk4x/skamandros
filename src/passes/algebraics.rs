@@ -28,7 +28,9 @@ pub(crate) fn reg_write(op: &Op) -> Option<u8> {
         | Op::RoccPoll { reg, .. }
         | Op::L1PollNonZero { reg, .. }
         | Op::L1PollBelow { reg, .. } => Some(*reg),
-        Op::Addi { d, .. } | Op::IArith { d, .. } | Op::Lui { d, .. } => Some(*d),
+        Op::Addi { d, .. } | Op::Slli { d, .. } | Op::Srli { d, .. } | Op::Slti { d, .. } | Op::Andi { d, .. } | Op::IArith { d, .. } | Op::Lui { d, .. } => {
+            Some(*d)
+        }
         Op::Jal { d, .. } | Op::VirtJal { d, .. } if *d != 0 => Some(*d),
         _ => None,
     }
@@ -105,7 +107,7 @@ pub(crate) fn each_reg_read(op: &Op, mut f: impl FnMut(u8)) {
         Op::NiuWritesFlushed { issued, .. } => f(*issued),
         Op::Increment { reg } => f(*reg),
         Op::RoccPoll { .. } => {}
-        Op::Addi { s, .. } => f(*s),
+        Op::Addi { s, .. } | Op::Slli { s, .. } | Op::Srli { s, .. } | Op::Slti { s, .. } | Op::Andi { s, .. } => f(*s),
         Op::CmdbufWrReg { value, .. } => f(*value),
         Op::L1PollNonZero { base, .. } => f(*base),
         Op::L1PollBelow { base, bound, .. } => {
@@ -151,12 +153,26 @@ pub(crate) fn literal(op: &Op) -> Option<(u8, u32)> {
     match *op {
         Op::Li { reg, value } => Some((reg, value)),
         Op::Addi { d, s, imm } if s == reg::ZERO => Some((d, imm as u32)),
+        Op::Slli { d, s, .. } | Op::Srli { d, s, .. } | Op::Andi { d, s, .. } if s == reg::ZERO => Some((d, 0)),
+        Op::Slti { d, s, imm } if s == reg::ZERO => Some((d, u32::from(0i32 < imm))),
         _ => None,
     }
 }
 
 pub(crate) fn is_pure_scalar(op: &Op) -> bool {
-    matches!(op, Op::Li { .. } | Op::Addi { .. } | Op::IArith { .. } | Op::Lui { .. } | Op::LoadArg { .. } | Op::LoadCoord { .. })
+    matches!(
+        op,
+        Op::Li { .. }
+            | Op::Addi { .. }
+            | Op::Slli { .. }
+            | Op::Srli { .. }
+            | Op::Slti { .. }
+            | Op::Andi { .. }
+            | Op::IArith { .. }
+            | Op::Lui { .. }
+            | Op::LoadArg { .. }
+            | Op::LoadCoord { .. }
+    )
 }
 
 pub(crate) fn is_barrier(op: &Op) -> bool {
@@ -183,6 +199,10 @@ fn op_words(op: &Op, fence: bool) -> Result<usize, ttStatus> {
     let n = match op {
         Op::Li { .. } => 2,
         Op::Addi { .. }
+        | Op::Slli { .. }
+        | Op::Srli { .. }
+        | Op::Slti { .. }
+        | Op::Andi { .. }
         | Op::LoadArg { .. }
         | Op::Lw { .. }
         | Op::Sw { .. }
@@ -537,6 +557,134 @@ fn forward_run(run: &mut Vec<(OpId, Op)>) -> bool {
                 true
             }
         }
+        Op::Slli { d, s, shamt } => {
+            let (d, s, shamt) = (*d, *s, (*shamt) & 31);
+            if d == reg::ZERO {
+                changed = true;
+                return false;
+            }
+            if shamt == 0 {
+                if d == s {
+                    changed = true;
+                    return false;
+                }
+                changed = true;
+                *op = Op::Addi { d, s, imm: 0 };
+                let v = get_known(&known, s);
+                set_known(&mut known, d, v);
+                return true;
+            }
+            if let Some(r) = get_known(&known, s).map(|v| v.wrapping_shl(shamt)) {
+                if get_known(&known, d) == Some(r) {
+                    changed = true;
+                    return false;
+                }
+                if let Some(imm) = fits_imm12(r) {
+                    changed = true;
+                    *op = Op::Addi { d, s: reg::ZERO, imm };
+                    set_known(&mut known, d, Some(r));
+                    return true;
+                }
+                set_known(&mut known, d, Some(r));
+                return true;
+            }
+            set_known(&mut known, d, None);
+            true
+        }
+        Op::Srli { d, s, shamt } => {
+            let (d, s, shamt) = (*d, *s, (*shamt) & 31);
+            if d == reg::ZERO {
+                changed = true;
+                return false;
+            }
+            if shamt == 0 {
+                if d == s {
+                    changed = true;
+                    return false;
+                }
+                changed = true;
+                *op = Op::Addi { d, s, imm: 0 };
+                let v = get_known(&known, s);
+                set_known(&mut known, d, v);
+                return true;
+            }
+            if let Some(r) = get_known(&known, s).map(|v| v.wrapping_shr(shamt)) {
+                if get_known(&known, d) == Some(r) {
+                    changed = true;
+                    return false;
+                }
+                if let Some(imm) = fits_imm12(r) {
+                    changed = true;
+                    *op = Op::Addi { d, s: reg::ZERO, imm };
+                    set_known(&mut known, d, Some(r));
+                    return true;
+                }
+                set_known(&mut known, d, Some(r));
+                return true;
+            }
+            set_known(&mut known, d, None);
+            true
+        }
+        Op::Slti { d, s, imm } => {
+            let (d, s, imm) = (*d, *s, *imm);
+            if d == reg::ZERO {
+                changed = true;
+                return false;
+            }
+            if let Some(r) = get_known(&known, s).map(|v| u32::from((v as i32) < imm)) {
+                if get_known(&known, d) == Some(r) {
+                    changed = true;
+                    return false;
+                }
+                changed = true;
+                *op = Op::Addi { d, s: reg::ZERO, imm: r as i32 };
+                set_known(&mut known, d, Some(r));
+                return true;
+            }
+            set_known(&mut known, d, None);
+            true
+        }
+        Op::Andi { d, s, imm } => {
+            let (d, s, imm) = (*d, *s, *imm);
+            if d == reg::ZERO {
+                changed = true;
+                return false;
+            }
+            let mask = imm as u32;
+            if mask == 0 {
+                changed = true;
+                *op = Op::Addi { d, s: reg::ZERO, imm: 0 };
+                set_known(&mut known, d, Some(0));
+                return true;
+            }
+            if mask == u32::MAX {
+                if d == s {
+                    changed = true;
+                    return false;
+                }
+                changed = true;
+                *op = Op::Addi { d, s, imm: 0 };
+                let v = get_known(&known, s);
+                set_known(&mut known, d, v);
+                return true;
+            }
+            if let Some(r) = get_known(&known, s).map(|v| v & mask) {
+                if get_known(&known, d) == Some(r) {
+                    changed = true;
+                    return false;
+                }
+                if let Some(imm) = fits_imm12(r) {
+                    changed = true;
+                    *op = Op::Addi { d, s: reg::ZERO, imm };
+                    set_known(&mut known, d, Some(r));
+                    return true;
+                }
+                set_known(&mut known, d, Some(r));
+                return true;
+            }
+            set_known(&mut known, d, None);
+            true
+        }
         Op::IArith { op: iop, d, a, b } => {
             let (iop, d, a, b) = (*iop, *d, *a, *b);
             if d == reg::ZERO {
@@ -633,6 +781,44 @@ fn forward_run(run: &mut Vec<(OpId, Op)>) -> bool {
                     }
                 }
             }
+            match iop {
+                IOp::Sll if kb.is_some() => {
+                    changed = true;
+                    *op = Op::Slli { d, s: a, shamt: kb.unwrap() & 31 };
+                    set_known(&mut known, d, None);
+                    return true;
+                }
+                IOp::Srl if kb.is_some() => {
+                    changed = true;
+                    *op = Op::Srli { d, s: a, shamt: kb.unwrap() & 31 };
+                    set_known(&mut known, d, None);
+                    return true;
+                }
+                IOp::And => {
+                    let (s, c) = match (kb, ka) {
+                        (Some(c), _) => (a, c),
+                        (_, Some(c)) => (b, c),
+                        _ => (0, 0),
+                    };
+                    if kb.is_some() || ka.is_some() {
+                        if let Some(imm) = fits_imm12(c) {
+                            changed = true;
+                            *op = Op::Andi { d, s, imm };
+                            set_known(&mut known, d, None);
+                            return true;
+                        }
+                    }
+                }
+                IOp::Slt if kb.is_some() => {
+                    if let Some(imm) = fits_imm12(kb.unwrap()) {
+                        changed = true;
+                        *op = Op::Slti { d, s: a, imm };
+                        set_known(&mut known, d, None);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
             set_known(&mut known, d, None);
             true
         }
@@ -653,12 +839,9 @@ fn fold_pow2(run: &mut [(OpId, Op)]) -> bool {
     let mut changed = false;
     let mut i = 0;
     while i + 1 < run.len() {
-        let (reg_val, value) = match run[i].1 {
-            Op::Li { reg, value } => (reg, value),
-            _ => {
-                i += 1;
-                continue;
-            }
+        let Some((reg_val, value)) = literal(&run[i].1) else {
+            i += 1;
+            continue;
         };
         let Op::IArith { op, d, a, b } = run[i + 1].1 else {
             i += 1;
@@ -668,18 +851,30 @@ fn fold_pow2(run: &mut [(OpId, Op)]) -> bool {
             i += 1;
             continue;
         }
-        let (new_op, new_value) = match op {
-            IOp::Mul => (IOp::Sll, value.trailing_zeros()),
-            IOp::Div => (IOp::Srl, value.trailing_zeros()),
-            IOp::Rem => (IOp::And, value.wrapping_sub(1)),
+        match op {
+            IOp::Mul => {
+                changed = true;
+                run[i + 1].1 = Op::Slli { d, s: a, shamt: value.trailing_zeros() };
+            }
+            IOp::Div => {
+                changed = true;
+                run[i + 1].1 = Op::Srli { d, s: a, shamt: value.trailing_zeros() };
+            }
+            IOp::Rem => {
+                let mask = value.wrapping_sub(1);
+                if let Some(imm) = fits_imm12(mask) {
+                    run[i + 1].1 = Op::Andi { d, s: a, imm };
+                } else {
+                    run[i].1 = Op::Li { reg: reg_val, value: mask };
+                    run[i + 1].1 = Op::i_arith(IOp::And, d, a, b);
+                }
+                changed = true;
+            }
             _ => {
                 i += 1;
                 continue;
             }
-        };
-        run[i].1 = Op::Li { reg: reg_val, value: new_value };
-        run[i + 1].1 = Op::i_arith(new_op, d, a, b);
-        changed = true;
+        }
         i += 2;
     }
     changed
@@ -784,6 +979,10 @@ pub(crate) fn cse_key(op: &Op, regs: &[u32; 32]) -> Option<Key> {
             }
             Some(Key::IArith(op as u8, x, y))
         }
+        Op::Slli { s, shamt, .. } => Some(Key::Slli(regs[s as usize], shamt & 31)),
+        Op::Srli { s, shamt, .. } => Some(Key::Srli(regs[s as usize], shamt & 31)),
+        Op::Slti { s, imm, .. } => Some(Key::Slti(regs[s as usize], imm)),
+        Op::Andi { s, imm, .. } => Some(Key::Andi(regs[s as usize], imm)),
         _ => None,
     }
 }
@@ -794,4 +993,8 @@ pub(crate) enum Key {
     Lui(u32),
     Addi(u32, i32),
     IArith(u8, u32, u32),
+    Slli(u32, u32),
+    Srli(u32, u32),
+    Slti(u32, i32),
+    Andi(u32, i32),
 }

@@ -261,8 +261,20 @@ impl<'a> Role<'a> {
         // register never exit.
         let mut touched = [0u8; 8];
         let mut ntouched = 0usize;
-        let modeled =
-            matches!(op, Op::Li { .. } | Op::Addi { .. } | Op::LoadArg { .. } | Op::IArith { .. } | Op::Lui { .. } | Op::Jal { .. } | Op::VirtJal { .. });
+        let modeled = matches!(
+            op,
+            Op::Li { .. }
+                | Op::Addi { .. }
+                | Op::Slli { .. }
+                | Op::Srli { .. }
+                | Op::Slti { .. }
+                | Op::Andi { .. }
+                | Op::LoadArg { .. }
+                | Op::IArith { .. }
+                | Op::Lui { .. }
+                | Op::Jal { .. }
+                | Op::VirtJal { .. }
+        );
         if let Some(reg) = super::algebraics::reg_write(op) {
             if !modeled {
                 touched[ntouched] = reg;
@@ -471,6 +483,30 @@ impl<'a> Role<'a> {
             // the guard/loop-bound model reads it like the literal it came from.
             Op::Addi { d, s, imm } => {
                 let value = reg_of(&self.regs, s).map(|v| v.wrapping_add(imm as u32));
+                set_reg_of(&mut self.regs, d, value);
+                self.pc += 1;
+                true
+            }
+            Op::Slli { d, s, shamt } => {
+                let value = reg_of(&self.regs, s).map(|v| v.wrapping_shl(shamt & 31));
+                set_reg_of(&mut self.regs, d, value);
+                self.pc += 1;
+                true
+            }
+            Op::Srli { d, s, shamt } => {
+                let value = reg_of(&self.regs, s).map(|v| v.wrapping_shr(shamt & 31));
+                set_reg_of(&mut self.regs, d, value);
+                self.pc += 1;
+                true
+            }
+            Op::Slti { d, s, imm } => {
+                let value = reg_of(&self.regs, s).map(|v| u32::from((v as i32) < imm));
+                set_reg_of(&mut self.regs, d, value);
+                self.pc += 1;
+                true
+            }
+            Op::Andi { d, s, imm } => {
+                let value = reg_of(&self.regs, s).map(|v| v & imm as u32);
                 set_reg_of(&mut self.regs, d, value);
                 self.pc += 1;
                 true

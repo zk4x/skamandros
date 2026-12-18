@@ -597,7 +597,14 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 Op::Zerosrc { .. } => {}
                 Op::Fence => {}
                 Op::RdCfg { .. } | Op::AddDmaReg { .. } | Op::UnpacrWord { .. } | Op::SetadcxWord { .. } => {}
-                Op::Increment { .. } | Op::Addi { .. } | Op::NiuReadsFlushed { .. } | Op::NiuWritesFlushed { .. } => {}
+                Op::Increment { .. }
+                | Op::Addi { .. }
+                | Op::Slli { .. }
+                | Op::Srli { .. }
+                | Op::Slti { .. }
+                | Op::Andi { .. }
+                | Op::NiuReadsFlushed { .. }
+                | Op::NiuWritesFlushed { .. } => {}
                 Op::Incrwc { .. } => {}
                 Op::Setdst { reg } => check_dst(name, at, reg)?,
                 Op::ZeroaccAll { .. } | Op::ZeroaccHalf { .. } | Op::ZeroaccSpecific { .. } => {}

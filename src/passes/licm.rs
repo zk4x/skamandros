@@ -242,6 +242,10 @@ fn transparent(op: &Op) -> bool {
             | Op::LoadCoord { .. }
             | Op::Lw { .. }
             | Op::Sw { .. }
+            | Op::Slli { .. }
+            | Op::Srli { .. }
+            | Op::Slti { .. }
+            | Op::Andi { .. }
             | Op::IArith { .. }
             | Op::Bne { .. }
             | Op::Increment { .. }
@@ -434,6 +438,10 @@ pub(crate) fn subst_reads(op: &Op, from: u8, to: u8) -> Option<Op> {
         Op::NiuReadsFlushed { received, issued } => Op::NiuReadsFlushed { received, issued: sub(issued) },
         Op::NiuWritesFlushed { acked, issued, outstanding } => Op::NiuWritesFlushed { acked, issued: sub(issued), outstanding },
         Op::Addi { d, s, imm } => Op::Addi { d, s: sub(s), imm },
+        Op::Slli { d, s, shamt } => Op::Slli { d, s: sub(s), shamt },
+        Op::Srli { d, s, shamt } => Op::Srli { d, s: sub(s), shamt },
+        Op::Slti { d, s, imm } => Op::Slti { d, s: sub(s), imm },
+        Op::Andi { d, s, imm } => Op::Andi { d, s: sub(s), imm },
         Op::CmdbufWrReg { buffer, register, value } => Op::CmdbufWrReg { buffer, register, value: sub(value) },
         Op::L1PollNonZero { base, reg, .. } => Op::L1PollNonZero { base: sub(base), reg },
         Op::L1PollBelow { base, reg, bound, .. } => Op::L1PollBelow { base: sub(base), reg, bound: sub(bound) },

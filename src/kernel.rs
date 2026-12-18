@@ -1115,6 +1115,10 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
         }
         Op::Increment { reg } => write!(f, "increment {}", rx(reg)),
         Op::Addi { d, s, imm } => write!(f, "addi {}, {}, {imm}", rx(d), rx(s)),
+        Op::Slli { d, s, shamt } => write!(f, "slli {}, {}, {shamt}", rx(d), rx(s)),
+        Op::Srli { d, s, shamt } => write!(f, "srli {}, {}, {shamt}", rx(d), rx(s)),
+        Op::Slti { d, s, imm } => write!(f, "slti {}, {}, {imm}", rx(d), rx(s)),
+        Op::Andi { d, s, imm } => write!(f, "andi {}, {}, {imm}", rx(d), rx(s)),
         Op::Bne { a, b, imm } => write!(f, "bne {}, {}, {imm}", rx(a), rx(b)),
         Op::VirtBne { a, b, target } => write!(f, "virtbne {}, {}, op {target}", rx(a), rx(b)),
         Op::VirtBgeu { a, b, target } => write!(f, "virtbgeu {}, {}, op {target}", rx(a), rx(b)),

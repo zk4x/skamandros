@@ -634,6 +634,14 @@ pub enum Op {
     /// to bias its NIU base onto another command buffer and back, which costs
     /// no register.
     Addi { d: u8, s: u8, imm: i32 },
+    /// `slli d, s, shamt`: shift `s` left by a 5-bit immediate.
+    Slli { d: u8, s: u8, shamt: u32 },
+    /// `srli d, s, shamt`: logical right shift by a 5-bit immediate.
+    Srli { d: u8, s: u8, shamt: u32 },
+    /// `slti d, s, imm`: signed compare `s < imm`, with a 12-bit immediate.
+    Slti { d: u8, s: u8, imm: i32 },
+    /// `andi d, s, imm`: bitwise AND with a sign-extended 12-bit immediate.
+    Andi { d: u8, s: u8, imm: i32 },
     /// `tt.rocc.cmdbuf_wr_reg`: write `value` into command-buffer `buffer`'s
     /// register `register` (`tt_rocc_accel_reg.h` indices, the low six bits of
     /// the RoCC `funct7`). A Quasar mover programs an overlay command buffer
