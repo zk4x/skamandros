@@ -336,9 +336,10 @@ fn forward_run(run: &mut Vec<(usize, Op)>) -> bool {
 
 /// Local copy propagation: a move whose destination is overwritten again in
 /// the same run can be deleted after its reads are renamed to the source.
-fn copy_prop_run(run: &mut Vec<(usize, Op)>) -> bool {
-    let mut write_pos: Vec<Vec<usize>> = vec![Vec::new(); 32];
-    let mut read_pos: Vec<Vec<usize>> = vec![Vec::new(); 32];
+fn copy_prop_run(run: &mut Vec<(usize, Op)>, write_pos: &mut [Vec<usize>; 32], read_pos: &mut [Vec<usize>; 32]) -> bool {
+    for pos in write_pos.iter_mut().chain(read_pos.iter_mut()) {
+        pos.clear();
+    }
     for (j, (_, op)) in run.iter().enumerate() {
         let mut w = full_writes_mask(op);
         while w != 0 {
@@ -463,12 +464,15 @@ fn optimize_run(run: &mut Vec<(usize, Op)>) {
     // a safety net against a bug, not a bound on real work; a program that
     // converges under the old 64 takes the identical path.
     let budget = run.len() + 64;
+    let mut write_pos: [Vec<usize>; 32] = std::array::from_fn(|_| Vec::new());
+    let mut read_pos: [Vec<usize>; 32] = std::array::from_fn(|_| Vec::new());
     for _ in 0..budget {
         let mut changed = false;
         if forward_run(run) {
             changed = true;
         }
-        if copy_prop_run(run) {
+        let has_move = run.iter().any(|(_, op)| move_source(op).is_some_and(|(dest, _)| dest != reg::ZERO && dest < 32));
+        if has_move && copy_prop_run(run, &mut write_pos, &mut read_pos) {
             changed = true;
         }
         if backward_dce_run(run) {

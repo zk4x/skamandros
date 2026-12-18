@@ -187,17 +187,13 @@ fn cb_accesses(m: &Kernel) -> Vec<(u16, Access)> {
     // (`addi x0, x0, 0`) through the back edge itself. A conditional's skip
     // `VirtJal` jumps forward, so it adds no depth. Each loop counts only for
     // the role owning its back edge, as the per-role markers did.
-    // `pos` maps each op id to its position directly, sized to the largest id
-    // seen; `OpId::NULL` (u32::MAX) is a slab sentinel, never allocated over.
-    let max_id = m.ops().map(|(id, _)| usize::from(id)).max().unwrap_or(0);
-    let mut pos: Vec<Option<usize>> = vec![None; max_id + 1];
-    for (i, (id, _)) in m.ops().enumerate() {
-        pos[usize::from(id)] = Some(i);
-    }
+    let mut pairs: Vec<(crate::kernel::OpId, usize)> = m.ops().enumerate().map(|(i, (id, _))| (id, i)).collect();
+    pairs.sort_unstable_by_key(|(id, _)| *id);
+    let pos: crate::slab::Slab<crate::kernel::OpId, usize> = pairs.into_iter().collect();
     let mut loops: Vec<(Core, usize, usize)> = Vec::new();
     for (i, &(core, op)) in entries.iter().enumerate() {
         if let Op::VirtJal { target, .. } = op {
-            if let Some(top_at) = pos.get(usize::from(*target)).copied().flatten() {
+            if let Some(&top_at) = pos.get(*target) {
                 if top_at < i && entries[top_at].0 == core && matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
                     loops.push((core, top_at, i));
                 }
@@ -430,13 +426,9 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     // has, so a one-trip body cannot produce a carryover that never happens;
     // a count in a register is walked three, because the program must be right
     // for every trip the hardware can take.
-    // `pos` maps each op id to its position directly, sized to the largest id
-    // seen; `OpId::NULL` (u32::MAX) is a slab sentinel, never allocated over.
-    let max_id = m.ops().map(|(id, _)| usize::from(id)).max().unwrap_or(0);
-    let mut pos: Vec<Option<usize>> = vec![None; max_id + 1];
-    for (i, (id, _)) in m.ops().enumerate() {
-        pos[usize::from(id)] = Some(i);
-    }
+    let mut pairs: Vec<(crate::kernel::OpId, usize)> = m.ops().enumerate().map(|(i, (id, _))| (id, i)).collect();
+    pairs.sort_unstable_by_key(|(id, _)| *id);
+    let pos: crate::slab::Slab<crate::kernel::OpId, usize> = pairs.into_iter().collect();
     // (top anchor index, trips to walk) a body starts at, and (back edge index,
     // top anchor index) a trip ends at.
     let mut opens: HashMap<usize, u32> = HashMap::new();
@@ -446,7 +438,7 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
             continue;
         }
         let Op::VirtJal { target, .. } = op else { continue };
-        let Some(top_at) = pos.get(usize::from(*target)).copied().flatten() else {
+        let Some(&top_at) = pos.get(*target) else {
             continue;
         };
         if top_at >= i || entries[top_at].0 != core || !matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {

@@ -412,11 +412,23 @@ fn fold_runs(ops: &mut Vec<ROp>, live: &Live, runs: &[(usize, usize)]) {
     let mut removes: Vec<usize> = Vec::new();
     let mut plans: Vec<(usize, usize, Op)> = Vec::new();
     let mut used_targets: HashSet<usize> = HashSet::new();
+    let mut touches_by_reg: [Vec<usize>; 32] = std::array::from_fn(|_| Vec::new());
     // Runs are processed in reverse so an earlier run's removals do not shift
     // the indices of a later one.
     for &(start, end) in runs.iter().rev() {
         plans.clear();
         used_targets.clear();
+        for touch in &mut touches_by_reg {
+            touch.clear();
+        }
+        for (j, ro) in ops.iter().enumerate().take(end).skip(start) {
+            let mut mask = ro.reads | ro.writes;
+            while mask != 0 {
+                let reg = mask.trailing_zeros() as usize;
+                touches_by_reg[reg].push(j);
+                mask &= mask - 1;
+            }
+        }
         for li in start..end {
             let (reg_val, value) = match ops[li].op {
                 Op::Li { reg, value } => (reg, value),
@@ -425,25 +437,23 @@ fn fold_runs(ops: &mut Vec<ROp>, live: &Live, runs: &[(usize, usize)]) {
             if reg_val == 0 {
                 continue;
             }
-            for (j, ro) in ops.iter().enumerate().take(end).skip(li + 1) {
-                let rm = ro.reads;
-                let wm = ro.writes;
-                if (rm & rbit(reg_val)) != 0 {
-                    if used_targets.contains(&j) {
-                        break;
-                    }
-                    if let Some((dst, new_op)) = fold_add_sub(&ro.op, reg_val, value) {
-                        let dead = dst == reg_val || live.by_id.get(&ro.id).is_some_and(|(_, out)| (out & rbit(reg_val)) == 0);
-                        let sensitive = live.sens_out.get(&ro.id).is_some_and(|m| (*m & rbit(dst)) != 0);
-                        if dead && !sensitive {
-                            plans.push((li, j, new_op));
-                            used_targets.insert(j);
-                        }
-                    }
-                    break;
+            let touches = &touches_by_reg[usize::from(reg_val)];
+            let next = touches.partition_point(|&j| j <= li);
+            let Some(&j) = touches.get(next) else {
+                continue;
+            };
+            let ro = &ops[j];
+            if (ro.reads & rbit(reg_val)) != 0 {
+                if used_targets.contains(&j) {
+                    continue;
                 }
-                if (wm & rbit(reg_val)) != 0 {
-                    break;
+                if let Some((dst, new_op)) = fold_add_sub(&ro.op, reg_val, value) {
+                    let dead = dst == reg_val || live.by_id.get(&ro.id).is_some_and(|(_, out)| (out & rbit(reg_val)) == 0);
+                    let sensitive = live.sens_out.get(&ro.id).is_some_and(|m| (*m & rbit(dst)) != 0);
+                    if dead && !sensitive {
+                        plans.push((li, j, new_op));
+                        used_targets.insert(j);
+                    }
                 }
             }
         }
@@ -503,18 +513,35 @@ fn hidden_loop_pair_mask(core: Core, max_loops: usize) -> u32 {
 }
 
 fn fold_addi_runs(ops: &mut Vec<ROp>, live: &Live, core: Core, max_loops: usize, runs: &[(usize, usize)]) {
+    let mut plans: Vec<(usize, usize, Vec<Op>)> = Vec::new();
     for &(start, end) in runs.iter().rev() {
-        fold_addi_run_slice(ops, start, end, live, core, max_loops);
+        collect_addi_plans(ops, start, end, live, core, max_loops, &mut plans);
+    }
+    let mut keep = vec![true; ops.len()];
+    let mut removed = false;
+    for (at, len, new_ops) in plans {
+        let new_len = new_ops.len();
+        for (j, op) in new_ops.into_iter().enumerate() {
+            ops[at + j].op = op;
+        }
+        if len > new_len {
+            removed = true;
+            for j in new_len..len {
+                keep[at + j] = false;
+            }
+        }
+    }
+    if removed {
+        let mut i = 0usize;
+        ops.retain(|_| {
+            let k = keep[i];
+            i += 1;
+            k
+        });
     }
 }
 
-fn fold_addi_run_slice(ops: &mut Vec<ROp>, start: usize, end: usize, live: &Live, core: Core, max_loops: usize) {
-    struct Plan {
-        at: usize,
-        len: usize,
-        ops: Vec<Op>,
-    }
-    let mut plans: Vec<Plan> = Vec::new();
+fn collect_addi_plans(ops: &[ROp], start: usize, end: usize, live: &Live, core: Core, max_loops: usize, plans: &mut Vec<(usize, usize, Vec<Op>)>) {
     let mut p = start;
     while p < end {
         let (r, imm) = match ops[p].op {
@@ -546,9 +573,9 @@ fn fold_addi_run_slice(ops: &mut Vec<ROp>, start: usize, end: usize, live: &Live
         if k >= 2 && !overflow {
             let last_id = ops[q - 1].id;
             if total == 0 {
-                plans.push(Plan { at: p, len: k, ops: Vec::new() });
+                plans.push((p, k, Vec::new()));
             } else if (-2048..=2047).contains(&total) {
-                plans.push(Plan { at: p, len: k, ops: vec![Op::Addi { d: r, s: r, imm: total }] });
+                plans.push((p, k, vec![Op::Addi { d: r, s: r, imm: total }]));
             } else if k >= 4 && matches!(core, Core::Reader | Core::Writer) && total != i32::MIN {
                 let mag = total.unsigned_abs();
                 if mag <= i32::MAX as u32 {
@@ -565,21 +592,12 @@ fn fold_addi_run_slice(ops: &mut Vec<ROp>, start: usize, end: usize, live: &Live
                     };
                     if let Some(tmp) = tmp {
                         let opk = if total > 0 { IOp::Add } else { IOp::Sub };
-                        plans.push(Plan { at: p, len: k, ops: vec![Op::Li { reg: tmp, value: mag }, Op::IArith { op: opk, d: r, a: r, b: tmp }] });
+                        plans.push((p, k, vec![Op::Li { reg: tmp, value: mag }, Op::IArith { op: opk, d: r, a: r, b: tmp }]));
                     }
                 }
             }
         }
         p = q;
-    }
-    for plan in plans.into_iter().rev() {
-        let new_len = plan.ops.len();
-        for (j, op) in plan.ops.into_iter().enumerate() {
-            ops[plan.at + j].op = op;
-        }
-        if plan.len > new_len {
-            ops.drain(plan.at + new_len..plan.at + plan.len);
-        }
     }
 }
 
@@ -617,12 +635,12 @@ impl Kernel {
     pub fn strength_reduce(&mut self) {
         self.strength_reduce_pow2();
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
-        let original = self.snapshot();
-        let mut present: Vec<Option<Op>> = vec![None; original.len()];
+        let semset: Vec<bool> = self.ops().map(|(_, op)| matches!(op, Op::Semset { .. })).collect();
+        let mut present: Vec<Option<Op>> = vec![None; ids.len()];
         let mut changed = false;
         for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
-            let mut ops: Vec<ROp> = original
-                .iter()
+            let mut ops: Vec<ROp> = self
+                .positional()
                 .enumerate()
                 .filter(|(_, (c, op))| *c == core && !matches!(op, Op::Semset { .. }))
                 .map(|(pos, (_, op))| ROp { pos, id: ids[pos], op: op.clone(), reads: reads_mask(op), writes: writes_mask(op) })
@@ -646,8 +664,8 @@ impl Kernel {
         if !changed {
             return;
         }
-        for (at, (_, op)) in original.into_iter().enumerate() {
-            if matches!(op, Op::Semset { .. }) {
+        for (at, &is_semset) in semset.iter().enumerate() {
+            if is_semset {
                 continue;
             }
             if let Some(new_op) = present[at].take() {

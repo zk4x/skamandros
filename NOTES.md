@@ -15318,3 +15318,17 @@ sweeps and fpu broadcast zero-fill sweeps.
   a `Vec<Option<usize>>` sized by the largest observed id instead of a `HashMap`;
   absent or sentinel targets remain bounds-safe misses.
 - fmt/clippy clean; full BH-sim e2e 145 passed / 0 failed / 49 ignored in 12.05s.
+
+### Slab id lookup and further pass optimization (2026-12-18)
+
+- `debug::cb_accesses` / `unpack_trips` use `Slab<OpId, usize>` built from
+  id-sorted `(OpId, position)` pairs instead of `Vec<Option<usize>>`; lookups use
+  `Slab::get`. (Verify is debug-only; this keeps the direct id-keyed form.)
+- `strength_reduce`: `fold_runs` pre-indexes each run's register touches and uses
+  `partition_point` for the first touch after each `Li` (replaces the quadratic
+  forward scan); `fold_addi_runs` defers all plan drains into one keep-mask
+  retain per core; dropped the full `snapshot()` clone in favor of cloning each
+  core's ops directly and using a Semset mask for writeback.
+- `peephole`: `copy_prop_run` reuses per-register scratch vectors across
+  `optimize_run` iterations and skips the call when no deletable move exists.
+- fmt/clippy clean; full BH-sim e2e 145 passed / 0 failed / 49 ignored in 13.95s.
