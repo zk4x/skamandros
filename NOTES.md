@@ -15594,3 +15594,10 @@ exclusion and Li+Sw cfg protection fire; both are necessary for reg_sync/
 deadlock loop windows and `unpack_context` context rewriting. Replay protects
 only tensor-op blocks. Safe invariants (`%k2x2` IR:44, `%ap` IR:45) fit the
 2-4 free S registers; 1-trip `%ci` offsets have zero hoist benefit.
+
+bf8 instrumentation audit (2026-12-18): card `SKAM_TRACE` reports phase deltas
+(roles = SETUP→RELEASED, join = JOINED→WORKERS) and role spans src 0..3, but
+`SKAM_TIMELINE` emitter was removed in `e2a0d63be` while AGENTS/runtime comments
+remain stale; writer role src=4 is collected but never printed
+(`runtime.rs:203` loops `0..4`); join report arrivals are untraced. The traced
+sim `TTSIM_PERF` remains the only internal stall ledger.
