@@ -15311,3 +15311,10 @@ sweeps and fpu broadcast zero-fill sweeps.
 - `machine_peephole` replacement uses `Vec` position/target/writeback arrays
   instead of `HashMap`/`BTreeSet`; absent branch targets stay bounds-safe.
 - Focused fused e2e 1.17s; full BH-sim e2e 145/0/49 in 13.65s.
+
+### Debug verify positional id lookup (2026-12-18)
+
+- `debug::verify`'s `cb_accesses` and `unpack_trips` map op ids to positions with
+  a `Vec<Option<usize>>` sized by the largest observed id instead of a `HashMap`;
+  absent or sentinel targets remain bounds-safe misses.
+- fmt/clippy clean; full BH-sim e2e 145 passed / 0 failed / 49 ignored in 12.05s.
