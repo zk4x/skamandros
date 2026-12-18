@@ -592,16 +592,18 @@ impl Kernel {
         // `addi x0,x0,0` and would otherwise look removable). Raw forward
         // branches are tracked by position and recomputed below, so their
         // targets may still be rewritten or dropped as dead code.
-        let mut targeted: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-        let mut pos_of: std::collections::HashMap<crate::kernel::OpId, usize> = std::collections::HashMap::new();
+        let mut targeted: Vec<bool> = vec![false; ids.len()];
+        let max_id = ids.iter().map(|id| usize::from(*id)).max().unwrap_or(0);
+        let mut pos_of: Vec<usize> = vec![usize::MAX; max_id + 1];
         for (at, id) in ids.iter().enumerate() {
-            pos_of.insert(*id, at);
+            pos_of[usize::from(*id)] = at;
         }
         for (_, op) in original.iter() {
             match op {
                 Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } | Op::VirtJal { target, .. } => {
-                    if let Some(at) = pos_of.get(target) {
-                        targeted.insert(*at);
+                    let at = pos_of.get(usize::from(*target)).copied().unwrap_or(usize::MAX);
+                    if at != usize::MAX {
+                        targeted[at] = true;
                     }
                 }
                 _ => {}
@@ -612,7 +614,7 @@ impl Kernel {
         let mut optimized: Vec<(usize, Op)> = Vec::with_capacity(reader.len());
         let mut run: Vec<(usize, Op)> = Vec::new();
         for (pos, op) in reader {
-            if is_barrier(op) || targeted.contains(&pos) {
+            if is_barrier(op) || targeted[pos] {
                 if !run.is_empty() {
                     optimize_run(&mut run);
                     optimized.append(&mut run);
@@ -673,18 +675,21 @@ impl Kernel {
             }
         }
 
-        let mut by_pos: std::collections::HashMap<usize, Op> = optimized.into_iter().collect();
+        let mut by_pos: Vec<Option<Op>> = vec![None; ids.len()];
+        for (pos, op) in optimized {
+            by_pos[pos] = Some(op);
+        }
         for (at, (core, op)) in original.into_iter().enumerate() {
             if !(core == Core::Reader && !matches!(op, Op::Semset { .. })) {
                 continue;
             }
-            if let Some(new_op) = by_pos.remove(&at) {
+            if let Some(new_op) = by_pos[at].take() {
                 *self.at_mut(ids[at]) = new_op;
             } else {
                 self.unlink_op(ids[at]);
             }
         }
-        if let Some((pos, _)) = by_pos.into_iter().next() {
+        if let Some(pos) = by_pos.iter().position(|op| op.is_some()) {
             return Err(crate::status::internal_bug(format_args!("machine_peephole: replaced op {pos} has no original slot")));
         }
         Ok(())

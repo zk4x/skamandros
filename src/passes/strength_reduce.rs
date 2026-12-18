@@ -618,7 +618,7 @@ impl Kernel {
         self.strength_reduce_pow2();
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
         let original = self.snapshot();
-        let mut present: HashMap<usize, Op> = HashMap::new();
+        let mut present: Vec<Option<Op>> = vec![None; original.len()];
         let mut changed = false;
         for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
             let mut ops: Vec<ROp> = original
@@ -639,7 +639,7 @@ impl Kernel {
             let max_loops = max_open_loops(&ops);
             fold_addi_runs(&mut ops, &live, core, max_loops, &runs);
             for ro in ops {
-                present.insert(ro.pos, ro.op);
+                present[ro.pos] = Some(ro.op);
             }
             changed = true;
         }
@@ -650,7 +650,7 @@ impl Kernel {
             if matches!(op, Op::Semset { .. }) {
                 continue;
             }
-            if let Some(new_op) = present.remove(&at) {
+            if let Some(new_op) = present[at].take() {
                 *self.at_mut(ids[at]) = new_op;
             } else {
                 self.unlink_op(ids[at]);
