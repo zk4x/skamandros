@@ -15339,3 +15339,12 @@ sweeps and fpu broadcast zero-fill sweeps.
   once to mark symbolic targets, clones only Reader ops for optimization, and
   keeps Reader `(position, OpId)` candidates for writeback.
 - fmt/clippy clean; focused fused e2e 1.35s; full BH-sim e2e 145/0/49 in 14.32s.
+
+### strength_reduce positional liveness and shared successors (2026-12-18)
+
+- `Live` stores per-position `Vec<(live_in, live_out)>` and `sens_out` instead
+  of `HashMap<OpId, _>`; fold queries index the op's local position.
+- One `by_id` map and one successor vector are built per phase and shared by
+  liveness, blocks, and max-loop analysis instead of rebuilding maps and
+  rescanning raw branches three times.
+- fmt/clippy clean; focused fused e2e 1.26s; full BH-sim e2e 145/0/49 in 13.82s.

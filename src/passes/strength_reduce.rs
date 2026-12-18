@@ -142,8 +142,8 @@ enum ModelOp {
 }
 
 struct Live {
-    by_id: HashMap<crate::kernel::OpId, (u32, u32)>,
-    sens_out: HashMap<crate::kernel::OpId, u32>,
+    by_pos: Vec<(u32, u32)>,
+    sens_out: Vec<u32>,
 }
 
 fn model_op(op: &Op) -> ModelOp {
@@ -234,12 +234,8 @@ fn control_succ(ops: &[ROp], i: usize, by_id: &HashMap<crate::kernel::OpId, usiz
     }
 }
 
-fn liveness(ops: &[ROp]) -> Live {
+fn liveness(ops: &[ROp], succs: &[Option<(Option<usize>, bool)>]) -> Live {
     let n = ops.len();
-    let mut by_id: HashMap<crate::kernel::OpId, usize> = HashMap::new();
-    for (i, ro) in ops.iter().enumerate() {
-        by_id.insert(ro.id, i);
-    }
     let cells: Vec<Cell> = ops
         .iter()
         .enumerate()
@@ -252,7 +248,7 @@ fn liveness(ops: &[ROp]) -> Live {
                     nsucc += 1;
                 }
             };
-            match control_succ(ops, i, &by_id) {
+            match succs[i] {
                 Some((target, fallthrough)) => {
                     if let Some(t) = target {
                         add(t);
@@ -332,13 +328,19 @@ fn liveness(ops: &[ROp]) -> Live {
         }
         sens_out_cell[c] = out;
     }
-    let mut by_id_out = HashMap::new();
-    let mut sens_out = HashMap::new();
-    for (id, c) in by_id {
-        by_id_out.insert(id, (live_in[c], live_out[c]));
-        sens_out.insert(id, sens_out_cell[c]);
+    let mut by_pos = Vec::with_capacity(n);
+    for c in 0..n {
+        by_pos.push((live_in[c], live_out[c]));
     }
-    Live { by_id: by_id_out, sens_out }
+    Live { by_pos, sens_out: sens_out_cell }
+}
+
+fn by_id_map(ops: &[ROp]) -> HashMap<crate::kernel::OpId, usize> {
+    ops.iter().enumerate().map(|(i, ro)| (ro.id, i)).collect()
+}
+
+fn successors(ops: &[ROp], by_id: &HashMap<crate::kernel::OpId, usize>) -> Vec<Option<(Option<usize>, bool)>> {
+    (0..ops.len()).map(|i| control_succ(ops, i, by_id)).collect()
 }
 
 fn fold_add_sub(op: &Op, reg_val: u8, value: u32) -> Option<(u8, Op)> {
@@ -376,12 +378,11 @@ fn fold_add_sub(op: &Op, reg_val: u8, value: u32) -> Option<(u8, Op)> {
 
 /// The maximal straight-line runs: no control op inside, and no branch lands
 /// on an op between the run's first and last element.
-fn blocks(ops: &[ROp]) -> Vec<(usize, usize)> {
+fn blocks(ops: &[ROp], succs: &[Option<(Option<usize>, bool)>]) -> Vec<(usize, usize)> {
     let n = ops.len();
-    let by_id: HashMap<crate::kernel::OpId, usize> = ops.iter().enumerate().map(|(i, ro)| (ro.id, i)).collect();
     let mut target = vec![false; n];
-    for i in 0..n {
-        if let Some((Some(t), _)) = control_succ(ops, i, &by_id) {
+    for &succ in succs {
+        if let Some((Some(t), _)) = succ {
             if t < n {
                 target[t] = true;
             }
@@ -448,8 +449,8 @@ fn fold_runs(ops: &mut Vec<ROp>, live: &Live, runs: &[(usize, usize)]) {
                     continue;
                 }
                 if let Some((dst, new_op)) = fold_add_sub(&ro.op, reg_val, value) {
-                    let dead = dst == reg_val || live.by_id.get(&ro.id).is_some_and(|(_, out)| (out & rbit(reg_val)) == 0);
-                    let sensitive = live.sens_out.get(&ro.id).is_some_and(|m| (*m & rbit(dst)) != 0);
+                    let dead = dst == reg_val || (live.by_pos[j].1 & rbit(reg_val)) == 0;
+                    let sensitive = (live.sens_out[j] & rbit(dst)) != 0;
                     if dead && !sensitive {
                         plans.push((li, j, new_op));
                         used_targets.insert(j);
@@ -476,11 +477,10 @@ fn fold_runs(ops: &mut Vec<ROp>, live: &Live, runs: &[(usize, usize)]) {
     });
 }
 
-fn max_open_loops(ops: &[ROp]) -> usize {
-    let by_id: HashMap<crate::kernel::OpId, usize> = ops.iter().enumerate().map(|(i, ro)| (ro.id, i)).collect();
+fn max_open_loops(ops: &[ROp], succs: &[Option<(Option<usize>, bool)>]) -> usize {
     let mut loops: Vec<(usize, usize)> = Vec::new();
-    for i in 0..ops.len() {
-        if let Some((Some(t), _)) = control_succ(ops, i, &by_id) {
+    for (i, &succ) in succs.iter().enumerate() {
+        if let Some((Some(t), _)) = succ {
             if t <= i {
                 loops.push((t, i));
             }
@@ -571,7 +571,6 @@ fn collect_addi_plans(ops: &[ROp], start: usize, end: usize, live: &Live, core: 
         }
         let k = q - p;
         if k >= 2 && !overflow {
-            let last_id = ops[q - 1].id;
             if total == 0 {
                 plans.push((p, k, Vec::new()));
             } else if (-2048..=2047).contains(&total) {
@@ -583,8 +582,8 @@ fn collect_addi_plans(ops: &[ROp], start: usize, end: usize, live: &Live, core: 
                     for rr in [reg::ZERO, reg::A0, reg::A6, reg::T3, reg::T5, reg::SP, 1, 3, 4] {
                         reserved |= rbit(rr);
                     }
-                    let line = live.by_id.get(&last_id).copied().map_or(u32::MAX, |(_, out)| out);
-                    let sensitive = live.sens_out.get(&last_id).copied().unwrap_or(0);
+                    let line = live.by_pos[q - 1].1;
+                    let sensitive = live.sens_out[q - 1];
                     let tmp = if (sensitive & rbit(r)) == 0 {
                         (0..32u8).find(|t| *t != r && (reserved & rbit(*t)) == 0 && (line & rbit(*t)) == 0)
                     } else {
@@ -649,12 +648,16 @@ impl Kernel {
                 continue;
             }
             remove_dead_branches(&mut ops);
-            let live = liveness(&ops);
-            let runs = blocks(&ops);
+            let by_id = by_id_map(&ops);
+            let succs = successors(&ops, &by_id);
+            let live = liveness(&ops, &succs);
+            let runs = blocks(&ops, &succs);
             fold_runs(&mut ops, &live, &runs);
-            let live = liveness(&ops);
-            let runs = blocks(&ops);
-            let max_loops = max_open_loops(&ops);
+            let by_id = by_id_map(&ops);
+            let succs = successors(&ops, &by_id);
+            let live = liveness(&ops, &succs);
+            let runs = blocks(&ops, &succs);
+            let max_loops = max_open_loops(&ops, &succs);
             fold_addi_runs(&mut ops, &live, core, max_loops, &runs);
             for ro in ops {
                 present[ro.pos] = Some(ro.op);
