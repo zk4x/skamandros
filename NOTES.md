@@ -15279,3 +15279,19 @@ sweeps and fpu broadcast zero-fill sweeps.
   insertion order, instead of `Vec<Vec<usize>>`.
 - `MachineListing` Display borrows nodes instead of cloning them per printed op.
 - fmt/clippy clean; full BH-sim e2e 145 passed / 0 failed / 49 ignored in 13.89s.
+
+### reg_sync / deadlock / alloc allocation cleanup (2026-12-18)
+
+- `reg_sync`: `exec_profile` computes per-position trip products with a sorted
+  span-boundary sweep instead of scanning every span for every position;
+  lookup-only `OpId` maps are `HashMap`; the unread `touched_log` is removed.
+- `deadlock`: `drive` checks `pc >= ops.len()` without cloning the current op;
+  `Pace::new` and `check_niu_barriers` borrow kernel ops via `ops_with_kind`
+  instead of cloning role streams; `stream_budget`/`Role::targets` use
+  `HashMap`; per-step touched-register scratch is a stack array fed by
+  `each_hidden_write` instead of a `Vec`.
+- `alloc`: `loop_spans` borrows ops and uses a `HashMap` index; debug
+  `order.clone()` is gated; virtual-section merge pre-indexes segments by
+  register; per-op `touches`, `rename`, and `ranges` buffers are reused.
+- Nibble-block compile test: `reg_sync` 326ms -> 241ms; `check_deadlock`
+  268ms -> 245ms; compile 1.84s -> 1.74s. Full BH-sim e2e 145/0/49 in 14.38s.

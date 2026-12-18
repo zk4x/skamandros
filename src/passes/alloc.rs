@@ -678,10 +678,13 @@ fn split_at_pressure(body: &[Vec<(u16, bool, bool)>], before: &[bool], after: &[
 
 /// One register's live range over the machine order: the first op that writes
 /// it and the last op that touches it.
-fn ranges<Id: Copy + Ord + std::hash::Hash>(m: &Kernel, mut touched: impl FnMut(&Op) -> Vec<(Id, bool)>) -> BTreeMap<Id, (usize, usize)> {
+fn ranges<Id: Copy + Ord + std::hash::Hash>(m: &Kernel, mut touched: impl FnMut(&Op, &mut Vec<(Id, bool)>)) -> BTreeMap<Id, (usize, usize)> {
     let mut live: BTreeMap<Id, (usize, usize)> = BTreeMap::new();
+    let mut buf: Vec<(Id, bool)> = Vec::new();
     for (at, (_, op)) in m.iter().enumerate() {
-        for (id, _write) in touched(op) {
+        buf.clear();
+        touched(op, &mut buf);
+        for &(id, _write) in &buf {
             live.entry(id).and_modify(|(_, last)| *last = at).or_insert((at, at));
         }
     }
@@ -689,24 +692,24 @@ fn ranges<Id: Copy + Ord + std::hash::Hash>(m: &Kernel, mut touched: impl FnMut(
 }
 
 /// The `DstId` registers an op touches: the register and whether it writes.
-fn dst_touches(op: &Op) -> Vec<(DstId, bool)> {
+fn dst_touches(op: &Op, out: &mut Vec<(DstId, bool)>) {
     match *op {
-        Op::Sfpload { reg, .. } => vec![(reg, false)],
-        Op::Sfpstore { reg, .. } => vec![(reg, true)],
-        Op::Setdst { reg } => vec![(reg, true)],
+        Op::Sfpload { reg, .. } => out.push((reg, false)),
+        Op::Sfpstore { reg, .. } => out.push((reg, true)),
+        Op::Setdst { reg } => out.push((reg, true)),
         // The Matrix Unit's base for the `MOP` that follows: it writes the
         // tile, so it counts as a write of the register it names. Without this
         // the MOP's accumulator had no name on the math side at all and its
         // live range ended at the fill.
-        Op::SetDstTarget { reg } => vec![(reg, true)],
+        Op::SetDstTarget { reg } => out.push((reg, true)),
         // A half-bank clear names the region's first slot so the rename moves
         // with the block; the clear itself is a write of the whole half.
-        Op::ZeroaccHalf { reg } | Op::ZeroaccSpecific { reg, .. } => vec![(reg, true)],
-        Op::Mvmul { reg, .. } => vec![(reg, true)],
-        Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => vec![(reg, true)],
-        Op::Movd2b { reg, .. } => vec![(reg, false)],
-        Op::SetPackOffset { reg, .. } => vec![(reg, false)],
-        _ => Vec::new(),
+        Op::ZeroaccHalf { reg } | Op::ZeroaccSpecific { reg, .. } => out.push((reg, true)),
+        Op::Mvmul { reg, .. } => out.push((reg, true)),
+        Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => out.push((reg, true)),
+        Op::Movd2b { reg, .. } => out.push((reg, false)),
+        Op::SetPackOffset { reg, .. } => out.push((reg, false)),
+        _ => {}
     }
 }
 
@@ -717,20 +720,20 @@ fn loop_spans(m: &Kernel) -> Result<Vec<(usize, usize)>, ttStatus> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for role in [Core::Unpack, Core::Math, Core::Pack] {
         let kind = crate::kernel::OpKind::from(role);
-        let stream: Vec<(usize, OpId, Op)> = m
+        let stream: Vec<(usize, OpId, &Op)> = m
             .ops_with_kind()
             .enumerate()
             .filter(|(_, (_, k, op))| *k == kind && !matches!(op, Op::Semset { .. }))
-            .map(|(at, (id, _, op))| (at, id, op.clone()))
+            .map(|(at, (id, _, op))| (at, id, op))
             .collect();
-        let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+        let mut index_of: std::collections::HashMap<OpId, usize> = std::collections::HashMap::new();
         for (i, (_, id, _)) in stream.iter().enumerate() {
             index_of.insert(*id, i);
         }
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         for (i, (_, _, op)) in stream.iter().enumerate() {
-            if let Op::VirtJal { target, .. } = *op {
-                if i >= 3 && matches!(&stream[i - 3].2, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }) {
+            if let Op::VirtJal { target, .. } = **op {
+                if i >= 3 && matches!(stream[i - 3].2, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }) {
                     continue;
                 }
                 if let Some(&top) = index_of.get(&target) {
@@ -868,7 +871,8 @@ fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
     // accumulator keeps to itself when the budget allows.
     let mut ends: Vec<Option<usize>> = vec![None; slots];
     let mut slot_shape: Vec<Option<[u32; 2]>> = vec![None; slots];
-    let all = order.clone();
+    let debug_events = crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS);
+    let all = if debug_events { order.clone() } else { Vec::new() };
     let role_at = |at: usize| m.core_of(ids[at]);
     let shape_of = |id: DstId| m.dsts.get(id).map(|info| info.shape);
     for (segment, seg) in order {
@@ -905,7 +909,7 @@ fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
             })
             .map(|(slot, _)| slot);
         let Some(slot) = free else {
-            if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_EVENTS) {
+            if debug_events {
                 eprintln!("alloc: dst {id:?} {first}..{last} has no slot; live = {all:?}");
             }
             eprintln!("libskamandros: dst {id:?} {first}..{last} has no free slot");
@@ -919,12 +923,13 @@ fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
     // Rewriting needs the segment a *read* sees, which is the segment its most
     // recent write opened: `refs` records exactly that.
     let infos_src: BTreeMap<DstId, Dst> = m.dsts.iter().map(|(id, info)| (id, *info)).collect();
+    let mut rename: Vec<(DstId, DstId)> = Vec::new();
     for (at, slot_refs) in refs.iter().enumerate() {
         let op = m.at_mut(ids[at]);
-        let mut rename: BTreeMap<DstId, DstId> = BTreeMap::new();
+        rename.clear();
         for r in slot_refs {
             let to = slot_of.get(&r.segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a `DstId` has no segment"))?;
-            rename.insert(r.reg, to);
+            rename.push((r.reg, to));
         }
         rewrite_dsts(op, &rename);
     }
@@ -961,18 +966,22 @@ fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
         fresh.push(info);
     }
     m.dsts = fresh;
+    let mut segments_of: BTreeMap<DstId, Vec<usize>> = BTreeMap::new();
+    for (segment, seg) in &segments {
+        segments_of.entry(seg.reg).or_default().push(*segment);
+    }
     let mut physical: Vec<Vec<DstId>> = Vec::new();
     for group in &virtual_sections {
         let mut found = vec![false; group.len()];
         let mut spans: Vec<(usize, usize, DstId)> = Vec::new();
         for (r, reg) in group.iter().enumerate() {
-            for (segment, seg) in &segments {
-                if seg.reg != *reg {
-                    continue;
-                }
+            if let Some(segments_for_reg) = segments_of.get(reg) {
                 found[r] = true;
-                let slot = slot_of.get(segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a section names an unallocated `DstId`"))?;
-                spans.push((seg.first, seg.last, slot));
+                for segment in segments_for_reg {
+                    let seg = &segments[segment];
+                    let slot = slot_of.get(segment).copied().ok_or_else(|| crate::status::internal_bug("alloc: a section names an unallocated `DstId`"))?;
+                    spans.push((seg.first, seg.last, slot));
+                }
             }
         }
         if found.iter().any(|seen| !seen) {
@@ -1043,6 +1052,7 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
         current.insert(reg, segment);
         segment
     };
+    let mut touches: Vec<(DstId, bool)> = Vec::new();
     for (at, (_, op)) in m.iter().enumerate() {
         if recorded[at] {
             // A recorded replay body executes only when a `MOP` plays it; its
@@ -1072,16 +1082,17 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
         // `dst1`): the tile's left half stayed exact and its right faces came
         // back as another stage's value (`NOTES.md` (29o-44)).
         let in_place = matches!(op, Op::Mvmul { .. } | Op::Gapool { .. } | Op::Gmpool { .. } | Op::Movb2d { .. } | Op::Mova2d { .. });
-        let touches: Vec<(DstId, bool)> = match *op {
-            Op::ZeroaccSpecific { reg, .. } => vec![(reg, true)],
+        touches.clear();
+        match *op {
+            Op::ZeroaccSpecific { reg, .. } => touches.push((reg, true)),
             Op::ZeroaccHalf { reg } => {
                 // The clear owns the whole section of its named slot, not only
                 // the first register the op names.
                 let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0);
                 if section != 0 {
-                    m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)).collect()
+                    touches.extend(m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)));
                 } else {
-                    vec![(reg, true)]
+                    touches.push((reg, true));
                 }
             }
             Op::ZeroaccAll { reg } => {
@@ -1092,15 +1103,15 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
                 // program: a second accumulator's slots occupied from op 0).
                 let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0);
                 if section != 0 {
-                    m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)).collect()
+                    touches.extend(m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)));
                 } else {
-                    vec![(reg, true)]
+                    touches.push((reg, true));
                 }
             }
-            _ => dst_touches(op),
-        };
+            _ => dst_touches(op, &mut touches),
+        }
         let mut at_refs = Vec::new();
-        for (reg, write) in touches {
+        for &(reg, write) in &touches {
             let had_segment = current.contains_key(&reg);
             if !write && !had_segment && crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
                 eprintln!(
@@ -1140,7 +1151,7 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
 
 /// Assign the physical lane registers, rewriting every op that names one.
 fn alloc_lregs(m: &mut Kernel) -> Result<(), ttStatus> {
-    let live = ranges(m, |op| op.lreg_params().into_iter().map(|(lreg, use_)| (lreg, use_.writes())).collect());
+    let live = ranges(m, |op, out| out.extend(op.lreg_params().into_iter().map(|(lreg, use_)| (lreg, use_.writes()))));
     let slots = usize::from(crate::passes::alloc::LREGS);
     // Lane registers 8 upwards are the hardware's own constants (`LREG_ZERO`
     // is 9, `LREG_ONE` 10), not allocation slots: an op that names one keeps
@@ -1185,9 +1196,9 @@ fn alloc_lregs(m: &mut Kernel) -> Result<(), ttStatus> {
 }
 
 /// Rewrite every `DstId` an op names.
-fn rewrite_dsts(op: &mut Op, rename: &BTreeMap<DstId, DstId>) {
+fn rewrite_dsts(op: &mut Op, rename: &[(DstId, DstId)]) {
     let map = |reg: &mut DstId| {
-        if let Some(to) = rename.get(reg) {
+        if let Some((_, to)) = rename.iter().rev().find(|(from, _)| from == reg) {
             *reg = *to;
         }
     };

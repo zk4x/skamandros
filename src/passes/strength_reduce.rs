@@ -60,7 +60,7 @@ fn each_reg_read(op: &Op, mut f: impl FnMut(u8)) {
     }
 }
 
-fn each_hidden_write(op: &Op, mut f: impl FnMut(u8)) {
+pub(crate) fn each_hidden_write(op: &Op, mut f: impl FnMut(u8)) {
     match op {
         Op::CbWait { .. } | Op::CbPop { .. } | Op::CbReserve { .. } | Op::CbPush { .. } => {
             f(reg::T0);
@@ -94,10 +94,6 @@ fn each_hidden_write(op: &Op, mut f: impl FnMut(u8)) {
         }
         _ => {}
     }
-}
-
-pub(crate) fn hidden_gpr_writes(op: &Op, out: &mut Vec<u8>) {
-    each_hidden_write(op, |r| out.push(r));
 }
 
 pub(crate) fn reads_mask(op: &Op) -> u32 {

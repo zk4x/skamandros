@@ -20,7 +20,7 @@
 //!
 //! `SKAM_DEBUG=4` prints the state a stall reached (see [`crate::debug`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::kernel::{Core, Kernel, Op, OpId};
 use crate::status::ttStatus;
@@ -43,7 +43,7 @@ struct Role {
     core: Core,
     ops: Vec<Op>,
     /// Stable `OpId` of each op's branch target to its role-stream position.
-    targets: BTreeMap<OpId, usize>,
+    targets: HashMap<OpId, usize>,
     pc: usize,
     /// Trips the model gives a runtime-bound loop with an unknown compare,
     /// see [`symbolic_trips`].
@@ -79,7 +79,7 @@ const ARG_SCALE: u32 = 4;
 /// `li index,0; li limit,count`; a runtime bound (a scalar-computed limit)
 /// counts one trip, matching the model's old runtime-bound budget.
 fn stream_budget(stream: &[(OpId, Op)]) -> u64 {
-    let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+    let mut index_of: HashMap<OpId, usize> = HashMap::new();
     for (i, (id, _)) in stream.iter().enumerate() {
         index_of.insert(*id, i);
     }
@@ -130,7 +130,7 @@ impl Role {
     fn new(m: &Kernel, core: Core, reg_trips: u32) -> Self {
         let tagged: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
         let budget = stream_budget(&tagged);
-        let mut targets = BTreeMap::new();
+        let mut targets = HashMap::new();
         for (i, (id, _)) in tagged.iter().enumerate() {
             targets.insert(*id, i);
         }
@@ -239,16 +239,22 @@ impl Role {
         // below compute it: a `Lw` or a CB macro's scratch sits between a
         // literal and a branch, and keeping the old value made a spin on that
         // register never exit.
-        let mut touched: Vec<u8> = Vec::new();
+        let mut touched = [0u8; 8];
+        let mut ntouched = 0usize;
         let modeled =
             matches!(op, Op::Li { .. } | Op::Addi { .. } | Op::LoadArg { .. } | Op::IArith { .. } | Op::Lui { .. } | Op::Jal { .. } | Op::VirtJal { .. });
         if let Some(reg) = super::strength_reduce::reg_write(&op) {
             if !modeled {
-                touched.push(reg);
+                touched[ntouched] = reg;
+                ntouched += 1;
             }
         }
-        super::strength_reduce::hidden_gpr_writes(&op, &mut touched);
-        for reg in touched {
+        super::strength_reduce::each_hidden_write(&op, |r| {
+            touched[ntouched] = r;
+            ntouched += 1;
+        });
+        debug_assert!(ntouched <= touched.len(), "deadlock: more hidden register writes than expected");
+        for &reg in &touched[..ntouched] {
             self.set_reg(reg, None);
         }
         match op {
@@ -511,12 +517,16 @@ impl Pace {
         for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
             let mut waiting: BTreeMap<u16, u32> = BTreeMap::new();
             let mut pushed: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
-            for op in m.stream(core) {
+            let want: crate::kernel::OpKind = core.into();
+            for (_, kind, op) in m.ops_with_kind() {
+                if kind != want || matches!(op, Op::Semset { .. }) {
+                    continue;
+                }
                 match op {
                     Op::CbWait { cb, n } | Op::CbPop { cb, n } => {
                         if !pushed.contains(&cb.0) {
                             let e = waiting.entry(cb.0).or_insert(0);
-                            *e = (*e).max(n);
+                            *e = (*e).max(*n);
                         }
                     }
                     Op::CbPush { cb, .. } => {
@@ -802,7 +812,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive {
             if role.done {
                 continue;
             }
-            if role.current().is_none() {
+            if role.pc >= role.ops.len() {
                 role.done = true;
                 continue;
             }
@@ -903,32 +913,36 @@ fn check_niu_barriers(m: &Kernel) -> Result<(), ttStatus> {
                 // target the NIU will never acknowledge: the spin cannot finish.
                 let mut pending = false;
                 let mut last_li: BTreeMap<u8, u32> = BTreeMap::new();
-                for op in m.stream(core) {
+                let want: crate::kernel::OpKind = core.into();
+                for (_, kind, op) in m.ops_with_kind() {
+                    if kind != want || matches!(op, Op::Semset { .. }) {
+                        continue;
+                    }
                     match op {
-                        Op::Increment { reg: r } if r == reg::S5 => pending = true,
+                        Op::Increment { reg: r } if *r == reg::S5 => pending = true,
                         Op::Li { reg: r, value } => {
-                            last_li.insert(r, value);
+                            last_li.insert(*r, *value);
                         }
                         // The peephole pass materialises a 12-bit literal as the
                         // one-word hardware `addi x, x0, imm`; it is the same
                         // constant for this control-word check.
-                        Op::Addi { d: r, s, imm } if s == crate::riscv::reg::ZERO => {
-                            last_li.insert(r, imm as u32);
+                        Op::Addi { d: r, s, imm } if *s == crate::riscv::reg::ZERO => {
+                            last_li.insert(*r, *imm as u32);
                         }
-                        Op::Sw { value, at, .. } if at == initiator::CMD_CTRL as i32 => {
-                            if last_li.get(&value) == Some(&1) {
+                        Op::Sw { value, at, .. } if *at == initiator::CMD_CTRL as i32 => {
+                            if last_li.get(value) == Some(&1) {
                                 pending = false;
                             }
                         }
                         Op::NiuReadsFlushed { issued: r, .. } => {
-                            if core != Core::Reader || r != reg::S5 || pending {
+                            if core != Core::Reader || *r != reg::S5 || pending {
                                 eprintln!(
                                     "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
                                 );
                                 return Err(ttStatus::TT_ERROR_CB_DEADLOCK);
                             }
                         }
-                        Op::NiuWritesFlushed { issued: r, .. } if (core != Core::Writer || r != reg::S5 || pending) => {
+                        Op::NiuWritesFlushed { issued: r, .. } if (core != Core::Writer || *r != reg::S5 || pending) => {
                             eprintln!(
                                 "skamandros: NIU barrier deadlock: {core:?}: {op:?} counts an issue the NIU was never asked for, so its target never moves"
                             );

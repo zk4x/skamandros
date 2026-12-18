@@ -12,7 +12,7 @@
 //! row-address modifier execute. The semaphores between the three roles are
 //! derived here too ([`reg_sync`]), from the accesses themselves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::kernel::{Core, DstId, Kernel, Op, OpId};
 use crate::status::ttStatus;
@@ -175,7 +175,7 @@ fn exec_profile(ops: &[(Core, Op)], ids: &[OpId]) -> Result<BTreeMap<Core, Vec<u
     for role in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
         let stream: Vec<(usize, OpId, &Op)> =
             ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
-        let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+        let mut index_of: HashMap<OpId, usize> = HashMap::new();
         for (i, (_, id, _)) in stream.iter().enumerate() {
             index_of.insert(*id, i);
         }
@@ -223,15 +223,40 @@ fn exec_profile(ops: &[(Core, Op)], ids: &[OpId]) -> Result<BTreeMap<Core, Vec<u
             };
             spans.push((stream[start_local].0, stream[end_local].0, count));
         }
-        let mut at = Vec::with_capacity(ops.len() + 1);
-        for p in 0..=ops.len() {
-            let mut n = 1u128;
-            for &(start, end, count) in &spans {
-                if start < p && p <= end {
-                    n = n.saturating_mul(count);
-                }
+        // Each span is active for `start < p <= end`, i.e. the half-open
+        // position range `start+1 ..= end`. Sweep the sorted boundaries once:
+        // the product is constant between events, and recomputing it only on
+        // an event keeps the walk linear in the role stream plus the loop
+        // count instead of stream length times loop count.
+        let mut events: Vec<(usize, bool, u128)> = Vec::new();
+        for &(start, end, count) in &spans {
+            if start < end {
+                events.push((start + 1, true, count));
+                events.push((end + 1, false, count));
             }
-            at.push(n);
+        }
+        events.sort_unstable_by_key(|(pos, add, _)| (*pos, !*add));
+        let mut active: Vec<u128> = Vec::new();
+        let mut at = Vec::with_capacity(ops.len() + 1);
+        let mut next_event = 0usize;
+        let mut product = 1u128;
+        for p in 0..=ops.len() {
+            let mut changed = false;
+            while next_event < events.len() && events[next_event].0 == p {
+                let (_, add, count) = events[next_event];
+                if add {
+                    active.push(count);
+                } else {
+                    let slot = active.iter().position(|&n| n == count).expect("reg_sync: span removal without active span");
+                    active.swap_remove(slot);
+                }
+                next_event += 1;
+                changed = true;
+            }
+            if changed {
+                product = active.iter().fold(1u128, |n, &count| n.saturating_mul(count));
+            }
+            at.push(product);
         }
         profile.insert(role, at);
     }
@@ -388,7 +413,6 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
     let mut touches: Vec<Vec<Access>> = vec![Vec::new(); sections.len()];
     let mut stalls: Vec<(usize, Op)> = Vec::new();
     let mut last_math_unit: Vec<Option<(usize, MathUnit)>> = vec![None; sections.len()];
-    let mut touched_log: Vec<(usize, DstId, bool, usize, Option<MathUnit>)> = Vec::new();
     let mut next_math_wait_matrix: Vec<Option<usize>> = vec![None; ops.len() + 1];
     let mut next_wait = None;
     for at in (0..ops.len()).rev() {
@@ -491,7 +515,6 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
         }
         for (reg, write, at, unit) in touched {
             let section = *section_of.get(&reg).ok_or_else(|| crate::status::internal_bug(format_args!("reg_sync: `DstId` {reg:?} is in no section")))?;
-            touched_log.push((section, reg, write, at, unit));
             touches[section].push(Access { at, role: *role, write, unit });
             if let Some(unit) = unit
                 && *role == Core::Math
@@ -586,7 +609,7 @@ impl LoopNest {
         for role in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
             let stream: Vec<(usize, OpId, &Op)> =
                 ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
-            let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+            let mut index_of: HashMap<OpId, usize> = HashMap::new();
             for (i, (_, id, _)) in stream.iter().enumerate() {
                 index_of.insert(*id, i);
             }
@@ -1033,7 +1056,7 @@ impl Kernel {
         for role in [Core::Unpack, Core::Math, Core::Pack] {
             let stream: Vec<(usize, OpId, &Op)> =
                 ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
-            let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+            let mut index_of: HashMap<OpId, usize> = HashMap::new();
             for (i, (_, id, _)) in stream.iter().enumerate() {
                 index_of.insert(*id, i);
             }
