@@ -3,6 +3,7 @@
 
 //! FPU/Src-page staging: operand pages, broadcasts, and unpack/pack row bodies.
 
+use super::loops::{emit_close_counted_loop, emit_open_counted_loop};
 use super::scalar::*;
 /// The CB an `Src`-read operand takes, and whether it had to be staged: a
 /// `load` already has a page, while a computed value is packed into the
@@ -451,21 +452,16 @@ pub(super) fn fpu_broadcast(
             // zeroed first and the phases accumulate onto nothing.
             if matches!(op, BOp::Mul) {
                 m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
-                for row in (0..DST_ROWS).step_by(2) {
-                    m.push(
-                        Core::Math,
-                        Op::sfpstore(
-                            LRegId(0),
-                            out,
-                            row,
-                            if m.dst_is_16_bit {
-                                crate::dtype::DType::Bf16
-                            } else {
-                                crate::dtype::DType::F32
-                            },
-                        ),
-                    );
-                }
+                let fill_rows = SFP_TILE_ROWS;
+                let fill_dtype = if m.dst_is_16_bit {
+                    crate::dtype::DType::Bf16
+                } else {
+                    crate::dtype::DType::F32
+                };
+                for_rows(&mut *m, loops.len(), &fill_rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                    m.push(Core::Math, Op::sfpstore(LRegId(0), out, row, fill_dtype));
+                    Ok(())
+                })?;
             }
             // `SrcA`: one face per turn, inside the same face loop as `SrcB`, which
             // is tt-metal blackhole's row-broadcast MOP: its inner-loop body is
@@ -699,21 +695,16 @@ pub(super) fn fpu_broadcast(
             // zeroed first and the phases accumulate onto nothing.
             if matches!(op, BOp::Mul) {
                 m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
-                for row in (0..DST_ROWS).step_by(2) {
-                    m.push(
-                        Core::Math,
-                        Op::sfpstore(
-                            LRegId(0),
-                            out,
-                            row,
-                            if m.dst_is_16_bit {
-                                crate::dtype::DType::Bf16
-                            } else {
-                                crate::dtype::DType::F32
-                            },
-                        ),
-                    );
-                }
+                let fill_rows = SFP_TILE_ROWS;
+                let fill_dtype = if m.dst_is_16_bit {
+                    crate::dtype::DType::Bf16
+                } else {
+                    crate::dtype::DType::F32
+                };
+                for_rows(&mut *m, loops.len(), &fill_rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                    m.push(Core::Math, Op::sfpstore(LRegId(0), out, row, fill_dtype));
+                    Ok(())
+                })?;
             }
             for face in 0..4u32 {
                 m.push(Core::Unpack, Op::setadczw(true, false, Some(face), None, None, None));
@@ -839,14 +830,19 @@ pub(super) fn stage(
 /// 16-element rows, so a tile is its 64 rows two at a time. A row lives in the
 /// first row pair only — 32 elements in rows 0 and 1. A column has no lane layout
 /// yet: its 32 elements sit in one lane column, which the lane bodies do not walk.
-pub(super) fn sfp_rows(shape: RegShape, at: OpId) -> Result<Vec<u32>, ttStatus> {
+pub(super) const SFP_TILE_ROWS: [u32; 32] = [
+    0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62,
+];
+const SFP_ROW_ROWS: [u32; 2] = [0, 2];
+
+pub(super) fn sfp_rows(shape: RegShape, at: OpId) -> Result<&'static [u32], ttStatus> {
     Ok(match shape {
-        RegShape::Tile => (0..DST_ROWS).step_by(2).collect(),
+        RegShape::Tile => &SFP_TILE_ROWS,
         // One `SFPLOAD` covers four `DstId` rows × eight columns (even or
         // odd), so a row body's 32 elements need both halves: the even
         // columns at `row` and the odd columns at `row + 2`. A tile walks
         // all sixteen row pairs this way; a row walks its one pair.
-        RegShape::Row => vec![0, 2],
+        RegShape::Row => &SFP_ROW_ROWS,
         RegShape::Column => {
             let _ = at;
             eprintln!(
@@ -860,8 +856,6 @@ pub(super) fn sfp_rows(shape: RegShape, at: OpId) -> Result<Vec<u32>, ttStatus> 
             eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a scalar has no DstId row", ttStatus::TT_ERROR_SCALAR_NO_ROWS);
             return Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS);
         }
-        // A lane body walks one tile; a block is a repeat of tile bodies, which
-        // its own caller emits, and a run has no lane walk yet.
         RegShape::RowRun { .. } | RegShape::Block { .. } => {
             let _ = at;
             eprintln!(
@@ -891,6 +885,49 @@ pub(super) fn rows_of(shape: RegShape, at: OpId) -> Result<u32, ttStatus> {
         // A block's pages are tiles: one page per call.
         RegShape::Block { .. } => Ok(DST_ROWS),
     }
+}
+
+/// Emit a row body either unrolled (short walks) or as one concrete counted
+/// loop over the 32 `DstId` row pairs, stepping the row counter by two per
+/// trip. The body always addresses row 0; the hardware's `INCRWC` walks it.
+pub(super) fn for_rows<F>(m: &mut Kernel, depth: usize, rows: &[u32], mut body: F) -> Result<(), ttStatus>
+where
+    F: FnMut(&mut Kernel, u32) -> Result<(), ttStatus>,
+{
+    if rows.len() != 32 || rows[0] != 0 {
+        for &row in rows {
+            body(m, row)?;
+        }
+        return Ok(());
+    }
+    let (index, limit) = *COMPUTE_PAIRS.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+    let zero = reg::ZERO;
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
+    m.push(Core::Math, Op::li(index, 0));
+    m.push(Core::Math, Op::li(limit, 32));
+    let bne = m.push_id(Core::Math, Op::virt_bne(limit, zero, OpId::NULL));
+    let skip = m.push_id(Core::Math, Op::virt_jal(zero, OpId::NULL));
+    let top = m.push_id(Core::Math, Op::addi(zero, zero, 0));
+    body(m, 0)?;
+    m.push(Core::Math, Op::incrwc(0, 0, 2));
+    m.push(Core::Math, Op::addi(index, index, 1));
+    let bgeu = m.push_id(Core::Math, Op::virt_bgeu(index, limit, OpId::NULL));
+    let back = m.push_id(Core::Math, Op::virt_jal(zero, OpId::NULL));
+    let end = m.push_id(Core::Math, Op::addi(zero, zero, 0));
+    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
+    if let Op::VirtBne { target, .. } = m.at_mut(bne) {
+        *target = top;
+    }
+    if let Op::VirtJal { target, .. } = m.at_mut(skip) {
+        *target = end;
+    }
+    if let Op::VirtBgeu { target, .. } = m.at_mut(bgeu) {
+        *target = end;
+    }
+    if let Op::VirtJal { target, .. } = m.at_mut(back) {
+        *target = top;
+    }
+    Ok(())
 }
 
 /// The `DstId` register a value lives in. A bitcast has no home of its own, so
@@ -1858,6 +1895,7 @@ pub(super) fn matmul_block_mop(
     a_k: u32,
     page_bytes_a: u32,
     page_bytes_b: u32,
+    loop_depth: usize,
 ) -> Result<(), ttStatus> {
     // The address counters and the unpack format are the block's *init*, not
     // its per-call work: `_llk_unpack_AB_matmul_init_` writes `SETADCZW` and
@@ -1924,8 +1962,11 @@ pub(super) fn matmul_block_mop(
         // address-mode increment, which a previous launch's `ADDR_MOD` writes
         // have already set.
         m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
+        let (index, limit) = *COMPUTE_PAIRS.get(loop_depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+        let mut opened = Vec::new();
         for role in [Core::Unpack, Core::Math, Core::Pack] {
-            m.push(role, Op::Loop { count: a_k });
+            let (top, end) = emit_open_counted_loop(m, role, a_k, index, limit);
+            opened.push((role, top, end));
         }
         for (row, reg_a) in row_regs.iter().enumerate() {
             let row = u32::try_from(row).map_err(|_| ttStatus::TT_INTERNAL_BUG)?;
@@ -1947,8 +1988,8 @@ pub(super) fn matmul_block_mop(
         }
         m.push(Core::Unpack, Op::li(reg_step, (n_tiles * page_bytes_b) / 16));
         m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_b, reg_b, reg_step));
-        for role in [Core::Unpack, Core::Math, Core::Pack] {
-            m.push(role, Op::EndLoop);
+        for (role, top, end) in opened {
+            emit_close_counted_loop(m, role, top, end, index, limit);
         }
     } else {
         // More rows than unpack scratch registers: the laid-out form.
@@ -2068,13 +2109,21 @@ pub(super) fn matmul_finish(m: &mut Kernel, cb_a: CbId, stage_a: bool, cb_b: CbI
     m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
 }
 
-pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
-    let target = k.target;
-    let a = analyze(k, data_base, target)?;
+pub(super) fn lower_one(
+    k: &Kernel,
+    m: &mut Kernel,
+    a: &Analysis,
+    at: OpId,
+    op: &Op,
+    loops: &[OpId],
+    acc_mask: &mut BTreeMap<OpId, PackMask>,
+    matmul_prelude: &mut Vec<(Core, Op)>,
+) -> Result<(), ttStatus> {
     let plan = &a.plan;
     let param = &a.param;
     let alloc = &a.alloc;
     let wide = a.wide;
+    let target = k.target;
     let storage = |dtype: crate::dtype::DType| {
         if dtype == crate::dtype::DType::Tf32 {
             crate::dtype::DType::F32
@@ -2086,736 +2135,546 @@ pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
             dtype
         }
     };
-    let entries = virtual_ops(k);
-    let mut m = a.emit_kernel();
-
-    let mut loops: Vec<OpId> = Vec::new();
-    let mut acc_mask = a.acc_mask.clone();
-    let mut matmul_prelude: Vec<(Core, Op)> = Vec::new();
-    for (at, op) in entries.iter() {
-        let at = *at;
-        let value = at;
-        match *op {
-            Op::VirtLoop { .. } => {
-                loops.push(value);
-            }
-            Op::VirtEndLoop => {
-                loops.pop();
-            }
-            _ => {}
+    let m = &mut *m;
+    let value = at;
+    let reduce_dim = match *op {
+        Op::Sum { acc, .. } | Op::Max { acc, .. } => {
+            let Some(dim) = crate::dtype::ReduceDim::of(k.shape(acc)) else {
+                return Err(crate::status::internal_bug("lower: a reduce accumulator has no fold"));
+            };
+            Some(dim)
         }
-        let reduce_dim = match *op {
-            Op::Sum { acc, .. } | Op::Max { acc, .. } => {
-                let Some(dim) = crate::dtype::ReduceDim::of(k.shape(acc)) else {
-                    return Err(crate::status::internal_bug("lower: a reduce accumulator has no fold"));
-                };
-                Some(dim)
-            }
-            _ => None,
-        };
-        let start = m.len();
-        'arm: {
-            match *op {
-                Op::Transpose { src } => {
-                    let shape = k.shape(src);
-                    if shape != RegShape::Tile {
-                        let _ = (at, shape);
-                        eprintln!("libskamandros: {}: transpose {src} has shape {shape:?}, but only a tile transposes", ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
-                        return Err(ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
-                    }
-                    let dtype = k.dtype(src);
-                    let out = dst_reg(alloc, owner(k, value))?;
-                    // The page the tile comes from: a `load`'s own, or the
-                    // compiler's staged copy of a computed value.
-                    let mut scratch = Pool::new(&SCRATCH);
-                    let (cb, staged, page, page_extra) = fpu_page(&mut m, k, plan, param, &loops, src, at, ttStatus::TT_ERROR_TRANSPOSE_OPERAND, &mut scratch)?;
-                    if staged {
-                        stage(&mut m, k, alloc, &acc_mask, src, cb)?;
-                        m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
-                    }
-                    // tt-metal's `transpose_tile` has two paths. A 32-bit `DstId`
-                    // unpacks the page face-transposed into `DstId` and runs
-                    // `transpose_dest_32b<false>` on the math thread; a 16-bit
-                    // source (`bf16` here, which skamandros's unpacker cannot
-                    // convert to a 32-bit `DstId`) does the whole transpose on the
-                    // unpacker with `transpose_of_faces` and
-                    // `within_face_16x16_transpose`, then datacopies the result.
-                    if dtype == crate::dtype::DType::F32 {
-                        // tt-metal's 32-bit arm, `transpose_tile`
-                        // (`hw/inc/api/compute/transpose.h:129-134`):
-                        // `llk_unpack_A<..., UnpackToDestEn>(transpose_of_faces=true,
-                        // within_face_16x16_transpose=false)`
-                        // (`llk_unpack_A.h:118,132-140`) unpacks the four faces
-                        // into `DstId` in the transposed face order, the dummy
-                        // `SrcB`/`SrcA` publications unblock the math, and
-                        // `llk_math_transpose_dest<false, true>` runs
-                        // `transpose_dest_32b<false>` in place.
-                        //
-                        // The face walk is the bf16 arm's: the source face is in
-                        // the unpack *base* (`SETADCZW`'s `Z0Val` loses its low bit
-                        // on this card), the destination face is `Z1Val`, and the
-                        // `ch1` face step is the unpacker's own
-                        // `UNP0_ADDR_CTRL_ZW_REG_1_Zstride` (`llk_unpack_common.h`
-                        // programs it to a face, which is why `UnpackConfig` here
-                        // carries it to the `DstId` bank).
-                        match m.target {
-                            Target::Quasar => {
-                                // Quasar's 32-bit arm (`hw/inc/api/compute/transpose.h:76-87`):
-                                // the unpacker writes the four faces straight into `DstId`
-                                // (`transpose_of_faces=false`, `within_face_16x16_transpose=false`;
-                                // `UNPACR_DEST` has no transpose), and the math thread's
-                                // `_llk_math_transpose_dest_init_<true, true>` transposes the whole
-                                // tile, faces included.
-                                m.push(Core::Unpack, Op::Setdst { reg: out });
-                                m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, false, 0));
-                                push_unpack_base(&mut m, cb, 0, page, page_extra)?;
-                                m.push(Core::Unpack, Op::unpacr(0, TILE_ELEMENTS, false, 0));
-                            }
-                            Target::Blackhole => {
-                                let face_bytes = dtype.bytes() * 256;
-                                m.push(Core::Unpack, Op::Setdst { reg: out });
-                                for (src_face, dst_face) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)] {
-                                    m.push(Core::Unpack, Op::setadczw(true, false, Some(0), Some(dst_face), None, None));
-                                    m.push(Core::Unpack, Op::setadcx(0, 0, 256));
-                                    m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, true, face_bytes));
-                                    push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
-                                    m.push(Core::Unpack, Op::unpacr(0, 256, false, 0));
-                                }
-                            }
-                        }
-                        // `_llk_unpack_set_srcb_dummy_valid_`
-                        // (`llk_unpack_common.h:339`): both banks are published
-                        // valid (zerosrc), because `transpose_dst` reads `SrcB`
-                        // and `SrcA` and no unpack filled either.
-                        // `_llk_unpack_set_srcb_dummy_valid_`
-                        // (`llk_unpack_common.h:339`): both banks are published
-                        // valid (zerosrc) on Blackhole, because `transpose_dst`
-                        // reads `SrcB` and `SrcA` and no unpack filled either.
-                        // Quasar's `_llk_unpack_set_srcb_dummy_valid_` publishes
-                        // only `SrcB` (UNP_B), the bank `MOVD2B` writes; the
-                        // math there never reads `SrcA`.
-                        m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 1 });
-                        if m.target == Target::Blackhole {
-                            m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 0 });
-                        }
-                        transpose_dst(&mut m, out)?;
-                    } else if dtype == crate::dtype::DType::Bf16 {
-                        // A bf16 page cannot enter a 32-bit `DstId` through the
-                        // unpacker; the load arm's `SrcA` widening is the way in.
-                        // `transpose_of_faces` + `within_face_16x16_transpose`:
-                        // source faces 0,2,1,3 land in SrcA faces 0..3.
-                        //
-                        // The source face is in the unpack *base*, not in channel
-                        // 0's `Z`: on this card `SETADCZW`'s `Z0Val` loses its low
-                        // bit (a probe of the four faces read 0,2,0,2 for `Z0` =
-                        // 0,2,1,3), while `Z1Val` lands and the page offset does.
-                        // So each face is unpacked from its own base, and channel
-                        // 0's `Z` is pinned to 0 so an auto-increment cannot add a
-                        // face on top of it.
-                        let face_bytes = dtype.bytes() * 256;
-                        for (i, (src_face, dst_face)) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)].into_iter().enumerate() {
-                            m.push(Core::Unpack, Op::setadczw(true, false, Some(0), Some(dst_face), None, None));
-                            m.push(Core::Unpack, Op::unpack_config(0, true, dtype, true, true, face_bytes));
-                            push_unpack_base(&mut m, cb, 0, page + src_face * face_bytes, page_extra)?;
-                            m.push(Core::Unpack, Op::unpacr(0, 256, i == 3, 0));
-                        }
-                        m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
-                        // The band loop is tt-metal's datacopy MOP:
-                        // `eltwise_unary_configure_addrmod` programs `ADDR_MOD_2`
-                        // with `srca incr 8` / `dest incr 8` for `A2D`, and the MOP
-                        // runs `MOVA2D(..., 0, ADDR_MOD_2, MOV_8_ROWS, 0)`, feeding
-                        // the band index through the counters. It has to be slot 2:
-                        // slot 0 is left as it is because `SFPSTORE` (and the other
-                        // `SFPU` ops) carry `AddrMod=0`, so an increment parked there
-                        // walks a *later* op's `DstId` address -- the accumulator fill
-                        // after this transpose lands on the wrong rows, and the
-                        // `matmul` that accumulates into them reads what the fill
-                        // never wrote.
-                        m.push(
-                            Core::Math,
-                            thread_word(&[
-                                (thread::ADDR_MOD_AB_SEC2_SrcAIncr, 8),
-                                (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 0),
-                                (thread::ADDR_MOD_AB_SEC2_SrcAClear, 0),
-                                (thread::ADDR_MOD_AB_SEC2_SrcBClear, 0),
-                            ])?,
-                        );
-                        m.push(
-                            Core::Math,
-                            thread_word(&[
-                                (thread::ADDR_MOD_DST_SEC2_DestIncr, 8),
-                                (thread::ADDR_MOD_DST_SEC2_DestCR, 0),
-                                (thread::ADDR_MOD_DST_SEC2_FidelityClear, 0),
-                            ])?,
-                        );
-                        for _ in 0..(DST_ROWS / 8) {
-                            m.push(Core::Math, Op::mova2d(false, 0, 2, true, out, 0));
-                        }
-                        m.push(Core::Math, Op::setrwc(0, 0, 0, true, false, false));
-                    } else {
-                        // A tile of another dtype has no transpose lowering yet;
-                        // it stays loud rather than taking a path that reads the
-                        // bits as one of the two formats above.
-                        let _ = (at, dtype);
-                        eprintln!(
-                            "libskamandros: {}: transpose {src} of {dtype:?} has no path; only f32 (TransposeDest) and bf16 (TransposeSrcB) are written",
-                            ttStatus::TT_TODO_TRANSPOSE
-                        );
-                        return Err(ttStatus::TT_TODO_TRANSPOSE);
-                    }
-                    if staged {
-                        m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
-                    }
+        _ => None,
+    };
+    'arm: {
+        match *op {
+            Op::Transpose { src } => {
+                let shape = k.shape(src);
+                if shape != RegShape::Tile {
+                    let _ = (at, shape);
+                    eprintln!("libskamandros: {}: transpose {src} has shape {shape:?}, but only a tile transposes", ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
+                    return Err(ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
                 }
-                Op::Matmul { .. } | Op::Sum { .. } if matches!(*op, Op::Matmul { .. }) || reduce_dim == Some(crate::dtype::ReduceDim::Row) => {
-                    let (acc, a, b, b_transpose) = match *op {
-                        Op::Matmul { acc, a, b, b_transpose } => (acc, a, b, b_transpose),
-                        Op::Sum { acc, x, s } => (acc, x, s, false),
-                        _ => {
-                            return Err(crate::status::internal_bug("lower: the matmul/sum-row arm matched another op"));
+                let dtype = k.dtype(src);
+                let out = dst_reg(alloc, owner(k, value))?;
+                // The page the tile comes from: a `load`'s own, or the
+                // compiler's staged copy of a computed value.
+                let mut scratch = Pool::new(&SCRATCH);
+                let (cb, staged, page, page_extra) = fpu_page(m, k, plan, param, loops, src, at, ttStatus::TT_ERROR_TRANSPOSE_OPERAND, &mut scratch)?;
+                if staged {
+                    stage(m, k, alloc, acc_mask, src, cb)?;
+                    m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
+                }
+                // tt-metal's `transpose_tile` has two paths. A 32-bit `DstId`
+                // unpacks the page face-transposed into `DstId` and runs
+                // `transpose_dest_32b<false>` on the math thread; a 16-bit
+                // source (`bf16` here, which skamandros's unpacker cannot
+                // convert to a 32-bit `DstId`) does the whole transpose on the
+                // unpacker with `transpose_of_faces` and
+                // `within_face_16x16_transpose`, then datacopies the result.
+                if dtype == crate::dtype::DType::F32 {
+                    // tt-metal's 32-bit arm, `transpose_tile`
+                    // (`hw/inc/api/compute/transpose.h:129-134`):
+                    // `llk_unpack_A<..., UnpackToDestEn>(transpose_of_faces=true,
+                    // within_face_16x16_transpose=false)`
+                    // (`llk_unpack_A.h:118,132-140`) unpacks the four faces
+                    // into `DstId` in the transposed face order, the dummy
+                    // `SrcB`/`SrcA` publications unblock the math, and
+                    // `llk_math_transpose_dest<false, true>` runs
+                    // `transpose_dest_32b<false>` in place.
+                    //
+                    // The face walk is the bf16 arm's: the source face is in
+                    // the unpack *base* (`SETADCZW`'s `Z0Val` loses its low bit
+                    // on this card), the destination face is `Z1Val`, and the
+                    // `ch1` face step is the unpacker's own
+                    // `UNP0_ADDR_CTRL_ZW_REG_1_Zstride` (`llk_unpack_common.h`
+                    // programs it to a face, which is why `UnpackConfig` here
+                    // carries it to the `DstId` bank).
+                    match m.target {
+                        Target::Quasar => {
+                            // Quasar's 32-bit arm (`hw/inc/api/compute/transpose.h:76-87`):
+                            // the unpacker writes the four faces straight into `DstId`
+                            // (`transpose_of_faces=false`, `within_face_16x16_transpose=false`;
+                            // `UNPACR_DEST` has no transpose), and the math thread's
+                            // `_llk_math_transpose_dest_init_<true, true>` transposes the whole
+                            // tile, faces included.
+                            m.push(Core::Unpack, Op::Setdst { reg: out });
+                            m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, false, 0));
+                            push_unpack_base(m, cb, 0, page, page_extra)?;
+                            m.push(Core::Unpack, Op::unpacr(0, TILE_ELEMENTS, false, 0));
                         }
-                    };
-                    if !k.is_acc(acc) {
-                        let _ = at;
-                        eprintln!("libskamandros: {}: matmul accumulator {acc} is {:?}, not an acc", ttStatus::TT_ERROR_MATMUL_ACC, k.kind_name(acc));
-                        return Err(ttStatus::TT_ERROR_MATMUL_ACC);
-                    }
-                    let dt_a = k.dtype(a);
-                    let dt_b = k.dtype(b);
-                    let dtype = k.dtype(acc);
-                    // Each operand is a `Src` register format; the two may differ
-                    // (a bf8 weight times a bf16 activation). The accumulator may
-                    // be wider than either, never narrower; `tf32` needs the
-                    // 32-bit bank because only there does the unpacker produce it.
-                    if !dt_a.is_float()
-                        || !dt_b.is_float()
-                        || ((dt_a == crate::dtype::DType::Tf32 || dt_b == crate::dtype::DType::Tf32) && dtype == crate::dtype::DType::Bf16)
-                    {
-                        let _ = (at, dt_a, dt_b, dtype);
-                        eprintln!(
-                            "libskamandros: {}: matmul {a}:{dt_a:?} x {b}:{dt_b:?} into {acc}:{dtype:?}: operands must be floats and a tf32 operand needs a 32-bit accumulator",
-                            ttStatus::TT_ERROR_MATMUL_DTYPE
-                        );
-                        return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
-                    }
-                    // The accumulator is the `DstId` width; a `bf16` accumulator in a
-                    // module whose bank is 32-bit would accumulate in FP32 instead.
-                    if dtype == crate::dtype::DType::Bf16 && wide {
-                        let _ = at;
-                        eprintln!(
-                            "libskamandros: {}: matmul accumulator {acc} is bf16 in a module whose DstId bank is 32-bit",
-                            ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE
-                        );
-                        return Err(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
-                    }
-                    // Both operands' run-time page indices are live together, so
-                    // they come from one pool and land in distinct registers.
-                    let mut scratch = Pool::new(&SCRATCH);
-                    let (cb_a, stage_a, page_a, extra_a) = fpu_page(&mut m, k, plan, param, &loops, a, at, ttStatus::TT_ERROR_MATMUL_OPERAND, &mut scratch)?;
-                    let (cb_b, stage_b, page_b, extra_b) = fpu_page(&mut m, k, plan, param, &loops, b, at, ttStatus::TT_ERROR_MATMUL_OPERAND, &mut scratch)?;
-                    // A computed operand has no page: the compiler packs it into its
-                    // own and the Matrix Unit reads that.
-                    if stage_a {
-                        stage(&mut m, k, alloc, &acc_mask, a, cb_a)?;
-                    }
-                    if stage_b {
-                        stage(&mut m, k, alloc, &acc_mask, b, cb_b)?;
-                    }
-                    // The accumulator's block: a tile is the `1 x 1` case, so
-                    // this per-tile sequence is emitted once per tile of the block.
-                    // The operands are blocks too -- `a` is `m x k`, `b` is `k x n`
-                    // -- and their shapes are the pairing. tt-metal's compute kernel
-                    // runs the same nest over its subblock (`bmm_large_block_zm.cpp`
-                    // `for i in out_subblock_h: for j in out_subblock_w: for kt in
-                    // in0_block_w: matmul_tiles(...)`).
-                    let acc_regs = dst_regs(alloc, acc)?;
-                    let (m_tiles, n_tiles) = k.shape(acc).tiles();
-                    let (a_m, a_k) = k.shape(a).tiles();
-                    let (b_k, b_n) = k.shape(b).tiles();
-                    if a_m != m_tiles || b_n != n_tiles || a_k != b_k {
-                        let _ = (a_m, a_k, b_k, b_n);
-                        eprintln!(
-                            "libskamandros: {}: matmul {a} {a_m}x{a_k} by {b} {b_k}x{b_n} does not tile the accumulator {acc} {m_tiles}x{n_tiles}",
-                            ttStatus::TT_ERROR_MATMUL_OPERAND
-                        );
-                        return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
-                    }
-                    // `matmulT` is one 32x32 page the unpacker reads transposed.
-                    // A block's tile grid would have to be transposed too (its
-                    // K-face and N-face tiles swapped), which neither the unpacker
-                    // nor this walk does; the pass that forms `matmulT` fuses a
-                    // tile `transpose`, so a hand-written block form is refused
-                    // rather than lowered as a per-tile transpose.
-                    if b_transpose && (b_k > 1 || b_n > 1) {
-                        let _ = (b_k, b_n);
-                        eprintln!("libskamandros: {}: matmulT {b} is a {b_k}x{b_n} block; only a single-tile transpose is written", ttStatus::TT_TODO_MATMUL);
-                        return Err(ttStatus::TT_TODO_MATMUL);
-                    }
-                    // A computed block operand would have to be staged once per
-                    // tile; the staging path packs one page.
-                    if (stage_a && (a_m > 1 || a_k > 1)) || (stage_b && (b_k > 1 || b_n > 1)) {
-                        let _ = (stage_a, stage_b);
-                        eprintln!(
-                            "libskamandros: {}: matmul with a computed block operand: a {a_m}x{a_k} staged {stage_a}, b {b_k}x{b_n} staged {stage_b}, and staging packs one page",
-                            ttStatus::TT_TODO_ACCESS_SHAPE
-                        );
-                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-                    }
-                    // The Matrix Unit's address modifiers, fidelity state and
-                    // `DstId` counters are one per program, not per tile: tt-metal
-                    // writes them in `_llk_math_matmul_init_`
-                    // (`llk_math_matmul.h:866`), so the tile body carries only
-                    // its unpacks and its products.
-                    // The per-face path writes its own address modifiers inside
-                    // the tile; the MOP's are tt-metal's init-time table.
-                    let programmed = m.iter().any(|(c, op)| c == Core::Unpack && matches!(op, Op::Replay { index: 0, .. }));
-                    // The address modifiers are a per-block state, written here
-                    // and not at the program's head: an eltwise or lane op between
-                    // the head and this matmul programs the same `ADDR_MOD`
-                    // counters, and the head-written table would be its values by
-                    // the time the `MOP` expanded (measured: `src_a_row=8` from
-                    // the broadcast's `SrcA` step). tt-metal writes the table in
-                    // `_llk_math_matmul_init_`, once per block, immediately before
-                    // it (`llk_math_matmul.h:866`). Quasar's table is the
-                    // eight-row-FPU geometry, not this one, and is written by
-                    // `quasar_matmul_config`.
-                    match m.target {
-                        Target::Blackhole => matmul_config(&mut m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?,
-                        Target::Quasar => quasar_matmul_config(&mut m, dt_a, dt_b)?,
-                    }
-                    // Quasar has no MOP template programming on this path: its tile
-                    // bodies emit the recorded sequences directly (see
-                    // `matmul_tile_mop`), so the Blackhole configurators — pure
-                    // `Replay` recording against BH template words — never run.
-                    match m.target {
                         Target::Blackhole => {
-                            if !programmed {
-                                // The two templates are programmed once, at the head of
-                                // the program, and never inside a loop again: `MopCfg` is
-                                // write-only state the expander samples during an
-                                // expansion, and a write that lands inside a loop can
-                                // arrive while the previous tile's `MOP` is expanding
-                                // (`MOPExpander.md`, "Configuration"). tt-metal's own init
-                                // is per block, before the k loop
-                                // (`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`).
-                                let lofi = dt_a.is_packed() && dt_b.is_packed();
-                                let phases = matmul_fidelity_phases(dt_a, dt_b);
-                                let mut cfg = Kernel { target: m.target, ..Default::default() };
-                                matmul_configure_mop(&mut cfg, b_transpose, lofi, phases)?;
-                                let tile_units = cb_page_bytes(&m, cb_b)? / 16;
-                                matmul_configure_unpack_mop(&mut cfg, tile_units)?;
-                                matmul_prelude.extend(cfg.snapshot());
+                            let face_bytes = dtype.bytes() * 256;
+                            m.push(Core::Unpack, Op::Setdst { reg: out });
+                            for (src_face, dst_face) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)] {
+                                m.push(Core::Unpack, Op::setadczw(true, false, Some(0), Some(dst_face), None, None));
+                                m.push(Core::Unpack, Op::setadcx(0, 0, 256));
+                                m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, true, face_bytes));
+                                push_unpack_base(m, cb, 0, page + src_face * face_bytes, page_extra)?;
+                                m.push(Core::Unpack, Op::unpacr(0, 256, false, 0));
                             }
                         }
-                        Target::Quasar => {}
                     }
-                    let page_bytes_a = cb_page_bytes(&m, cb_a)?;
-                    let page_bytes_b = cb_page_bytes(&m, cb_b)?;
-                    // A block's pages are its tiles, row-major: `a`'s row is `a_k`
-                    // tiles wide and `b`'s `b_n`. The K walk is one loop: the tile
-                    // is the loop body and the page indices are two registers the
-                    // body advances, so the image carries one tile per `(i, j)` and
-                    // not one per `(i, j, k)`. tt-metal's own compute kernel walks
-                    // this nest with its `kt` a C variable over `in0_block_w`.
-                    let units_a = page_bytes_a / 16;
-                    let units_b = (b_n * page_bytes_b) / 16;
-                    // `a_k == 1` finishes each tile inside the branch below; the
-                    // loop form finishes once after its K loop. Both release the
-                    // staged operands' pages, so exactly one of the two may run:
-                    // `matmul_finish` pops once per staged operand, and a tile that
-                    // finished in the branch has already popped (`lower.rs`, the
-                    // one-push-two-pops that left `%v` outside its circular-buffer operation in the
-                    // Q4_0 GEMV).
-                    // tt-metal's `matmul_block` walks the whole out block per k
-                    // step: the unpack loops the reuse rows and the MOP's count
-                    // walks the streamed tiles, so the block is one unpack per row
-                    // per k step, not one per output tile. The replay's DstId rows
-                    // are relative to the tile's base, so the accumulator's tiles
-                    // have to be consecutive `DstId` slots (they are, for a block:
-                    // the MOP tile body addresses `base + relative row`).
-                    // tt-metal's block shape on Blackhole; Quasar has no
-                    // counter-driven block MOP (no SETADCXX in its ISA — its
-                    // unpacks are descriptor-driven), so Quasar block shapes
-                    // take the tile path (`matmul_tile_quasar`).
-                    let block_mop = match m.target {
-                        crate::kernel::Target::Blackhole => true,
-                        crate::kernel::Target::Quasar => false,
-                    };
-                    if block_mop {
-                        matmul_block_mop(
-                            &mut m,
+                    // `_llk_unpack_set_srcb_dummy_valid_`
+                    // (`llk_unpack_common.h:339`): both banks are published
+                    // valid (zerosrc), because `transpose_dst` reads `SrcB`
+                    // and `SrcA` and no unpack filled either.
+                    // `_llk_unpack_set_srcb_dummy_valid_`
+                    // (`llk_unpack_common.h:339`): both banks are published
+                    // valid (zerosrc) on Blackhole, because `transpose_dst`
+                    // reads `SrcB` and `SrcA` and no unpack filled either.
+                    // Quasar's `_llk_unpack_set_srcb_dummy_valid_` publishes
+                    // only `SrcB` (UNP_B), the bank `MOVD2B` writes; the
+                    // math there never reads `SrcA`.
+                    m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 1 });
+                    if m.target == Target::Blackhole {
+                        m.push(Core::Unpack, Op::UnpacrNopSetDvalid { unit: 0 });
+                    }
+                    transpose_dst(m, out)?;
+                } else if dtype == crate::dtype::DType::Bf16 {
+                    // A bf16 page cannot enter a 32-bit `DstId` through the
+                    // unpacker; the load arm's `SrcA` widening is the way in.
+                    // `transpose_of_faces` + `within_face_16x16_transpose`:
+                    // source faces 0,2,1,3 land in SrcA faces 0..3.
+                    //
+                    // The source face is in the unpack *base*, not in channel
+                    // 0's `Z`: on this card `SETADCZW`'s `Z0Val` loses its low
+                    // bit (a probe of the four faces read 0,2,0,2 for `Z0` =
+                    // 0,2,1,3), while `Z1Val` lands and the page offset does.
+                    // So each face is unpacked from its own base, and channel
+                    // 0's `Z` is pinned to 0 so an auto-increment cannot add a
+                    // face on top of it.
+                    let face_bytes = dtype.bytes() * 256;
+                    for (i, (src_face, dst_face)) in [(0u32, 0u32), (2, 1), (1, 2), (3, 3)].into_iter().enumerate() {
+                        m.push(Core::Unpack, Op::setadczw(true, false, Some(0), Some(dst_face), None, None));
+                        m.push(Core::Unpack, Op::unpack_config(0, true, dtype, true, true, face_bytes));
+                        push_unpack_base(m, cb, 0, page + src_face * face_bytes, page_extra)?;
+                        m.push(Core::Unpack, Op::unpacr(0, 256, i == 3, 0));
+                    }
+                    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
+                    // The band loop is tt-metal's datacopy MOP:
+                    // `eltwise_unary_configure_addrmod` programs `ADDR_MOD_2`
+                    // with `srca incr 8` / `dest incr 8` for `A2D`, and the MOP
+                    // runs `MOVA2D(..., 0, ADDR_MOD_2, MOV_8_ROWS, 0)`, feeding
+                    // the band index through the counters. It has to be slot 2:
+                    // slot 0 is left as it is because `SFPSTORE` (and the other
+                    // `SFPU` ops) carry `AddrMod=0`, so an increment parked there
+                    // walks a *later* op's `DstId` address -- the accumulator fill
+                    // after this transpose lands on the wrong rows, and the
+                    // `matmul` that accumulates into them reads what the fill
+                    // never wrote.
+                    m.push(
+                        Core::Math,
+                        thread_word(&[
+                            (thread::ADDR_MOD_AB_SEC2_SrcAIncr, 8),
+                            (thread::ADDR_MOD_AB_SEC2_SrcBIncr, 0),
+                            (thread::ADDR_MOD_AB_SEC2_SrcAClear, 0),
+                            (thread::ADDR_MOD_AB_SEC2_SrcBClear, 0),
+                        ])?,
+                    );
+                    m.push(
+                        Core::Math,
+                        thread_word(&[
+                            (thread::ADDR_MOD_DST_SEC2_DestIncr, 8),
+                            (thread::ADDR_MOD_DST_SEC2_DestCR, 0),
+                            (thread::ADDR_MOD_DST_SEC2_FidelityClear, 0),
+                        ])?,
+                    );
+                    for _ in 0..(DST_ROWS / 8) {
+                        m.push(Core::Math, Op::mova2d(false, 0, 2, true, out, 0));
+                    }
+                    m.push(Core::Math, Op::setrwc(0, 0, 0, true, false, false));
+                } else {
+                    // A tile of another dtype has no transpose lowering yet;
+                    // it stays loud rather than taking a path that reads the
+                    // bits as one of the two formats above.
+                    let _ = (at, dtype);
+                    eprintln!(
+                        "libskamandros: {}: transpose {src} of {dtype:?} has no path; only f32 (TransposeDest) and bf16 (TransposeSrcB) are written",
+                        ttStatus::TT_TODO_TRANSPOSE
+                    );
+                    return Err(ttStatus::TT_TODO_TRANSPOSE);
+                }
+                if staged {
+                    m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
+                }
+            }
+            Op::Matmul { .. } | Op::Sum { .. } if matches!(*op, Op::Matmul { .. }) || reduce_dim == Some(crate::dtype::ReduceDim::Row) => {
+                let (acc, a, b, b_transpose) = match *op {
+                    Op::Matmul { acc, a, b, b_transpose } => (acc, a, b, b_transpose),
+                    Op::Sum { acc, x, s } => (acc, x, s, false),
+                    _ => {
+                        return Err(crate::status::internal_bug("lower: the matmul/sum-row arm matched another op"));
+                    }
+                };
+                if !k.is_acc(acc) {
+                    let _ = at;
+                    eprintln!("libskamandros: {}: matmul accumulator {acc} is {:?}, not an acc", ttStatus::TT_ERROR_MATMUL_ACC, k.kind_name(acc));
+                    return Err(ttStatus::TT_ERROR_MATMUL_ACC);
+                }
+                let dt_a = k.dtype(a);
+                let dt_b = k.dtype(b);
+                let dtype = k.dtype(acc);
+                // Each operand is a `Src` register format; the two may differ
+                // (a bf8 weight times a bf16 activation). The accumulator may
+                // be wider than either, never narrower; `tf32` needs the
+                // 32-bit bank because only there does the unpacker produce it.
+                if !dt_a.is_float()
+                    || !dt_b.is_float()
+                    || ((dt_a == crate::dtype::DType::Tf32 || dt_b == crate::dtype::DType::Tf32) && dtype == crate::dtype::DType::Bf16)
+                {
+                    let _ = (at, dt_a, dt_b, dtype);
+                    eprintln!(
+                        "libskamandros: {}: matmul {a}:{dt_a:?} x {b}:{dt_b:?} into {acc}:{dtype:?}: operands must be floats and a tf32 operand needs a 32-bit accumulator",
+                        ttStatus::TT_ERROR_MATMUL_DTYPE
+                    );
+                    return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
+                }
+                // The accumulator is the `DstId` width; a `bf16` accumulator in a
+                // module whose bank is 32-bit would accumulate in FP32 instead.
+                if dtype == crate::dtype::DType::Bf16 && wide {
+                    let _ = at;
+                    eprintln!(
+                        "libskamandros: {}: matmul accumulator {acc} is bf16 in a module whose DstId bank is 32-bit",
+                        ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE
+                    );
+                    return Err(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
+                }
+                // Both operands' run-time page indices are live together, so
+                // they come from one pool and land in distinct registers.
+                let mut scratch = Pool::new(&SCRATCH);
+                let (cb_a, stage_a, page_a, extra_a) = fpu_page(m, k, plan, param, loops, a, at, ttStatus::TT_ERROR_MATMUL_OPERAND, &mut scratch)?;
+                let (cb_b, stage_b, page_b, extra_b) = fpu_page(m, k, plan, param, loops, b, at, ttStatus::TT_ERROR_MATMUL_OPERAND, &mut scratch)?;
+                // A computed operand has no page: the compiler packs it into its
+                // own and the Matrix Unit reads that.
+                if stage_a {
+                    stage(m, k, alloc, acc_mask, a, cb_a)?;
+                }
+                if stage_b {
+                    stage(m, k, alloc, acc_mask, b, cb_b)?;
+                }
+                // The accumulator's block: a tile is the `1 x 1` case, so
+                // this per-tile sequence is emitted once per tile of the block.
+                // The operands are blocks too -- `a` is `m x k`, `b` is `k x n`
+                // -- and their shapes are the pairing. tt-metal's compute kernel
+                // runs the same nest over its subblock (`bmm_large_block_zm.cpp`
+                // `for i in out_subblock_h: for j in out_subblock_w: for kt in
+                // in0_block_w: matmul_tiles(...)`).
+                let acc_regs = dst_regs(alloc, acc)?;
+                let (m_tiles, n_tiles) = k.shape(acc).tiles();
+                let (a_m, a_k) = k.shape(a).tiles();
+                let (b_k, b_n) = k.shape(b).tiles();
+                if a_m != m_tiles || b_n != n_tiles || a_k != b_k {
+                    let _ = (a_m, a_k, b_k, b_n);
+                    eprintln!(
+                        "libskamandros: {}: matmul {a} {a_m}x{a_k} by {b} {b_k}x{b_n} does not tile the accumulator {acc} {m_tiles}x{n_tiles}",
+                        ttStatus::TT_ERROR_MATMUL_OPERAND
+                    );
+                    return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
+                }
+                // `matmulT` is one 32x32 page the unpacker reads transposed.
+                // A block's tile grid would have to be transposed too (its
+                // K-face and N-face tiles swapped), which neither the unpacker
+                // nor this walk does; the pass that forms `matmulT` fuses a
+                // tile `transpose`, so a hand-written block form is refused
+                // rather than lowered as a per-tile transpose.
+                if b_transpose && (b_k > 1 || b_n > 1) {
+                    let _ = (b_k, b_n);
+                    eprintln!("libskamandros: {}: matmulT {b} is a {b_k}x{b_n} block; only a single-tile transpose is written", ttStatus::TT_TODO_MATMUL);
+                    return Err(ttStatus::TT_TODO_MATMUL);
+                }
+                // A computed block operand would have to be staged once per
+                // tile; the staging path packs one page.
+                if (stage_a && (a_m > 1 || a_k > 1)) || (stage_b && (b_k > 1 || b_n > 1)) {
+                    let _ = (stage_a, stage_b);
+                    eprintln!(
+                        "libskamandros: {}: matmul with a computed block operand: a {a_m}x{a_k} staged {stage_a}, b {b_k}x{b_n} staged {stage_b}, and staging packs one page",
+                        ttStatus::TT_TODO_ACCESS_SHAPE
+                    );
+                    return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                }
+                // The Matrix Unit's address modifiers, fidelity state and
+                // `DstId` counters are one per program, not per tile: tt-metal
+                // writes them in `_llk_math_matmul_init_`
+                // (`llk_math_matmul.h:866`), so the tile body carries only
+                // its unpacks and its products.
+                // The per-face path writes its own address modifiers inside
+                // the tile; the MOP's are tt-metal's init-time table.
+                let programmed = false;
+                // The address modifiers are a per-block state, written here
+                // and not at the program's head: an eltwise or lane op between
+                // the head and this matmul programs the same `ADDR_MOD`
+                // counters, and the head-written table would be its values by
+                // the time the `MOP` expanded (measured: `src_a_row=8` from
+                // the broadcast's `SrcA` step). tt-metal writes the table in
+                // `_llk_math_matmul_init_`, once per block, immediately before
+                // it (`llk_math_matmul.h:866`). Quasar's table is the
+                // eight-row-FPU geometry, not this one, and is written by
+                // `quasar_matmul_config`.
+                match m.target {
+                    Target::Blackhole => matmul_config(m, b_transpose, dt_a.is_packed() && dt_b.is_packed())?,
+                    Target::Quasar => quasar_matmul_config(m, dt_a, dt_b)?,
+                }
+                // Quasar has no MOP template programming on this path: its tile
+                // bodies emit the recorded sequences directly (see
+                // `matmul_tile_mop`), so the Blackhole configurators — pure
+                // `Replay` recording against BH template words — never run.
+                match m.target {
+                    Target::Blackhole => {
+                        if !programmed {
+                            // The two templates are programmed once, at the head of
+                            // the program, and never inside a loop again: `MopCfg` is
+                            // write-only state the expander samples during an
+                            // expansion, and a write that lands inside a loop can
+                            // arrive while the previous tile's `MOP` is expanding
+                            // (`MOPExpander.md`, "Configuration"). tt-metal's own init
+                            // is per block, before the k loop
+                            // (`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`).
+                            let lofi = dt_a.is_packed() && dt_b.is_packed();
+                            let phases = matmul_fidelity_phases(dt_a, dt_b);
+                            let mut cfg = Kernel { target: m.target, ..Default::default() };
+                            matmul_configure_mop(&mut cfg, b_transpose, lofi, phases)?;
+                            let tile_units = cb_page_bytes(m, cb_b)? / 16;
+                            matmul_configure_unpack_mop(&mut cfg, tile_units)?;
+                            matmul_prelude.extend(cfg.snapshot());
+                        }
+                    }
+                    Target::Quasar => {}
+                }
+                let page_bytes_a = cb_page_bytes(m, cb_a)?;
+                let page_bytes_b = cb_page_bytes(m, cb_b)?;
+                // A block's pages are its tiles, row-major: `a`'s row is `a_k`
+                // tiles wide and `b`'s `b_n`. The K walk is one loop: the tile
+                // is the loop body and the page indices are two registers the
+                // body advances, so the image carries one tile per `(i, j)` and
+                // not one per `(i, j, k)`. tt-metal's own compute kernel walks
+                // this nest with its `kt` a C variable over `in0_block_w`.
+                let units_a = page_bytes_a / 16;
+                let units_b = (b_n * page_bytes_b) / 16;
+                // `a_k == 1` finishes each tile inside the branch below; the
+                // loop form finishes once after its K loop. Both release the
+                // staged operands' pages, so exactly one of the two may run:
+                // `matmul_finish` pops once per staged operand, and a tile that
+                // finished in the branch has already popped (`lower.rs`, the
+                // one-push-two-pops that left `%v` outside its circular-buffer operation in the
+                // Q4_0 GEMV).
+                // tt-metal's `matmul_block` walks the whole out block per k
+                // step: the unpack loops the reuse rows and the MOP's count
+                // walks the streamed tiles, so the block is one unpack per row
+                // per k step, not one per output tile. The replay's DstId rows
+                // are relative to the tile's base, so the accumulator's tiles
+                // have to be consecutive `DstId` slots (they are, for a block:
+                // the MOP tile body addresses `base + relative row`).
+                // tt-metal's block shape on Blackhole; Quasar has no
+                // counter-driven block MOP (no SETADCXX in its ISA — its
+                // unpacks are descriptor-driven), so Quasar block shapes
+                // take the tile path (`matmul_tile_quasar`).
+                let block_mop = match m.target {
+                    crate::kernel::Target::Blackhole => true,
+                    crate::kernel::Target::Quasar => false,
+                };
+                if block_mop {
+                    matmul_block_mop(
+                        m,
+                        cb_a,
+                        page_a,
+                        extra_a,
+                        cb_b,
+                        page_b,
+                        extra_b,
+                        &acc_regs,
+                        dt_a,
+                        dt_b,
+                        b_transpose,
+                        m_tiles,
+                        n_tiles,
+                        a_k,
+                        page_bytes_a,
+                        page_bytes_b,
+                        loops.len(),
+                    )?;
+                    matmul_finish(m, cb_a, stage_a, cb_b, stage_b);
+                    break 'arm;
+                }
+                let mut finish_after_loops = false;
+                for i in 0..m_tiles {
+                    for j in 0..n_tiles {
+                        let acc_reg = acc_regs[usize::from((i * n_tiles + j) as u16)];
+                        if a_k == 1 {
+                            let (pb, eb) = tile_page(page_b, extra_b, j, page_bytes_b);
+                            matmul_tile(m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, pb, eb, acc_reg, dt_a, dt_b, b_transpose, true, i == 0 && j == 0)?;
+                            break 'arm;
+                        }
+                        let pa = i * a_k * page_bytes_a;
+                        let pb = j * page_bytes_b;
+                        finish_after_loops = true;
+                        let (reg_a, reg_b, reg_step) = (scratch.take()?, scratch.take()?, scratch.take()?);
+                        m.push(Core::Unpack, Op::li(reg_a, pa / 16));
+                        m.push(Core::Unpack, Op::li(reg_b, pb / 16));
+                        for (reg, base) in [(reg_a, extra_a), (reg_b, extra_b)] {
+                            if let Some(base) = base {
+                                m.push(Core::Unpack, Op::i_arith(IOp::Add, reg, reg, base));
+                            }
+                        }
+                        let (index, limit) = *COMPUTE_PAIRS.get(loops.len()).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+                        let mut opened = Vec::new();
+                        for role in [Core::Unpack, Core::Math, Core::Pack] {
+                            let (top, end) = emit_open_counted_loop(m, role, a_k, index, limit);
+                            opened.push((role, top, end));
+                        }
+                        matmul_tile(
+                            m,
                             cb_a,
-                            page_a,
-                            extra_a,
+                            stage_a,
+                            0,
+                            Some(reg_a),
                             cb_b,
-                            page_b,
-                            extra_b,
-                            &acc_regs,
+                            stage_b,
+                            0,
+                            Some(reg_b),
+                            acc_reg,
                             dt_a,
                             dt_b,
                             b_transpose,
-                            m_tiles,
-                            n_tiles,
-                            a_k,
-                            page_bytes_a,
-                            page_bytes_b,
+                            false,
+                            i == 0 && j == 0,
                         )?;
-                        matmul_finish(&mut m, cb_a, stage_a, cb_b, stage_b);
-                        break 'arm;
-                    }
-                    let mut finish_after_loops = false;
-                    for i in 0..m_tiles {
-                        for j in 0..n_tiles {
-                            let acc_reg = acc_regs[usize::from((i * n_tiles + j) as u16)];
-                            if a_k == 1 {
-                                let (pb, eb) = tile_page(page_b, extra_b, j, page_bytes_b);
-                                matmul_tile(
-                                    &mut m,
-                                    cb_a,
-                                    stage_a,
-                                    page_a,
-                                    extra_a,
-                                    cb_b,
-                                    stage_b,
-                                    pb,
-                                    eb,
-                                    acc_reg,
-                                    dt_a,
-                                    dt_b,
-                                    b_transpose,
-                                    true,
-                                    i == 0 && j == 0,
-                                )?;
-                                break 'arm;
-                            }
-                            let pa = i * a_k * page_bytes_a;
-                            let pb = j * page_bytes_b;
-                            finish_after_loops = true;
-                            let (reg_a, reg_b, reg_step) = (scratch.take()?, scratch.take()?, scratch.take()?);
-                            m.push(Core::Unpack, Op::li(reg_a, pa / 16));
-                            m.push(Core::Unpack, Op::li(reg_b, pb / 16));
-                            for (reg, base) in [(reg_a, extra_a), (reg_b, extra_b)] {
-                                if let Some(base) = base {
-                                    m.push(Core::Unpack, Op::i_arith(IOp::Add, reg, reg, base));
-                                }
-                            }
-                            for role in [Core::Unpack, Core::Math, Core::Pack] {
-                                m.push(role, Op::Loop { count: a_k });
-                            }
-                            matmul_tile(
-                                &mut m,
-                                cb_a,
-                                stage_a,
-                                0,
-                                Some(reg_a),
-                                cb_b,
-                                stage_b,
-                                0,
-                                Some(reg_b),
-                                acc_reg,
-                                dt_a,
-                                dt_b,
-                                b_transpose,
-                                false,
-                                i == 0 && j == 0,
-                            )?;
-                            m.push(Core::Unpack, Op::li(reg_step, units_a));
-                            m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_a, reg_a, reg_step));
-                            m.push(Core::Unpack, Op::li(reg_step, units_b));
-                            m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_b, reg_b, reg_step));
-                            for role in [Core::Unpack, Core::Math, Core::Pack] {
-                                m.push(role, Op::EndLoop);
-                            }
-                            scratch.give(reg_step);
-                            scratch.give(reg_b);
-                            scratch.give(reg_a);
+                        m.push(Core::Unpack, Op::li(reg_step, units_a));
+                        m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_a, reg_a, reg_step));
+                        m.push(Core::Unpack, Op::li(reg_step, units_b));
+                        m.push(Core::Unpack, Op::i_arith(IOp::Add, reg_b, reg_b, reg_step));
+                        for (role, top, end) in opened {
+                            emit_close_counted_loop(m, role, top, end, index, limit);
                         }
-                    }
-                    if finish_after_loops {
-                        matmul_finish(&mut m, cb_a, stage_a, cb_b, stage_b);
+                        scratch.give(reg_step);
+                        scratch.give(reg_b);
+                        scratch.give(reg_a);
                     }
                 }
-                // `sum col`/`max col`: `GAPOOL`/`GMPOOL` fold each 16x16 face over
-                // its rows into the destination row, one value per column, and the
-                // pack's edge mask drops everything below row 0 — tt-metal's
-                // `_llk_math_reduce_` for `REDUCE_COL`.
-                Op::Sum { .. } | Op::Max { .. } => {
-                    let (acc, x, scaler, max) = match *op {
-                        Op::Sum { acc, x, s } => (acc, x, Some(s), false),
-                        Op::Max { acc, x, s } => (acc, x, Some(s), true),
-                        _ => {
-                            return Err(crate::status::internal_bug("lower: the reduce arm matched another op"));
+                if finish_after_loops {
+                    matmul_finish(m, cb_a, stage_a, cb_b, stage_b);
+                }
+            }
+            // `sum col`/`max col`: `GAPOOL`/`GMPOOL` fold each 16x16 face over
+            // its rows into the destination row, one value per column, and the
+            // pack's edge mask drops everything below row 0 — tt-metal's
+            // `_llk_math_reduce_` for `REDUCE_COL`.
+            Op::Sum { .. } | Op::Max { .. } => {
+                let (acc, x, scaler, max) = match *op {
+                    Op::Sum { acc, x, s } => (acc, x, Some(s), false),
+                    Op::Max { acc, x, s } => (acc, x, Some(s), true),
+                    _ => {
+                        return Err(crate::status::internal_bug("lower: the reduce arm matched another op"));
+                    }
+                };
+                let Some(dim) = reduce_dim else {
+                    return Err(crate::status::internal_bug("lower: a reduce has no fold"));
+                };
+                if dim == crate::dtype::ReduceDim::Scalar {
+                    let _ = dim;
+                    eprintln!("libskamandros: {}: reduce {acc} of {x} over {dim:?} has no pool instruction", ttStatus::TT_TODO_REDUCE);
+                    return Err(ttStatus::TT_TODO_REDUCE);
+                }
+                // `max` needs a `SrcB` row of exactly 1.0 (`GMPOOL` scales by
+                // the exponent). It names no scaler, so the compiler's own
+                // page (`plan.ones`) is the operand.
+                let dt_x = k.dtype(x);
+                let dtype = k.dtype(acc);
+                if dtype == crate::dtype::DType::Bf16 && wide {
+                    let _ = at;
+                    eprintln!(
+                        "libskamandros: {}: reduce accumulator {acc} is bf16 in a module whose DstId bank is 32-bit",
+                        ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE
+                    );
+                    return Err(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
+                }
+                let mut scratch = Pool::new(&SCRATCH);
+                let (cb_x, stage_x, page_x, extra_x) = fpu_page(m, k, plan, param, loops, x, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?;
+                let (cb_b, stage_b, page_b, extra_b, dt_b) = match scaler {
+                    Some(scaler) => {
+                        let dt_s = k.dtype(scaler);
+                        if dt_s != dt_x {
+                            let _ = (dt_s, dt_x);
+                            eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} scales by {scaler}:{dt_s:?}", ttStatus::TT_ERROR_REDUCE_DTYPE);
+                            return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
                         }
-                    };
-                    let Some(dim) = reduce_dim else {
-                        return Err(crate::status::internal_bug("lower: a reduce has no fold"));
-                    };
-                    if dim == crate::dtype::ReduceDim::Scalar {
-                        let _ = dim;
-                        eprintln!("libskamandros: {}: reduce {acc} of {x} over {dim:?} has no pool instruction", ttStatus::TT_TODO_REDUCE);
+                        let (cb, staged, page, extra) = fpu_page(m, k, plan, param, loops, scaler, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?;
+                        (cb, staged, page, extra, dt_s)
+                    }
+                    None => {
+                        // `max` names its page like `sum` does: the parser
+                        // mints a 1.0 page and its `fill`, so there is no
+                        // compiler-supplied one to fall back on.
+                        let _ = dt_x;
+                        eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} names no scaler, and the pool reads one in SrcB", ttStatus::TT_TODO_REDUCE);
                         return Err(ttStatus::TT_TODO_REDUCE);
                     }
-                    // `max` needs a `SrcB` row of exactly 1.0 (`GMPOOL` scales by
-                    // the exponent). It names no scaler, so the compiler's own
-                    // page (`plan.ones`) is the operand.
-                    let dt_x = k.dtype(x);
-                    let dtype = k.dtype(acc);
-                    if dtype == crate::dtype::DType::Bf16 && wide {
-                        let _ = at;
-                        eprintln!(
-                            "libskamandros: {}: reduce accumulator {acc} is bf16 in a module whose DstId bank is 32-bit",
-                            ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE
-                        );
-                        return Err(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
+                };
+                // A computed operand has no page: the compiler stages it, and
+                // the unpacker waits for that page before the first face.
+                if stage_x {
+                    stage(m, k, alloc, acc_mask, x, cb_x)?;
+                    m.push(Core::Unpack, Op::CbWait { cb: cb_x, n: 1 });
+                }
+                if stage_b {
+                    if let Some(scaler) = scaler {
+                        stage(m, k, alloc, acc_mask, scaler, cb_b)?;
                     }
-                    let mut scratch = Pool::new(&SCRATCH);
-                    let (cb_x, stage_x, page_x, extra_x) = fpu_page(&mut m, k, plan, param, &loops, x, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?;
-                    let (cb_b, stage_b, page_b, extra_b, dt_b) = match scaler {
-                        Some(scaler) => {
-                            let dt_s = k.dtype(scaler);
-                            if dt_s != dt_x {
-                                let _ = (dt_s, dt_x);
-                                eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} scales by {scaler}:{dt_s:?}", ttStatus::TT_ERROR_REDUCE_DTYPE);
-                                return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
-                            }
-                            let (cb, staged, page, extra) =
-                                fpu_page(&mut m, k, plan, param, &loops, scaler, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?;
-                            (cb, staged, page, extra, dt_s)
-                        }
-                        None => {
-                            // `max` names its page like `sum` does: the parser
-                            // mints a 1.0 page and its `fill`, so there is no
-                            // compiler-supplied one to fall back on.
-                            let _ = dt_x;
-                            eprintln!(
-                                "libskamandros: {}: reduce {acc} of {x}:{dt_x:?} names no scaler, and the pool reads one in SrcB",
-                                ttStatus::TT_TODO_REDUCE
-                            );
-                            return Err(ttStatus::TT_TODO_REDUCE);
-                        }
-                    };
-                    // A computed operand has no page: the compiler stages it, and
-                    // the unpacker waits for that page before the first face.
-                    if stage_x {
-                        stage(&mut m, k, alloc, &acc_mask, x, cb_x)?;
-                        m.push(Core::Unpack, Op::CbWait { cb: cb_x, n: 1 });
-                    }
-                    if stage_b {
-                        if let Some(scaler) = scaler {
-                            stage(&mut m, k, alloc, &acc_mask, scaler, cb_b)?;
-                        }
-                        m.push(Core::Unpack, Op::CbWait { cb: cb_b, n: 1 });
-                    }
-                    if !k.is_acc(acc) {
-                        let _ = at;
-                        eprintln!("libskamandros: {}: reduce destination {acc} is {:?}, not an acc", ttStatus::TT_ERROR_REDUCE_ACC, k.kind_name(acc));
-                        return Err(ttStatus::TT_ERROR_REDUCE_ACC);
-                    }
-                    let base = dst_reg(alloc, acc)?;
-                    // The accumulator's rows are written; `reg_sync` places the
-                    // wait for the packer to give the section back.
-                    // `reduce_configure_addrmod`: entry 0 clears the phase, 1 and 2
-                    // step `SrcB`/`DstId`, and 3 steps only the phase.
-                    for entry in [
-                        // `ADDR_MOD_0`: no increments, and the phase is cleared.
-                        vec![
-                            (thread::ADDR_MOD_AB_SEC0_SrcAIncr, 0u16),
-                            (thread::ADDR_MOD_AB_SEC0_SrcBIncr, 0),
-                            (thread::ADDR_MOD_AB_SEC0_SrcBClear, 0),
-                        ],
-                        vec![
-                            (thread::ADDR_MOD_DST_SEC0_DestIncr, 0),
-                            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
-                            (thread::ADDR_MOD_DST_SEC0_FidelityClear, 1),
-                        ],
-                        // `ADDR_MOD_1`: one `SrcB` row and one `DstId` row.
-                        vec![(thread::ADDR_MOD_AB_SEC1_SrcBIncr, 1)],
-                        vec![(thread::ADDR_MOD_DST_SEC1_DestIncr, 1)],
-                        // `ADDR_MOD_2`: eight of each.
-                        vec![(thread::ADDR_MOD_AB_SEC2_SrcBIncr, 8)],
-                        vec![(thread::ADDR_MOD_DST_SEC2_DestIncr, 8)],
-                        // `ADDR_MOD_3`: no increments, the next phase.
-                        vec![(thread::ADDR_MOD_AB_SEC3_SrcBIncr, 0)],
-                        vec![(thread::ADDR_MOD_DST_SEC3_DestIncr, 0), (thread::ADDR_MOD_DST_SEC3_FidelityIncr, 1)],
-                        vec![(thread::FIDELITY_BASE_Phase, 0)],
-                    ] {
-                        m.push(Core::Math, thread_word(&entry)?);
-                    }
-                    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
-                    if dim == crate::dtype::ReduceDim::Row {
-                        // tt-metal's `_llk_math_reduce_` for `REDUCE_ROW`: each
-                        // face pair folds into one row of the accumulator (the
-                        // haloized unpack presents the face transposed, so the fold
-                        // runs along the tile's original rows), and
-                        // `reduce_row_perform_transpose` turns that row into the
-                        // result's column 0. Only `max` reaches this arm: `sum row`
-                        // is the Matrix Unit's matmul above.
-                        m.push(Core::Unpack, Op::unpack_config(0, true, dt_x, true, false, 0));
-                        m.push(Core::Unpack, Op::unpack_config(1, true, dt_b, false, false, 0));
-                        for group in 0..2u32 {
-                            let dst_off = 32 * group;
-                            for half in 0..2u32 {
-                                let face = 2 * group + half;
-                                // One face into `SrcA` and one row of the scaler
-                                // into `SrcB` (16 elements): tt-metal's AB-reduce
-                                // unpack.
-                                if target == Target::Blackhole {
-                                    m.push(
-                                        Core::Unpack,
-                                        Op::Setadczw {
-                                            w0: None,
-                                            w1: None,
-                                            u0: true,
-                                            u1: false,
-                                            z0: Some(face),
-                                            // The face the fold reads is the bank's
-                                            // face 0: the fold's counter is reset after
-                                            // every face (see the scaler below).
-                                            z1: Some(0),
-                                        },
-                                    );
-                                }
-                                push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
-                                if target == Target::Quasar {
-                                    // The Quasar pool reads SrcA rows 0..15
-                                    // (`src_a_rwc` is zero), so every transposed
-                                    // face unpacks to SrcA face 0, as tt-metal's
-                                    // `_llk_unpack_reduce_mop_config_` does
-                                    // (`UNPACR0_FACE_INC(0, 1, ...)`).
-                                    m.push(Core::Unpack, Op::UnpacrFace { unit: 0, dst_face: 0, src_face: face as u8, dvalid: true });
-                                } else {
-                                    m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
-                                }
-                                m.push(
-                                    Core::Unpack,
-                                    Op::Setadczw {
-                                        w0: None,
-                                        w1: None,
-                                        u0: false,
-                                        u1: true,
-                                        z0: Some(face),
-                                        // The scaler row lands at the destination
-                                        // face the fold addresses: the reader hands
-                                        // the `Src` bank back after every face, so
-                                        // each face's row is written to face 0 (on
-                                        // Quasar `UNPACR1_FACE`'s dst-face operand,
-                                        // tt-metal's `UNPACR1_FACE_INC(0, 0, ...)`).
-                                        z1: Some(0),
-                                    },
-                                );
-                                push_unpack_base(&mut m, cb_b, 1, page_b, extra_b)?;
-                                m.push(Core::Unpack, Op::unpacr(1, 16, true, 0));
-                                // The first face of a pair hands both banks back
-                                // (`CLR_AB`); the second leaves them, because
-                                // `TRNSPSRCB` reads the `SrcB` bank the fold just
-                                // consumed (tt-metal's `CLR_AB` then `CLR_NONE`).
-                                m.push(Core::Math, Op::gmpool(half == 0, half == 0, 0, 0, base, dst_off, 3));
-                            }
-                            // `reduce_row_perform_transpose<true>`, op for op: the
-                            // high 16 bits of the fold's row go to `SrcB` rows
-                            // 16..31, are transposed there and come back to the
-                            // `DstId`; then the low 16 bits make the same trip. The
-                            // passes are separate because `DEST_NORM` and
-                            // `DEST_32B_LOW` are the two halves of one 32-bit `DstId`
-                            // element, and each pass rewrites the half it moved.
-                            //
-                            // `Fp32_enabled` is cleared around the moves on
-                            // Blackhole (tt-metal issue #449) and restored after;
-                            // denormals stay enabled in `Src` so the low halves
-                            // survive the moves. The sequence never touches `SrcA`,
-                            // so there is no format switch here either.
-                            match target {
-                                Target::Quasar => {
-                                    // tt-metal's `_llk_math_reduce_row_max_mop_config_`
-                                    // (`llk_math_reduce.h:183-190`): the fold's row goes
-                                    // into `SrcB` rows 32..47 transposed — Quasar has no
-                                    // `TRNSPSRCB`, the transpose is `MOVD2B`'s own bit —
-                                    // and comes back into the `DstId` rows whose first
-                                    // column the pack keeps. tt-metal's MOP follows the
-                                    // transpose with an untransposed `MOVD2B` for its
-                                    // multi-tile accumulation; this lowering accumulates
-                                    // in `DstId` itself, so only the transpose is needed.
-                                    // qsr v1.18.0 models the transpose bit: the row-max
-                                    // gate is bit-exact on the simulator.
-                                    m.push(Core::Math, Op::movd2b(false, 32, 0, false, false, true, base, dst_off));
-                                    for chunk in 0..2u32 {
-                                        m.push(Core::Math, Op::movb2d(false, 32 + 8 * chunk, 0, true, false, base, dst_off + 8 * chunk));
-                                    }
-                                }
-                                Target::Blackhole => {
-                                    if wide {
-                                        m.push(Core::Math, Op::alu_acc_ctrl(true, true));
-                                        // The high pass, measured correct on the card: the
-                                        // fold's row goes to `SrcB` rows 16..31, is
-                                        // transposed there, and comes back as `DstId` column
-                                        // 0. This silicon's `MOVD2B`/`MOVB2D` with the
-                                        // 32-bit low operand replaces the whole element
-                                        // instead of merging into its low half, so the
-                                        // low-half pass is not emitted at all: the values
-                                        // arrive rounded to their high 16 bits.
-                                        m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
-                                        m.push(Core::Math, Op::Trnspsrcb);
-                                        m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
-                                        for chunk in 0..4u32 {
-                                            m.push(Core::Math, Op::movb2d(false, 16 + 4 * chunk, 0, false, true, base, dst_off + 4 * chunk));
-                                        }
-                                        m.push(Core::Math, Op::alu_acc_ctrl(true, false));
-                                    } else {
-                                        // `reduce_row_perform_transpose<false>`, the arm
-                                        // tt-lang takes on Blackhole (full-fp32 row reduce
-                                        // is unavailable there, tt-metal #47311): a 16-bit
-                                        // `DstId` element is one `SrcB` element, so the fold's
-                                        // row is moved whole, transposed, and added back
-                                        // over a zeroed `SrcA` — no half split and no
-                                        // format switch.
-                                        m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
-                                        m.push(Core::Math, Op::Trnspsrcb);
-                                        // tt-metal moves the row again after the transpose
-                                        // (its multi-tile accumulation). Row 16's column 0
-                                        // is the same element before and after the move, and
-                                        // the pack keeps column 0, so the fold's values
-                                        // survive.
-                                        m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
-                                        // The two `SETRWC(CR_B, +8)`s: the transposed block
-                                        // is `SrcB` rows 16..31, which is where the adds
-                                        // read from. A counter value is four bits, so the
-                                        // increment instruction is what reaches 16.
-                                        for _ in 0..2 {
-                                            m.push(Core::Math, Op::incrwc(0, 8, 0));
-                                        }
-                                        m.push(Core::Math, Op::zerosrc(false, true, false, false, true));
-                                        // Two eight-row adds over the zeroed `SrcA` copy the
-                                        // transposed face; `ADDR_MOD_2` steps `SrcB` and
-                                        // `DstId` by eight rows.
-                                        for _ in 0..2 {
-                                            m.push(Core::Math, Op::elw(ElwOp::Add, Bcast::None, 2, 0, 3, false, base, dst_off));
-                                        }
-                                    }
-                                }
-                            }
-                            // `SETRWC(CLR_AB, 0, 0, 0, 0, SET_BD)`: hand both banks
-                            // back before the next pair unpacks.
-                            m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
-                        }
-                        m.push(Core::Math, Op::WaitMatrix);
-                        // The pack's edge mask keeps column 0 of every row, and the
-                        // fold's column lands at rows 0..15 and 32..47; the rows
-                        // between (16..31 and 48..63) would pack stale elements, so
-                        // they are written as the zeros the result defines.
-                        m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
-                        for row in (16..32).chain(48..DST_ROWS).step_by(2) {
-                            m.push(Core::Math, Op::sfpstore(LRegId(0), base, row, storage(crate::dtype::DType::F32)));
-                        }
-                        m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
-                        acc_mask.insert(acc, PackMask::Row);
-                    } else {
-                        // Four faces, `SrcA` (256 elements) and the scaler's row (16
-                        // elements) each: tt-metal's AB-reduce unpack, then the fold.
-                        // The scaler carries the factor in row 0 of each face
-                        // (`prepare_reduce_scaler`'s row-0 fill).
-                        for face in 0..4u32 {
-                            // One face into `SrcA` and one row of the scaler into
-                            // `SrcB` (16 elements): tt-metal's AB-reduce unpack.
+                    m.push(Core::Unpack, Op::CbWait { cb: cb_b, n: 1 });
+                }
+                if !k.is_acc(acc) {
+                    let _ = at;
+                    eprintln!("libskamandros: {}: reduce destination {acc} is {:?}, not an acc", ttStatus::TT_ERROR_REDUCE_ACC, k.kind_name(acc));
+                    return Err(ttStatus::TT_ERROR_REDUCE_ACC);
+                }
+                let base = dst_reg(alloc, acc)?;
+                // The accumulator's rows are written; `reg_sync` places the
+                // wait for the packer to give the section back.
+                // `reduce_configure_addrmod`: entry 0 clears the phase, 1 and 2
+                // step `SrcB`/`DstId`, and 3 steps only the phase.
+                for entry in [
+                    // `ADDR_MOD_0`: no increments, and the phase is cleared.
+                    vec![
+                        (thread::ADDR_MOD_AB_SEC0_SrcAIncr, 0u16),
+                        (thread::ADDR_MOD_AB_SEC0_SrcBIncr, 0),
+                        (thread::ADDR_MOD_AB_SEC0_SrcBClear, 0),
+                    ],
+                    vec![
+                        (thread::ADDR_MOD_DST_SEC0_DestIncr, 0),
+                        (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
+                        (thread::ADDR_MOD_DST_SEC0_FidelityClear, 1),
+                    ],
+                    // `ADDR_MOD_1`: one `SrcB` row and one `DstId` row.
+                    vec![(thread::ADDR_MOD_AB_SEC1_SrcBIncr, 1)],
+                    vec![(thread::ADDR_MOD_DST_SEC1_DestIncr, 1)],
+                    // `ADDR_MOD_2`: eight of each.
+                    vec![(thread::ADDR_MOD_AB_SEC2_SrcBIncr, 8)],
+                    vec![(thread::ADDR_MOD_DST_SEC2_DestIncr, 8)],
+                    // `ADDR_MOD_3`: no increments, the next phase.
+                    vec![(thread::ADDR_MOD_AB_SEC3_SrcBIncr, 0)],
+                    vec![(thread::ADDR_MOD_DST_SEC3_DestIncr, 0), (thread::ADDR_MOD_DST_SEC3_FidelityIncr, 1)],
+                    vec![(thread::FIDELITY_BASE_Phase, 0)],
+                ] {
+                    m.push(Core::Math, thread_word(&entry)?);
+                }
+                m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
+                if dim == crate::dtype::ReduceDim::Row {
+                    // tt-metal's `_llk_math_reduce_` for `REDUCE_ROW`: each
+                    // face pair folds into one row of the accumulator (the
+                    // haloized unpack presents the face transposed, so the fold
+                    // runs along the tile's original rows), and
+                    // `reduce_row_perform_transpose` turns that row into the
+                    // result's column 0. Only `max` reaches this arm: `sum row`
+                    // is the Matrix Unit's matmul above.
+                    m.push(Core::Unpack, Op::unpack_config(0, true, dt_x, true, false, 0));
+                    m.push(Core::Unpack, Op::unpack_config(1, true, dt_b, false, false, 0));
+                    for group in 0..2u32 {
+                        let dst_off = 32 * group;
+                        for half in 0..2u32 {
+                            let face = 2 * group + half;
+                            // One face into `SrcA` and one row of the scaler
+                            // into `SrcB` (16 elements): tt-metal's AB-reduce
+                            // unpack.
                             if target == Target::Blackhole {
                                 m.push(
                                     Core::Unpack,
@@ -2825,20 +2684,20 @@ pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
                                         u0: true,
                                         u1: false,
                                         z0: Some(face),
-                                        // Face 0 of the bank: the fold resets its
-                                        // counters after every face, so each face's
-                                        // data is written where the fold reads it.
+                                        // The face the fold reads is the bank's
+                                        // face 0: the fold's counter is reset after
+                                        // every face (see the scaler below).
                                         z1: Some(0),
                                     },
                                 );
                             }
-                            m.push(Core::Unpack, Op::unpack_config(0, true, dt_x, false, false, 0));
-                            push_unpack_base(&mut m, cb_x, 0, page_x, extra_x)?;
+                            push_unpack_base(m, cb_x, 0, page_x, extra_x)?;
                             if target == Target::Quasar {
-                                // tt-metal's `_llk_unpack_reduce_mop_config_`
-                                // (`llk_unpack_reduce.h:47-55`): each data face goes
-                                // to SrcA face 0 with `Dst_Face_Idx_Inc = 0`, and the
-                                // math pool reads `src_a_rwc` (rows 0..15).
+                                // The Quasar pool reads SrcA rows 0..15
+                                // (`src_a_rwc` is zero), so every transposed
+                                // face unpacks to SrcA face 0, as tt-metal's
+                                // `_llk_unpack_reduce_mop_config_` does
+                                // (`UNPACR0_FACE_INC(0, 1, ...)`).
                                 m.push(Core::Unpack, Op::UnpacrFace { unit: 0, dst_face: 0, src_face: face as u8, dvalid: true });
                             } else {
                                 m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
@@ -2851,111 +2710,261 @@ pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
                                     u0: false,
                                     u1: true,
                                     z0: Some(face),
+                                    // The scaler row lands at the destination
+                                    // face the fold addresses: the reader hands
+                                    // the `Src` bank back after every face, so
+                                    // each face's row is written to face 0 (on
+                                    // Quasar `UNPACR1_FACE`'s dst-face operand,
+                                    // tt-metal's `UNPACR1_FACE_INC(0, 0, ...)`).
+                                    z1: Some(0),
+                                },
+                            );
+                            push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
+                            m.push(Core::Unpack, Op::unpacr(1, 16, true, 0));
+                            // The first face of a pair hands both banks back
+                            // (`CLR_AB`); the second leaves them, because
+                            // `TRNSPSRCB` reads the `SrcB` bank the fold just
+                            // consumed (tt-metal's `CLR_AB` then `CLR_NONE`).
+                            m.push(Core::Math, Op::gmpool(half == 0, half == 0, 0, 0, base, dst_off, 3));
+                        }
+                        // `reduce_row_perform_transpose<true>`, op for op: the
+                        // high 16 bits of the fold's row go to `SrcB` rows
+                        // 16..31, are transposed there and come back to the
+                        // `DstId`; then the low 16 bits make the same trip. The
+                        // passes are separate because `DEST_NORM` and
+                        // `DEST_32B_LOW` are the two halves of one 32-bit `DstId`
+                        // element, and each pass rewrites the half it moved.
+                        //
+                        // `Fp32_enabled` is cleared around the moves on
+                        // Blackhole (tt-metal issue #449) and restored after;
+                        // denormals stay enabled in `Src` so the low halves
+                        // survive the moves. The sequence never touches `SrcA`,
+                        // so there is no format switch here either.
+                        match target {
+                            Target::Quasar => {
+                                // tt-metal's `_llk_math_reduce_row_max_mop_config_`
+                                // (`llk_math_reduce.h:183-190`): the fold's row goes
+                                // into `SrcB` rows 32..47 transposed — Quasar has no
+                                // `TRNSPSRCB`, the transpose is `MOVD2B`'s own bit —
+                                // and comes back into the `DstId` rows whose first
+                                // column the pack keeps. tt-metal's MOP follows the
+                                // transpose with an untransposed `MOVD2B` for its
+                                // multi-tile accumulation; this lowering accumulates
+                                // in `DstId` itself, so only the transpose is needed.
+                                // qsr v1.18.0 models the transpose bit: the row-max
+                                // gate is bit-exact on the simulator.
+                                m.push(Core::Math, Op::movd2b(false, 32, 0, false, false, true, base, dst_off));
+                                for chunk in 0..2u32 {
+                                    m.push(Core::Math, Op::movb2d(false, 32 + 8 * chunk, 0, true, false, base, dst_off + 8 * chunk));
+                                }
+                            }
+                            Target::Blackhole => {
+                                if wide {
+                                    m.push(Core::Math, Op::alu_acc_ctrl(true, true));
+                                    // The high pass, measured correct on the card: the
+                                    // fold's row goes to `SrcB` rows 16..31, is
+                                    // transposed there, and comes back as `DstId` column
+                                    // 0. This silicon's `MOVD2B`/`MOVB2D` with the
+                                    // 32-bit low operand replaces the whole element
+                                    // instead of merging into its low half, so the
+                                    // low-half pass is not emitted at all: the values
+                                    // arrive rounded to their high 16 bits.
+                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
+                                    m.push(Core::Math, Op::Trnspsrcb);
+                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
+                                    for chunk in 0..4u32 {
+                                        m.push(Core::Math, Op::movb2d(false, 16 + 4 * chunk, 0, false, true, base, dst_off + 4 * chunk));
+                                    }
+                                    m.push(Core::Math, Op::alu_acc_ctrl(true, false));
+                                } else {
+                                    // `reduce_row_perform_transpose<false>`, the arm
+                                    // tt-lang takes on Blackhole (full-fp32 row reduce
+                                    // is unavailable there, tt-metal #47311): a 16-bit
+                                    // `DstId` element is one `SrcB` element, so the fold's
+                                    // row is moved whole, transposed, and added back
+                                    // over a zeroed `SrcA` — no half split and no
+                                    // format switch.
+                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
+                                    m.push(Core::Math, Op::Trnspsrcb);
+                                    // tt-metal moves the row again after the transpose
+                                    // (its multi-tile accumulation). Row 16's column 0
+                                    // is the same element before and after the move, and
+                                    // the pack keeps column 0, so the fold's values
+                                    // survive.
+                                    m.push(Core::Math, Op::movd2b(false, 16, 0, false, false, false, base, dst_off));
+                                    // The two `SETRWC(CR_B, +8)`s: the transposed block
+                                    // is `SrcB` rows 16..31, which is where the adds
+                                    // read from. A counter value is four bits, so the
+                                    // increment instruction is what reaches 16.
+                                    for _ in 0..2 {
+                                        m.push(Core::Math, Op::incrwc(0, 8, 0));
+                                    }
+                                    m.push(Core::Math, Op::zerosrc(false, true, false, false, true));
+                                    // Two eight-row adds over the zeroed `SrcA` copy the
+                                    // transposed face; `ADDR_MOD_2` steps `SrcB` and
+                                    // `DstId` by eight rows.
+                                    for _ in 0..2 {
+                                        m.push(Core::Math, Op::elw(ElwOp::Add, Bcast::None, 2, 0, 3, false, base, dst_off));
+                                    }
+                                }
+                            }
+                        }
+                        // `SETRWC(CLR_AB, 0, 0, 0, 0, SET_BD)`: hand both banks
+                        // back before the next pair unpacks.
+                        m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
+                    }
+                    m.push(Core::Math, Op::WaitMatrix);
+                    // The pack's edge mask keeps column 0 of every row, and the
+                    // fold's column lands at rows 0..15 and 32..47; the rows
+                    // between (16..31 and 48..63) would pack stale elements, so
+                    // they are written as the zeros the result defines.
+                    m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
+                    for row in (16..32).chain(48..DST_ROWS).step_by(2) {
+                        m.push(Core::Math, Op::sfpstore(LRegId(0), base, row, storage(crate::dtype::DType::F32)));
+                    }
+                    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
+                    acc_mask.insert(acc, PackMask::Row);
+                } else {
+                    // Four faces, `SrcA` (256 elements) and the scaler's row (16
+                    // elements) each: tt-metal's AB-reduce unpack, then the fold.
+                    // The scaler carries the factor in row 0 of each face
+                    // (`prepare_reduce_scaler`'s row-0 fill).
+                    for face in 0..4u32 {
+                        // One face into `SrcA` and one row of the scaler into
+                        // `SrcB` (16 elements): tt-metal's AB-reduce unpack.
+                        if target == Target::Blackhole {
+                            m.push(
+                                Core::Unpack,
+                                Op::Setadczw {
+                                    w0: None,
+                                    w1: None,
+                                    u0: true,
+                                    u1: false,
+                                    z0: Some(face),
                                     // Face 0 of the bank: the fold resets its
                                     // counters after every face, so each face's
                                     // data is written where the fold reads it.
                                     z1: Some(0),
                                 },
                             );
-                            m.push(Core::Unpack, Op::unpack_config(1, true, dt_b, false, false, 0));
-                            push_unpack_base(&mut m, cb_b, 1, page_b, extra_b)?;
-                            m.push(Core::Unpack, Op::unpacr(1, 16, true, 0));
-                            // Faces 0 and 2 fold into the first half of row 0, faces 1
-                            // and 3 into the second (tt-metal's `SETRWC(CR_D, 8)`
-                            // twice).
-                            let dst_off = if face % 2 == 0 { 0u32 } else { 16 };
-                            // The fold's fidelity phases: `math_fidelity_schedule`
-                            // (`cmath_common.h:52-77`). `SrcA` carries the data, so
-                            // a `Tf32` register (an `f32` operand) needs all four and
-                            // a `Float16_b` one (a `bf16` operand, which has no low
-                            // mantissa bits) needs exactly one — qsr refuses the
-                            // extra ones (`check_fidelity_phase: fidelity_phase=1
-                            // src_a_fmt=5 ... one phase covers SrcA`). The last phase
-                            // clears the counter.
-                            //
-                            // `max` takes the same phases: tt-metal's
-                            // `_llk_math_reduce_col_mop_config_` is templated on the
-                            // pool type only, so `GMPOOL` issues the identical
-                            // sequence (`ADDR_MOD_2` for every phase but the last,
-                            // the clearing `ADDR_MOD_0` after it), and qsr checks the
-                            // phase counter for a pool (`GMPOOL in fidelity phase
-                            // 1`).
-                            // A `max` is LoFi whatever the operands are
-                            // (`_llk_math_reduce_init_`: "MAX always runs LoFi"),
-                            // so its fold is one pool per face; a `sum` folds the
-                            // `math_fidelity_schedule` phases above.
-                            let phases: &[u32] = match target {
-                                Target::Blackhole => {
-                                    if max {
-                                        &[0]
-                                    } else {
-                                        &[3, 3, 3, 0]
-                                    }
+                        }
+                        m.push(Core::Unpack, Op::unpack_config(0, true, dt_x, false, false, 0));
+                        push_unpack_base(m, cb_x, 0, page_x, extra_x)?;
+                        if target == Target::Quasar {
+                            // tt-metal's `_llk_unpack_reduce_mop_config_`
+                            // (`llk_unpack_reduce.h:47-55`): each data face goes
+                            // to SrcA face 0 with `Dst_Face_Idx_Inc = 0`, and the
+                            // math pool reads `src_a_rwc` (rows 0..15).
+                            m.push(Core::Unpack, Op::UnpacrFace { unit: 0, dst_face: 0, src_face: face as u8, dvalid: true });
+                        } else {
+                            m.push(Core::Unpack, Op::unpacr(0, FACE_ELEMENTS, true, 0));
+                        }
+                        m.push(
+                            Core::Unpack,
+                            Op::Setadczw {
+                                w0: None,
+                                w1: None,
+                                u0: false,
+                                u1: true,
+                                z0: Some(face),
+                                // Face 0 of the bank: the fold resets its
+                                // counters after every face, so each face's
+                                // data is written where the fold reads it.
+                                z1: Some(0),
+                            },
+                        );
+                        m.push(Core::Unpack, Op::unpack_config(1, true, dt_b, false, false, 0));
+                        push_unpack_base(m, cb_b, 1, page_b, extra_b)?;
+                        m.push(Core::Unpack, Op::unpacr(1, 16, true, 0));
+                        // Faces 0 and 2 fold into the first half of row 0, faces 1
+                        // and 3 into the second (tt-metal's `SETRWC(CR_D, 8)`
+                        // twice).
+                        let dst_off = if face % 2 == 0 { 0u32 } else { 16 };
+                        // The fold's fidelity phases: `math_fidelity_schedule`
+                        // (`cmath_common.h:52-77`). `SrcA` carries the data, so
+                        // a `Tf32` register (an `f32` operand) needs all four and
+                        // a `Float16_b` one (a `bf16` operand, which has no low
+                        // mantissa bits) needs exactly one — qsr refuses the
+                        // extra ones (`check_fidelity_phase: fidelity_phase=1
+                        // src_a_fmt=5 ... one phase covers SrcA`). The last phase
+                        // clears the counter.
+                        //
+                        // `max` takes the same phases: tt-metal's
+                        // `_llk_math_reduce_col_mop_config_` is templated on the
+                        // pool type only, so `GMPOOL` issues the identical
+                        // sequence (`ADDR_MOD_2` for every phase but the last,
+                        // the clearing `ADDR_MOD_0` after it), and qsr checks the
+                        // phase counter for a pool (`GMPOOL in fidelity phase
+                        // 1`).
+                        // A `max` is LoFi whatever the operands are
+                        // (`_llk_math_reduce_init_`: "MAX always runs LoFi"),
+                        // so its fold is one pool per face; a `sum` folds the
+                        // `math_fidelity_schedule` phases above.
+                        let phases: &[u32] = match target {
+                            Target::Blackhole => {
+                                if max {
+                                    &[0]
+                                } else {
+                                    &[3, 3, 3, 0]
                                 }
-                                Target::Quasar => {
-                                    // `has_low_mantissa` (`cmath_common.h:53-54`): a
-                                    // `Tf32`/`F32` `SrcA` carries low mantissa bits, so
-                                    // a `sum` folds all four fidelity phases; a
-                                    // `Float16_b`/bf16 `SrcA` carries none, so one phase
-                                    // covers it. A `max` is LoFi whatever the operands.
-                                    if max || !matches!(dt_x, crate::dtype::DType::F32 | crate::dtype::DType::Tf32) {
-                                        &[0]
-                                    } else {
-                                        &[3, 3, 3, 0]
-                                    }
-                                }
-                            };
-                            for &addr_mod in phases {
-                                m.push(
-                                    Core::Math,
-                                    if max {
-                                        Op::gmpool(false, false, addr_mod, 0, base, dst_off, 3)
-                                    } else {
-                                        Op::gapool(false, false, addr_mod, base, dst_off, 3)
-                                    },
-                                );
                             }
-                            // `SETRWC(CLR_AB, 0, 0, 0, 0, SET_AD)`: hand both banks back
-                            // and leave the counters where the face started.
-                            m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
+                            Target::Quasar => {
+                                // `has_low_mantissa` (`cmath_common.h:53-54`): a
+                                // `Tf32`/`F32` `SrcA` carries low mantissa bits, so
+                                // a `sum` folds all four fidelity phases; a
+                                // `Float16_b`/bf16 `SrcA` carries none, so one phase
+                                // covers it. A `max` is LoFi whatever the operands.
+                                if max || !matches!(dt_x, crate::dtype::DType::F32 | crate::dtype::DType::Tf32) {
+                                    &[0]
+                                } else {
+                                    &[3, 3, 3, 0]
+                                }
+                            }
+                        };
+                        for &addr_mod in phases {
+                            m.push(
+                                Core::Math,
+                                if max {
+                                    Op::gmpool(false, false, addr_mod, 0, base, dst_off, 3)
+                                } else {
+                                    Op::gapool(false, false, addr_mod, base, dst_off, 3)
+                                },
+                            );
                         }
-                        m.push(Core::Math, Op::WaitMatrix);
-                        // The pack's edge mask keeps the first row of *every* face,
-                        // and the fold only writes faces 0 and 1; the packer cannot
-                        // select faces, so faces 2 and 3 (the lower half of the tile)
-                        // are written as the zeros the result defines.
-                        m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
-                        for row in (32..DST_ROWS).step_by(2) {
-                            m.push(Core::Math, Op::sfpstore(LRegId(0), base, row, storage(crate::dtype::DType::F32)));
-                        }
-                        m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
-                        acc_mask.insert(acc, PackMask::Col);
+                        // `SETRWC(CLR_AB, 0, 0, 0, 0, SET_AD)`: hand both banks back
+                        // and leave the counters where the face started.
+                        m.push(Core::Math, Op::setrwc(0, 0, 0, true, true, false));
                     }
-                    // A staged operand's page is the compiler's: release it once
-                    // the fold has drained it.
-                    for (cb, staged) in [(cb_x, stage_x), (cb_b, stage_b)] {
-                        if staged {
-                            m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
-                        }
+                    m.push(Core::Math, Op::WaitMatrix);
+                    // The pack's edge mask keeps the first row of *every* face,
+                    // and the fold only writes faces 0 and 1; the packer cannot
+                    // select faces, so faces 2 and 3 (the lower half of the tile)
+                    // are written as the zeros the result defines.
+                    m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
+                    for row in (32..DST_ROWS).step_by(2) {
+                        m.push(Core::Math, Op::sfpstore(LRegId(0), base, row, storage(crate::dtype::DType::F32)));
+                    }
+                    m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
+                    acc_mask.insert(acc, PackMask::Col);
+                }
+                // A staged operand's page is the compiler's: release it once
+                // the fold has drained it.
+                for (cb, staged) in [(cb_x, stage_x), (cb_b, stage_b)] {
+                    if staged {
+                        m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
                     }
                 }
-                // Diagnostic dump op (parser `movb2d`): already a machine op,
-                // emitted as-is into the math stream.
-                Op::Movb2d { .. } => {
-                    m.push(Core::Math, op.clone());
-                }
-                // The arms above cover every `Op`; the matmul/sum-row one is
-                // guarded, so the compiler cannot see it does, and a new variant
-                _ => {}
             }
-            break 'arm;
+            // Diagnostic dump op (parser `movb2d`): already a machine op,
+            // emitted as-is into the math stream.
+            Op::Movb2d { .. } => {
+                m.push(Core::Math, op.clone());
+            }
+            // The arms above cover every `Op`; the matmul/sum-row one is
+            // guarded, so the compiler cannot see it does, and a new variant
+            _ => {}
         }
-        for (core, op) in m.drain_from(start) {
-            k.attach_after_virtual(at, core, op);
-        }
-    }
-    for (core, op) in matmul_prelude.into_iter().rev() {
-        k.prepend_machine(core, op);
+        break 'arm;
     }
     Ok(())
 }

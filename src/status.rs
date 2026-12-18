@@ -331,7 +331,7 @@ pub enum ttStatus {
     /// A loop-carried address expression is beyond what the movers can lower to
     /// RISC-V (a tree that needs more temporaries than the loop leaves free).
     TT_TODO_LOOP_ADDRESS = 147,
-    /// A machine program's `endloop` has no matching `loop`.
+    /// A machine program's loop close has no matching loop open.
     TT_ERROR_ENDLOOP_MACHINE = 148,
     /// A grid coordinate names an axis other than x or y.
     TT_ERROR_GRID_AXIS = 149,

@@ -41,7 +41,7 @@ use crate::status::{internal_bug, ttStatus};
 ///
 /// The bounds are folded (`Kernel::const_i32`) and multiplied along each
 /// nesting path. A bound the compiler cannot fold is left alone: it becomes the
-/// runtime `LoopReg` in the lowering and its trips are the launch argument's.
+/// runtime-bound counted loop in the lowering and its trips are the launch argument's.
 ///
 /// Measured on the tree's own programs, at the shapes they compile at, by
 /// tracing this walk over the lib suite, the e2e compile gates, and the
@@ -123,8 +123,8 @@ impl Kernel {
     /// of literals. The product is over the whole nesting path, and a bound
     /// this build cannot fold (a launch scalar, a grid coordinate, an enclosing
     /// induction value) contributes one factor and is left to the runtime —
-    /// that is the `LoopReg` the lowering mints. `LoopReg` trips a register
-    /// holds can only be checked by the launch's arguments, not here.
+    /// that is the runtime-bound counted loop the lowering mints. Trips a
+    /// register holds can only be checked by the launch's arguments, not here.
     fn scan_loops(&self, ids: &[OpId]) -> Result<Vec<usize>, String> {
         let mut ends = vec![usize::MAX; ids.len()];
         // Each open loop: its position, its folded bound (`None` when the
@@ -521,13 +521,43 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
         }
         Ok(())
     };
-    for (name, ops) in [
-        ("unpack", m.stream(Core::Unpack).collect::<Vec<_>>()),
-        ("math", m.stream(Core::Math).collect::<Vec<_>>()),
-        ("pack", m.stream(Core::Pack).collect::<Vec<_>>()),
-    ] {
+    for (name, core) in [("unpack", Core::Unpack), ("math", Core::Math), ("pack", Core::Pack)] {
+        let tagged: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
+        let ops: Vec<Op> = tagged.iter().map(|(_, op)| op.clone()).collect();
+        // Every symbolic branch names an op of this role's stream, and a
+        // back-edge `VirtJal` closes a loop whose nesting may not exceed the
+        // role's counter-pair table.
+        let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+        for (i, (id, _)) in tagged.iter().enumerate() {
+            index_of.insert(*id, i);
+        }
+        let mut loops: Vec<(usize, usize)> = Vec::new();
+        for (i, (_, op)) in tagged.iter().enumerate() {
+            match *op {
+                Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } => {
+                    if !index_of.contains_key(&target) {
+                        return Err(internal_bug(format_args!("verify: {name} op {i} branch target {target} is not in the role's stream")));
+                    }
+                }
+                Op::VirtJal { target, .. } => {
+                    let Some(&top) = index_of.get(&target) else {
+                        return Err(internal_bug(format_args!("verify: {name} op {i} branch target {target} is not in the role's stream")));
+                    };
+                    if top < i {
+                        loops.push((top, i));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &(top, _) in &loops {
+            let depth = loops.iter().filter(|(start, end)| *start <= top && top <= *end).count();
+            if depth > crate::lower::COMPUTE_PAIRS.len() {
+                eprintln!("libskamandros: {name} op {top}: loop depth {depth} > pairs");
+                return Err(ttStatus::TT_TODO_LOOP_DEPTH);
+            }
+        }
         let mut at = 0usize;
-        let mut depth = 0usize;
         // The `DstId` row the last `SetPackOffset` named, so `PackRows` can check
         // that the run it moves stays inside one register.
         let mut pack_at: Option<u32> = None;
@@ -597,16 +627,6 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 }
                 Op::TensixSync => {}
                 Op::MopSync => {}
-                Op::Repeat { len, count } => {
-                    if len == 0 || count == 0 {
-                        eprintln!("libskamandros: {name} {at}: repeat len {len}, count {count}");
-                        return Err(ttStatus::TT_ERROR_REPEAT_EMPTY);
-                    }
-                    if at + 1 + len as usize > ops.len() {
-                        eprintln!("libskamandros: {name} {at}: repeat body {len} > ops");
-                        return Err(ttStatus::TT_ERROR_REPEAT_BODY);
-                    }
-                }
                 Op::QuasarUnpackBase { cb, .. }
                 | Op::QuasarPackBase { cb, .. }
                 | Op::CbWait { cb, .. }
@@ -717,45 +737,26 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 | Op::SfpGt { .. }
                 | Op::SfpLe { .. } => {}
                 Op::Trnspsrcb | Op::AluAccCtrl { .. } | Op::SrcAFormat { .. } | Op::UnpackConfig { .. } => {}
-                Op::Loop { count } => {
-                    let _ = count;
-                    depth += 1;
-                    if depth > crate::lower::COMPUTE_PAIRS.len() {
-                        eprintln!("libskamandros: {name} {at}: depth {depth} > pairs");
-                        return Err(ttStatus::TT_TODO_LOOP_DEPTH);
-                    }
-                }
-                Op::LoopReg { reg } => {
-                    let _ = reg;
-                    depth += 1;
-                    if depth > crate::lower::COMPUTE_PAIRS.len() {
-                        eprintln!("libskamandros: {name} {at}: depth {depth} > pairs");
-                        return Err(ttStatus::TT_TODO_LOOP_DEPTH);
-                    }
-                }
                 Op::Li { .. }
                 | Op::LoadArg { .. }
                 | Op::LoadCoord { .. }
                 | Op::Lw { .. }
                 | Op::Sw { .. }
                 | Op::Bne { .. }
+                | Op::Beq { .. }
+                | Op::Bltu { .. }
+                | Op::Bgeu { .. }
+                | Op::Jal { .. }
+                | Op::Lui { .. }
+                | Op::VirtBne { .. }
+                | Op::VirtBgeu { .. }
+                | Op::VirtJal { .. }
                 | Op::CmdbufWrReg { .. }
                 | Op::CmdbufIssue { .. }
                 | Op::RoccPoll { .. }
                 | Op::L1PollNonZero { .. }
                 | Op::L1PollBelow { .. }
-                | Op::IArith { .. }
-                | Op::Cmov { .. } => {}
-                // A multicast copy's conditional bodies live on the movers,
-                // which this check does not walk; the encoder checks their
-                // nesting.
-                Op::IfNonZero { .. } | Op::EndIf => {}
-                Op::EndLoop => {
-                    depth = depth.checked_sub(1).ok_or_else(|| {
-                        let _ = (name, at);
-                        ttStatus::TT_ERROR_ENDLOOP_MACHINE
-                    })?;
-                }
+                | Op::IArith { .. } => {}
                 // Only the machine register bounds are checked here; a text op
                 // cannot reach this pass (the lowering removes every one) and
                 // carries no `DstId` row for these checks to name.
@@ -794,10 +795,6 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
                 | Op::Pop { .. } => {}
             }
             at += 1;
-        }
-        if depth != 0 {
-            eprintln!("libskamandros: {name} ends with {depth} loop(s) open");
-            return Err(ttStatus::TT_ERROR_ENDLOOP_MACHINE);
         }
     }
     Ok(())

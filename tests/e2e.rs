@@ -2111,7 +2111,7 @@ fn a_full_grid_repeat_launch_is_fanned_out_on_the_card() {
 /// the first `ntiles % nsites` sites — and its own starting tile, so no site
 /// ever names a tile past the end. The length is a comparison, a `cast` of the
 /// resulting `bool` and an addition, evaluated in RISC-V by every role; the
-/// loop is a `LoopReg` over that value. Here 3 tiles over 2 sites: site 0
+/// loop is a runtime-bound counted loop over that value. Here 3 tiles over 2 sites: site 0
 /// copies two tiles, site 1 one.
 const TAIL_TILES: &str = "\
 %nx = param i32 0
@@ -4085,8 +4085,8 @@ endloop
 /// [`L2_BAND_PER_TRIP`] variants, all with two items on one site and the same
 /// four pages in each, so item 1's answer must equal item 0's. The regression
 /// gate for the loop-head cache defect (`encode_unpack`/`encode_pack` forgot the
-/// runtime config state for a literal `Loop` but not for `LoopReg`, so a
-/// run-time-bounded fold drifted from its second trip: item 1's sum was
+/// runtime config state for a literal counted loop but not for a runtime-bound
+/// one, so a run-time-bounded fold drifted from its second trip: item 1's sum was
 /// 133.3138 against 92.5573 with a band bound and exact with a literal one).
 /// Every variant is exact at `0.000000` since that fix; the simulator now
 /// accepts this body too.

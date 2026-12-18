@@ -1,27 +1,39 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::kernel::{Core, Kernel, Op, OpId, OpKind};
+use std::collections::BTreeMap;
 
-/// Collapse every run of identical consecutive row triples into one body plus a
-/// [`Op::Repeat`].
+use crate::kernel::{Core, Kernel, Op, OpId, OpKind};
+use crate::status::ttStatus;
+
+/// Collapse every run of identical consecutive row triples into one body run by
+/// a concrete counted loop.
 ///
 /// A triple is fused with the next when the instructions are identical and both
 /// `DstId` rows advance by exactly one, so the body is the row-0 form and the
 /// repeat walks the rest.
 impl Kernel {
-    pub fn fuse(&mut self) {
+    pub fn fuse(&mut self) -> Result<(), ttStatus> {
         // Collapse each compute role's runs in place, preserving every surviving
-        // op id. The inserted Repeat takes a fresh id before its body.
+        // op id. The loop control takes fresh ids around the first triple.
         for role in [Core::Unpack, Core::Math, Core::Pack] {
-            let ids: Vec<OpId> = self.ops_with_kind().filter(|(_, k, _)| *k == OpKind::from(role)).map(|(id, _, _)| id).collect();
+            let kind = OpKind::from(role);
+            let ids: Vec<OpId> = self.ops_with_kind().filter(|(_, k, _)| *k == kind).map(|(id, _, _)| id).collect();
             let ops: Vec<Op> = ids.iter().map(|&id| self.at(id).clone()).collect();
+            let index_of: BTreeMap<OpId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for (i, op) in ops.iter().enumerate() {
+                if let Op::VirtJal { target, .. } = *op {
+                    if let Some(&top) = index_of.get(&target) {
+                        if top < i {
+                            spans.push((top, i));
+                        }
+                    }
+                }
+            }
+            let depth_at = |p: usize| spans.iter().filter(|(top, end)| *top <= p && p <= *end).count();
             let mut i = 0usize;
             while i < ops.len() {
-                if let Op::Repeat { len, .. } = ops[i] {
-                    i += 1 + len as usize;
-                    continue;
-                }
                 let Some(body) = triple(&ops, i) else {
                     i += 1;
                     continue;
@@ -38,7 +50,32 @@ impl Kernel {
                     next += 3;
                 }
                 if count > 1 {
-                    self.insert_op_before(ids[i], OpKind::from(role), Op::Repeat { len: 3, count });
+                    let (index, limit) = *crate::lower::COMPUTE_PAIRS.get(depth_at(i)).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+                    let zero = crate::riscv::reg::ZERO;
+                    self.insert_op_before(ids[i], kind, Op::setrwc(0, 0, 0, false, false, false));
+                    self.insert_op_before(ids[i], kind, Op::li(index, 0));
+                    self.insert_op_before(ids[i], kind, Op::li(limit, u32::from(count)));
+                    let bne = self.insert_op_before(ids[i], kind, Op::virt_bne(limit, zero, OpId::NULL));
+                    let skip = self.insert_op_before(ids[i], kind, Op::virt_jal(zero, OpId::NULL));
+                    let top = self.insert_op_before(ids[i], kind, Op::addi(zero, zero, 0));
+                    let inc = self.insert_op_after(ids[i + 2], kind, Op::incrwc(0, 0, 2));
+                    let addi = self.insert_op_after(inc, kind, Op::addi(index, index, 1));
+                    let bgeu = self.insert_op_after(addi, kind, Op::virt_bgeu(index, limit, OpId::NULL));
+                    let back = self.insert_op_after(bgeu, kind, Op::virt_jal(zero, OpId::NULL));
+                    let end = self.insert_op_after(back, kind, Op::addi(zero, zero, 0));
+                    self.insert_op_after(end, kind, Op::setrwc(0, 0, 0, false, false, false));
+                    if let Op::VirtBne { target, .. } = self.at_mut(bne) {
+                        *target = top;
+                    }
+                    if let Op::VirtJal { target, .. } = self.at_mut(skip) {
+                        *target = end;
+                    }
+                    if let Op::VirtBgeu { target, .. } = self.at_mut(bgeu) {
+                        *target = end;
+                    }
+                    if let Op::VirtJal { target, .. } = self.at_mut(back) {
+                        *target = top;
+                    }
                     for &id in &ids[i + 3..next] {
                         self.unlink_op(id);
                     }
@@ -59,6 +96,7 @@ impl Kernel {
                 self.move_op_after(id, self.tail);
             }
         }
+        Ok(())
     }
 }
 

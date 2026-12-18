@@ -4,6 +4,7 @@
 //! Reader/writer effects: copies, expands, loads, stores, waits and requests.
 
 use super::fpu::*;
+use super::loops::{emit_close_counted_loop, emit_close_if, emit_open_counted_loop, emit_open_if};
 use super::scalar::*;
 use super::sfpu::*;
 /// One copy of a mover segment: the parameter-side byte offset evaluated into a
@@ -199,6 +200,13 @@ pub(super) fn const_residue(k: &Kernel, value: OpId, modulus: i32) -> Option<i32
     }
 }
 
+/// Push a scratch `ops` chunk into `m` for `core`, preserving order.
+fn flush_ops(m: &mut Kernel, core: Core, ops: &mut Vec<Op>) {
+    for op in ops.drain(..) {
+        m.push(core, op);
+    }
+}
+
 pub(super) fn copy_to(
     k: &Kernel,
     plan: &Plan,
@@ -317,10 +325,15 @@ pub(super) fn copy_to(
     // span emits no test at all, which is what every copy that does not name one
     // gets. See [`span_cond`].
     let inside = span_cond(k, plan, param, loops, &m.cbs, &mut ops, &mut pool, span)?;
-    if let Some(cond) = inside {
-        ops.push(Op::IfNonZero { cond });
-        pool.give(cond);
-    }
+    let if_open = match inside {
+        Some(cond) => {
+            flush_ops(m, core, &mut ops);
+            let jal = emit_open_if(m, core, cond);
+            pool.give(cond);
+            Some(jal)
+        }
+        None => None,
+    };
     let value = pool.take()?;
     // The cb side's offset names a page: `copy 32,32 %ba [i]` fills page `i`
     // of the buffer, which is how eight reads land in eight pages before one
@@ -416,8 +429,9 @@ pub(super) fn copy_to(
         let (page, el) = index_page(k, plan, &m.cbs, offset)?;
         // The lane loop is one more nesting level, so it takes the next counter
         // pair: a lane copy deep inside two program loops does not fit.
-        let (counter, _) = *MOVER_PAIRS.get(loops.len()).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
-        ops.push(Op::Loop { count: lanes });
+        let (counter, limit) = *MOVER_PAIRS.get(loops.len()).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+        flush_ops(m, core, &mut ops);
+        let (top, end) = emit_open_counted_loop(m, core, lanes, counter, limit);
         // This lane's base: the index page's element, in units of the access.
         let base = pool.take()?;
         let scale = pool.take()?;
@@ -441,15 +455,15 @@ pub(super) fn copy_to(
             pool.give(scale);
             emit_request(&mut ops, &mut pool, inbound, cb, block, bytes, value, None, None, m.target, None, None, planned)?;
         }
-        ops.push(Op::EndLoop);
+        flush_ops(m, core, &mut ops);
+        emit_close_counted_loop(m, core, top, end, counter, limit);
     }
     pool.give(value);
-    if inside.is_some() {
-        ops.push(Op::EndIf);
+    if let Some(jal) = if_open {
+        flush_ops(m, core, &mut ops);
+        emit_close_if(m, core, jal);
     }
-    for op in ops {
-        m.push(core, op);
-    }
+    flush_ops(m, core, &mut ops);
     Ok(())
 }
 
@@ -1118,7 +1132,8 @@ pub(super) fn expand_to(
     // --- the leader's body
     let cond = pool.take()?;
     load_at(&mut ops, cond, sbase, SITE_IS_LEADER);
-    ops.push(Op::IfNonZero { cond });
+    flush_ops(m, Core::Reader, &mut ops);
+    let if_leader = emit_open_if(m, Core::Reader, cond);
     pool.give(cond);
     // The pages this block fans out are the leader's own reads, and they have
     // to be in L1 before the NIU reads them out: tt-metal waits here
@@ -1131,12 +1146,14 @@ pub(super) fn expand_to(
     stage_mark(&mut ops, &mut pool, sbase, 2)?;
 
     stage_mark(&mut ops, &mut pool, sbase, 3)?;
-    {
+    let if_remote = {
         let remote = pool.take()?;
         load_at(&mut ops, remote, sbase, SITE_REMOTE);
-        ops.push(Op::IfNonZero { cond: remote });
+        flush_ops(m, Core::Reader, &mut ops);
+        let jal = emit_open_if(m, Core::Reader, remote);
         pool.give(remote);
-    }
+        jal
+    };
 
     // One credit per receiver, taken as a batch: the counter only grows, so the
     // leader's subtraction leaves the difference for the next page.
@@ -1249,7 +1266,8 @@ pub(super) fn expand_to(
     // nothing waits on this transaction id's counter, and nothing reads it —
     // which is also why it is a second id, so its drift cannot disturb the
     // copies' wait for their own.
-    ops.push(Op::EndIf);
+    flush_ops(m, Core::Reader, &mut ops);
+    emit_close_if(m, Core::Reader, if_remote);
     // The unpacker's wake-up is one boolean word per site, so this path must
     // not raise it for a second trip before T0 has consumed the first: the
     // second `store 1` would be the same word as the first, and T0's `store 0`
@@ -1272,13 +1290,15 @@ pub(super) fn expand_to(
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
     }
-    ops.push(Op::EndIf);
+    flush_ops(m, Core::Reader, &mut ops);
+    emit_close_if(m, Core::Reader, if_leader);
 
     // --- the receiver's body: give the leader its credit, then wait — with the
     // L0 cache invalidated — for the flag the leader's second multicast writes.
     let cond = pool.take()?;
     load_at(&mut ops, cond, sbase, SITE_IS_RECEIVER);
-    ops.push(Op::IfNonZero { cond });
+    flush_ops(m, Core::Reader, &mut ops);
+    let if_receiver = emit_open_if(m, Core::Reader, cond);
     pool.give(cond);
     // The unpacker's consume signal: T0 counts every unpacked arrival into
     // DONE, and this trip's deposit waits for the previous trip's count, so
@@ -1297,7 +1317,8 @@ pub(super) fn expand_to(
         // trip i lands in slot i&1 while T0 still unpacks trip i-1.
         let trip = pool.take()?;
         load_at(&mut ops, trip, sbase, SITE_TRIP);
-        ops.push(Op::IfNonZero { cond: trip });
+        flush_ops(m, Core::Reader, &mut ops);
+        let if_trip = emit_open_if(m, Core::Reader, trip);
         let bound = pool.take()?;
         let one = pool.take()?;
         ops.push(Op::li(one, lag));
@@ -1305,9 +1326,11 @@ pub(super) fn expand_to(
         // `trip - lag` underflows for the first `lag` trips; clamp to 0.
         let lt = pool.take()?;
         ops.push(Op::i_arith(IOp::Slt, lt, trip, one));
-        ops.push(Op::IfNonZero { cond: lt });
+        flush_ops(m, Core::Reader, &mut ops);
+        let if_lt = emit_open_if(m, Core::Reader, lt);
         ops.push(Op::li(bound, 0));
-        ops.push(Op::EndIf);
+        flush_ops(m, Core::Reader, &mut ops);
+        emit_close_if(m, Core::Reader, if_lt);
         pool.give(lt);
         pool.give(one);
         let done = pool.take()?;
@@ -1317,7 +1340,8 @@ pub(super) fn expand_to(
         pool.give(cur);
         pool.give(done);
         pool.give(bound);
-        ops.push(Op::EndIf);
+        flush_ops(m, Core::Reader, &mut ops);
+        emit_close_if(m, Core::Reader, if_trip);
         pool.give(trip);
     }
     // The leader's endpoint, held live past the credit deposit: a pull
@@ -1383,7 +1407,8 @@ pub(super) fn expand_to(
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
     }
-    ops.push(Op::EndIf);
+    flush_ops(m, Core::Reader, &mut ops);
+    emit_close_if(m, Core::Reader, if_receiver);
 
     // Neither leader nor receiver: outside this expand's span. The unpack
     // role waits unconditionally, so this path still wakes it and still
@@ -1402,7 +1427,8 @@ pub(super) fn expand_to(
         let outside = pool.take()?;
         ops.push(Op::i_arith(IOp::Eq, outside, either, reg::ZERO));
         pool.give(either);
-        ops.push(Op::IfNonZero { cond: outside });
+        flush_ops(m, Core::Reader, &mut ops);
+        let if_outside = emit_open_if(m, Core::Reader, outside);
         pool.give(outside);
         let got = pool.take()?;
         site_addr(&mut ops, got, sbase, SITE_GOT)?;
@@ -1412,7 +1438,8 @@ pub(super) fn expand_to(
         site_addr(&mut ops, trip_at, sbase, SITE_TRIP)?;
         incr_word(&mut ops, &mut pool, trip_at)?;
         pool.give(trip_at);
-        ops.push(Op::EndIf);
+        flush_ops(m, Core::Reader, &mut ops);
+        emit_close_if(m, Core::Reader, if_outside);
     }
 
     // The arrival's trip rate is the expand's own loop nest: the consumer
@@ -1422,9 +1449,7 @@ pub(super) fn expand_to(
     pending.push((cb, site, loops.to_vec()));
 
     pool.give(sbase);
-    for op in ops {
-        m.push(Core::Reader, op);
-    }
+    flush_ops(m, Core::Reader, &mut ops);
     Ok(())
 }
 
@@ -2529,20 +2554,21 @@ pub(super) fn niu_drain() -> Op {
     }
 }
 
-pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
-    let target = k.target;
-    let (rewritten, strips) = match target {
-        Target::Blackhole => match u32::try_from(crate::runtime::dram_channels().len()).ok().filter(|banks| *banks > 0) {
-            Some(banks) => strip_blocks(k, banks)?,
-            None => (None, Strips::default()),
-        },
-        Target::Quasar => (None, Strips::default()),
-    };
-    if let Some(rewritten) = rewritten {
-        *k = rewritten;
-    }
-    let a = analyze(k, data_base, target)?;
-    install_metadata(k, &a.base);
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_one(
+    k: &Kernel,
+    m: &mut Kernel,
+    a: &Analysis,
+    strips: &Strips,
+    at: OpId,
+    op: &Op,
+    loops: &[OpId],
+    mover: Option<Core>,
+    expand_arrival: &mut Vec<(CbId, usize, Vec<crate::kernel::OpId>)>,
+    expand_done_owed: &mut Vec<(CbId, usize, Vec<crate::kernel::OpId>)>,
+    later_writes: &mut BTreeSet<(CbId, u32)>,
+    loop_waits: &mut BTreeMap<OpId, Vec<(Core, Op)>>,
+) -> Result<(), ttStatus> {
     let plan = &a.plan;
     let param = &a.param;
     let alloc = &a.alloc;
@@ -2553,77 +2579,366 @@ pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     let non_matmul_use = &a.non_matmul_use;
     let other_use = &a.other_use;
     let wide = a.wide;
-    let acc_mask = a.acc_mask.clone();
-    let entries = virtual_ops(k);
-    let mut m = a.emit_kernel();
-
-    let mut loops: Vec<OpId> = Vec::new();
-    let mut mover: Option<Core> = Some(Core::Reader);
-    let mut expand_arrival: Vec<(CbId, usize, Vec<crate::kernel::OpId>)> = Vec::new();
-    let mut expand_done_owed: Vec<(CbId, usize, Vec<crate::kernel::OpId>)> = Vec::new();
-    let mut later_writes = a.later_writes.clone();
-    let mut compute_loop_at: Vec<OpId> = Vec::new();
-    let mut loop_waits: BTreeMap<OpId, Vec<(Core, Op)>> = BTreeMap::new();
-    for (at, op) in entries.iter() {
-        let at = *at;
-        let value = at;
+    let acc_mask = &a.acc_mask;
+    let m = &mut *m;
+    let value = at;
+    'arm: {
         match *op {
-            Op::VirtLoop { .. } => {
-                compute_loop_at.push(value);
-                loops.push(value);
-            }
-            Op::VirtEndLoop => {
-                loops.pop();
-                compute_loop_at.pop();
-            }
-            Op::EndReader => {
-                mover = None;
-                continue;
-            }
-            Op::EndCompute => {
-                mover = Some(Core::Writer);
-                continue;
-            }
-            _ => {}
-        }
-        let start = m.len();
-        'arm: {
-            match *op {
-                Op::Wait { cb, n } | Op::Pop { cb, n } => {
-                    let cb = cb_id(*plan.cb.get(&cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?);
-                    let op = if matches!(*op, Op::Wait { .. }) {
-                        Op::CbWait { cb, n }
-                    } else {
-                        Op::CbPop { cb, n }
-                    };
-                    let core = match mover {
-                        Some(Core::Writer) => Core::Writer,
-                        _ => Core::Unpack,
-                    };
-                    if matches!(op, Op::CbPop { .. }) && core == Core::Writer {
-                        drain_niu(&mut m, core);
-                    }
-                    // A DONE count owed by an arrival a matmul waited for: the Pop
-                    // sits after the last use, so counting here runs after the
-                    // last unpack of this expand's pages. Only at the expand's
-                    // rate: the recorded nest is the arrival's, and a Pop in any
-                    // other nest would count the wrong number of DONEs for these
-                    // arrivals.
-                    if matches!(op, Op::CbPop { .. })
-                        && let Some(pos) = {
-                            let mut found = None;
-                            for (i, (c, _, nest)) in expand_done_owed.iter().enumerate() {
-                                if *c == cb && same_nest(k, nest, &loops)? {
-                                    found = Some(i);
-                                    break;
-                                }
+            Op::Wait { cb, n } | Op::Pop { cb, n } => {
+                let cb = cb_id(*plan.cb.get(&cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?);
+                let op = if matches!(*op, Op::Wait { .. }) {
+                    Op::CbWait { cb, n }
+                } else {
+                    Op::CbPop { cb, n }
+                };
+                let core = match mover {
+                    Some(Core::Writer) => Core::Writer,
+                    _ => Core::Unpack,
+                };
+                if matches!(op, Op::CbPop { .. }) && core == Core::Writer {
+                    drain_niu(m, core);
+                }
+                // A DONE count owed by an arrival a matmul waited for: the Pop
+                // sits after the last use, so counting here runs after the
+                // last unpack of this expand's pages. Only at the expand's
+                // rate: the recorded nest is the arrival's, and a Pop in any
+                // other nest would count the wrong number of DONEs for these
+                // arrivals.
+                if matches!(op, Op::CbPop { .. })
+                    && let Some(pos) = {
+                        let mut found = None;
+                        for (i, (c, _, nest)) in expand_done_owed.iter().enumerate() {
+                            if *c == cb && same_nest(k, nest, loops)? {
+                                found = Some(i);
+                                break;
                             }
-                            found
                         }
+                        found
+                    }
+                {
+                    let (_, site, _) = expand_done_owed.remove(pos);
+                    let mut words = Vec::new();
+                    let mut scratch = Pool::new(&SCRATCH);
+                    let sbase = site_base(&mut words, &mut scratch, site)?;
+                    let done = scratch.take()?;
+                    site_addr(&mut words, done, sbase, SITE_DONE)?;
+                    incr_word(&mut words, &mut scratch, done)?;
+                    scratch.give(done);
+                    scratch.give(sbase);
+                    for op in words {
+                        m.push(core, op);
+                    }
+                }
+                m.push(core, op);
+                break 'arm;
+            }
+            Op::Reserve { cb, n } | Op::Push { cb, n } => {
+                let cb = cb_id(*plan.cb.get(&cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?);
+                let op = if matches!(*op, Op::Reserve { .. }) {
+                    Op::CbReserve { cb, n }
+                } else {
+                    Op::CbPush { cb, n }
+                };
+                let core = match mover {
+                    Some(Core::Reader) => Core::Reader,
+                    _ => Core::Pack,
+                };
+                if matches!(op, Op::CbPush { .. }) && core == Core::Reader {
+                    drain_niu(m, core);
+                }
+                m.push(core, op.clone());
+                // A push publishing an expand's page raises the packer's fill
+                // signal for the expand's site, on this same core, right after
+                // the push: the leader's send waits for it, so the multicast
+                // always reads the page this push published. Which sites this
+                // push fills is claimed up front (the k-th expand of its cb
+                // pairs with the k-th push, in program order); the arrival
+                // FIFO is the load arm's alone, so this hook never consumes
+                // it. The scratch pool is the core's own: the mover pool
+                // overlaps the compute roles' loop counters (`A7` is their
+                // second level), and the compute scratch overlaps the movers'
+                // (`A2` is their first), so the wrong pool destroys the
+                // enclosing loop and wedges the tile.
+                if matches!(op, Op::CbPush { .. })
+                    && let Some(sites) = push_sites.get(&at)
+                {
+                    let pool_regs = match core {
+                        Core::Reader => &MOVER_POOL[..],
+                        _ => &SCRATCH[..],
+                    };
+                    let mut pool = Pool::new(pool_regs);
+                    let mut words = Vec::new();
+                    for site in sites {
+                        let sbase = site_base(&mut words, &mut pool, *site)?;
+                        let packed = pool.take()?;
+                        site_addr(&mut words, packed, sbase, SITE_PACKED)?;
+                        incr_word(&mut words, &mut pool, packed)?;
+                        pool.give(packed);
+                        pool.give(sbase);
+                    }
+                    for op in words {
+                        m.push(core, op);
+                    }
+                }
+                break 'arm;
+            }
+            Op::Copy { dst, src, dst_offset, src_offset, shape: access, ref span } => {
+                if strips.tails.contains(&at) {
+                    break 'arm;
+                }
+                if let Some(strip) = strips.heads.get(&at) {
+                    if mover != Some(Core::Reader) {
+                        eprintln!(
+                            "libskamandros: {}: stripped copy {at} is outside the reader segment, but the mover is {mover:?}",
+                            ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT
+                        );
+                        return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
+                    }
+                    strip_to(k, plan, param, loops, m, strip, access)?;
+                    break 'arm;
+                }
+                if let Some(core) = mover {
+                    // The pair of writes into one cb page: drain after the
+                    // first, so the second's response is what the page holds
+                    // (`later_writes` explains the ordering). The barrier is
+                    // free in the shape that needs it — one `readsflushed` in
+                    // the prologue, and a reader whose copies are all distinct
+                    // pages keeps byte-identical code.
+                    let mut ordered = false;
+                    if core == Core::Reader {
+                        if let (Op::CbId { dtype, page, .. }, Some(cb)) = (k.at(dst), plan.cb.get(&dst)) {
+                            let (_, _, page_bytes) = crate::dtype::unit_of(*page, *dtype)?;
+                            let offset = k.const_i32(dst_offset).unwrap_or(0);
+                            let page = if offset > 0 {
+                                u32::try_from(offset).ok().and_then(|n| n.checked_mul(page_bytes)).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
+                            } else {
+                                0
+                            };
+                            ordered = later_writes.remove(&(*cb, page));
+                        }
+                    }
+                    // A writer copy draining an expand-delivered page is
+                    // refused: the drain path cannot be paced. The arrival
+                    // would need a GOT wait on the Writer and a DONE count
+                    // at the expand's rate, but the writer DMA runs outside
+                    // the unpacker's trip accounting and the two-core drain
+                    // hangs on silicon (receiver arrival wait never pairs).
+                    // A hang that compiles must not exist, so this refuses
+                    // loudly until the drain transport is proven.
+                    if core == Core::Writer
+                        && let Some(&cb) = plan.cb.get(&src)
+                        && expand_arrival.iter().any(|(c, _, _)| *c == cb_id(cb))
                     {
-                        let (_, site, _) = expand_done_owed.remove(pos);
+                        let _ = (at, loops.len());
+                        eprintln!(
+                            "libskamandros: {}: writer copy of {src} drains expanded {:?}, which has no paced lowering: the drain path hangs on silicon (two-core arrival never pairs), so the program is refused rather than launched into a wedge",
+                            ttStatus::TT_TODO_COLLECTIVE,
+                            cb_id(cb)
+                        );
+                        return Err(ttStatus::TT_TODO_COLLECTIVE);
+                    }
+                    copy_to(k, plan, param, loops, m, core, at, dst, src, dst_offset, src_offset, access, span)?;
+                    if ordered {
+                        drain_niu(m, Core::Reader);
+                    }
+                }
+                break 'arm;
+            }
+            // A collective is a read-side move: it publishes a page the reader
+            // segment filled. Anywhere else the program has no page to move.
+            Op::Expand { src, offset, pages, ref span, ref from } | Op::ExpandPull { src, offset, pages, ref span, ref from } => {
+                let pull = matches!(*op, Op::ExpandPull { .. });
+                let kind = if pull { "expand_pull" } else { "expand" };
+                if mover != Some(Core::Reader) {
+                    eprintln!(
+                        "libskamandros: {}: {kind} {src} with page count %{pages} needs the reader segment, but the mover is {mover:?}",
+                        ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT
+                    );
+                    return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
+                }
+                let site = *plan.expand.get(&at).ok_or_else(|| crate::status::internal_bug(format_args!("lower: an {kind} has no site")))?;
+                expand_to(k, plan, param, loops, m, site, src, offset, pages, span, from, expand_arrival, pull, packer_fill.contains(&site))?;
+                break 'arm;
+            }
+            Op::Roll { src, by, .. } => {
+                eprintln!("libskamandros: {}: roll {src} by {by:?} has no mover lowering", ttStatus::TT_TODO_COLLECTIVE);
+                return Err(ttStatus::TT_TODO_COLLECTIVE);
+            }
+            Op::Load { buffer, offset, shape: access, into } => {
+                // A seed writes an accumulator, not a value of its own: it
+                // always lands in `DstId`, in the accumulator's own rows. A block
+                // accumulator has one region per tile.
+                let seed = match into {
+                    Some(acc) => Some(dst_regs(alloc, acc)?),
+                    None => None,
+                };
+                if into.is_none() {
+                    // A scalar load is an index read: the mover evaluates it
+                    // from the page it copied, in RISC-V (see
+                    // `mover::eval_value`).
+                    if k.shape(value) == RegShape::Scalar {
+                        break 'arm;
+                    }
+                    // A vector load no datapath op reads is the mover's lane
+                    // bases: it reads one element per lane out of the page it just
+                    // copied, so no `DstId` slot ever holds it. (The movers clone
+                    // the load into their own segment to name that page, which
+                    // is why a copy's index is a second such load.)
+                    if !other_use.contains(&value) {
+                        break 'arm;
+                    }
+                }
+                let (dtype, page) = match cb_page_of(k, buffer) {
+                    Some(pair) => pair,
+                    None => {
+                        eprintln!("libskamandros: {}: load buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
+                };
+                let unit_shape = access_shape(access)?;
+                // The page's shape is its layout. A narrow value that lands in
+                // `DstId` names a page that holds the value itself, contiguous.
+                // The FPU's broadcast is different: it reads `SrcB`'s row 0 (or
+                // column 0) of each face straight out of a tile page, which is
+                // tt-metal's operand layout, so a value that only an `Src`
+                // reader consumes may name a part of a tile page.
+                // A value only an `Src` reader consumes never enters `DstId`: the
+                // unpack goes straight into `SrcA`/`SrcB` at the op that reads
+                // it, and this load only reserves the page.
+                let lands_in_dst = seed.is_some() || non_matmul_use.contains(&value) || !matmul_use.contains(&value);
+                let page_shape = unit_of(page, dtype)?.0;
+                // A block is `m * n` tile pages, whatever it lands in.
+                let block_on_tiles = page_shape == RegShape::Tile && matches!(unit_shape, RegShape::Block { .. });
+                // Which page a narrow unit may name follows its consumer
+                // (`mover::page_of`). A row or column that lands in `DstId` is a
+                // page of its own, the value contiguous, because the lane body
+                // walks it as one face's two rows; one an `Src` reader consumes
+                // keeps a tile page, because the broadcast and the Matrix Unit
+                // read row 0 of each face straight out of the tile. Neither
+                // page serves the other consumer, so a narrow page has to be
+                // the one its consumers name -- and a value read both ways has
+                // no page at all, which is refused here rather than lowered
+                // with one of the two layouts.
+                if matches!(unit_shape, RegShape::Row | RegShape::Column) {
+                    let src_read = matmul_use.contains(&value);
+                    if src_read == lands_in_dst {
+                        let _ = (at, access, page);
+                        eprintln!(
+                            "libskamandros: {}: load {value} {access:?} has no page: a matmul reads it = {src_read}, it lands in DstId = {lands_in_dst}",
+                            ttStatus::TT_TODO_ACCESS_SHAPE
+                        );
+                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                    }
+                    let want = if src_read { RegShape::Tile } else { unit_shape };
+                    if page_shape != want {
+                        let _ = (at, access, page);
+                        eprintln!(
+                            "libskamandros: {}: load {value} {access:?} names page {page:?}, but its {unit_shape:?} consumer needs {want:?}",
+                            ttStatus::TT_TODO_ACCESS_SHAPE
+                        );
+                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                    }
+                } else if page_shape != unit_shape && !block_on_tiles {
+                    let _ = (at, access, page);
+                    eprintln!(
+                        "libskamandros: {}: load {value} access {access:?} is {unit_shape:?}, but its page {page:?} is {page_shape:?}",
+                        ttStatus::TT_TODO_ACCESS_SHAPE
+                    );
+                    return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                }
+                let regs = match seed {
+                    Some(regs) => regs,
+                    None => dst_regs(alloc, owner(k, value))?,
+                };
+                // A narrow access that only an `Src` reader consumes needs no
+                // unpack at all: that op reads the page's own layout. A narrow
+                // value that lands in `DstId` is one x-run of its own element count,
+                // sixteen elements to a `DstId` row. A column has no lane layout
+                // yet.
+                if unit_shape == RegShape::Column && lands_in_dst {
+                    let _ = (at, access);
+                    eprintln!(
+                        "libskamandros: {}: load {value} of column access {access:?} lands in DstId, which has no lane layout",
+                        ttStatus::TT_TODO_ACCESS_SHAPE
+                    );
+                    return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                }
+                if !matches!(unit_shape, RegShape::Tile | RegShape::Block { .. }) && lands_in_dst && wide && dtype == crate::dtype::DType::Bf16 {
+                    // Widening is `MOVA2D`, and only its eight-row form is
+                    // modeled (`MOVA2D` on `ttsim` takes eight rows), so a
+                    // narrow bf16 row cannot be widened into a 32-bit `DstId`.
+                    let _ = (at, access);
+                    eprintln!(
+                        "libskamandros: {}: load {value} {access:?} of {dtype:?} into a wide DstId: widening is MOVA2D, which is modeled only eight rows at a time",
+                        ttStatus::TT_TODO_ACCESS_SHAPE
+                    );
+                    return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                }
+                let rows = rows_of(unit_shape, at)?;
+                let cb = cb_id(plan.cb.get(&buffer).copied().ok_or_else(|| {
+                    let _ = buffer;
+                    ttStatus::TT_ERROR_BUFFER_NOT_PLACED
+                })?);
+                if lands_in_dst {
+                    // An expand arrival consumed here: the unpack below reads
+                    // the page this expand delivered, so this load waits for
+                    // the unpacker's wake-up first, then counts itself done
+                    // after. The reader's deposit for trip t+1 waits for this
+                    // count, which is what keeps the leader's next send
+                    // behind this unpack.
+                    let arrival = expand_arrival.iter().position(|(c, _, _)| *c == cb).map(|pos| expand_arrival.remove(pos));
+                    if arrival.is_none() && expanded_cbs.contains(&cb) {
+                        eprintln!(
+                            "libskamandros: {}: load {value} of expanded {cb:?} at loop depth {} found no expand arrival: every expand pairs with one load, so this load reads a page no expand delivered and emits no GOT wait or DONE count",
+                            ttStatus::TT_INTERNAL_BUG,
+                            loops.len()
+                        );
+                        return Err(ttStatus::TT_INTERNAL_BUG);
+                    }
+                    if let Some((_, site, nest)) = arrival.as_ref() {
+                        let ops = arrival_wait_ops(k, *site, nest.len(), loops)?;
+                        if nest.len() < loops.len() {
+                            let loop_id = loops[nest.len()];
+                            loop_waits.entry(loop_id).or_default().extend(ops.into_iter().map(|op| (Core::Unpack, op)));
+                        } else {
+                            for op in ops {
+                                m.push(Core::Unpack, op);
+                            }
+                        }
+                    }
+                    let mut scratch = Pool::new(&PAGE_POOL);
+                    // The page this load names inside the cb's block: a reuse
+                    // block keeps several pages live at once, so the unpacker
+                    // cannot simply take the read pointer's page. It is
+                    // tt-metal's `fifo_page_size * tile_index`, and the index
+                    // may be a loop value.
+                    let (page_offset, page_extra) = page_offset(m, k, plan, param, loops, Core::Unpack, buffer, offset, access, &mut scratch)?;
+                    // A block is one unpack per tile: the pages after the
+                    // first, each into its own `DstId` region. tt-metal reloads
+                    // its partial band exactly this way (`load` a page of
+                    // `interm0` per tile of the subblock).
+                    // One page per tile of the access: a block reloads its
+                    // `m * n` pages, a tile one, a narrow unit its own page.
+                    // Each tile is the same sequence, so the block case is the
+                    // tile case repeated.
+                    let (bm, bn) = unit_shape.tiles();
+                    let per_tile = unit_shape.elements() / (bm * bn);
+                    let (_, _, page_bytes) = unit_of(page, dtype)?;
+                    for t in 0..bm * bn {
+                        let reg = regs[usize::from(t as u16)];
+                        let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
+                        if wide && dtype == crate::dtype::DType::Bf16 {
+                            widen_tile(m, cb, dtype, per_tile, po, pe, reg)?;
+                        } else {
+                            unpack_tile(m, cb, dtype, per_tile, po, pe, reg)?;
+                        }
+                    }
+                    // An expand arrival consumed here: the unpack above ran,
+                    // so count it done for the site's next trip. The reader's
+                    // deposit for trip t+1 waits for this count, which is what
+                    // keeps the leader's next send behind this unpack.
+                    if let Some((_, site, _)) = arrival {
                         let mut words = Vec::new();
-                        let mut scratch = Pool::new(&SCRATCH);
                         let sbase = site_base(&mut words, &mut scratch, site)?;
                         let done = scratch.take()?;
                         site_addr(&mut words, done, sbase, SITE_DONE)?;
@@ -2631,642 +2946,300 @@ pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
                         scratch.give(done);
                         scratch.give(sbase);
                         for op in words {
-                            m.push(core, op);
+                            m.push(Core::Unpack, op);
                         }
                     }
-                    m.push(core, op);
-                    break 'arm;
                 }
-                Op::Reserve { cb, n } | Op::Push { cb, n } => {
-                    let cb = cb_id(*plan.cb.get(&cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?);
-                    let op = if matches!(*op, Op::Reserve { .. }) {
-                        Op::CbReserve { cb, n }
-                    } else {
-                        Op::CbPush { cb, n }
-                    };
-                    let core = match mover {
-                        Some(Core::Reader) => Core::Reader,
-                        _ => Core::Pack,
-                    };
-                    if matches!(op, Op::CbPush { .. }) && core == Core::Reader {
-                        drain_niu(&mut m, core);
-                    }
-                    m.push(core, op.clone());
-                    // A push publishing an expand's page raises the packer's fill
-                    // signal for the expand's site, on this same core, right after
-                    // the push: the leader's send waits for it, so the multicast
-                    // always reads the page this push published. Which sites this
-                    // push fills is claimed up front (the k-th expand of its cb
-                    // pairs with the k-th push, in program order); the arrival
-                    // FIFO is the load arm's alone, so this hook never consumes
-                    // it. The scratch pool is the core's own: the mover pool
-                    // overlaps the compute roles' loop counters (`A7` is their
-                    // second level), and the compute scratch overlaps the movers'
-                    // (`A2` is their first), so the wrong pool destroys the
-                    // enclosing loop and wedges the tile.
-                    if matches!(op, Op::CbPush { .. })
-                        && let Some(sites) = push_sites.get(&at)
-                    {
-                        let pool_regs = match core {
-                            Core::Reader => &MOVER_POOL[..],
-                            _ => &SCRATCH[..],
-                        };
-                        let mut pool = Pool::new(pool_regs);
-                        let mut words = Vec::new();
-                        for site in sites {
-                            let sbase = site_base(&mut words, &mut pool, *site)?;
-                            let packed = pool.take()?;
-                            site_addr(&mut words, packed, sbase, SITE_PACKED)?;
-                            incr_word(&mut words, &mut pool, packed)?;
-                            pool.give(packed);
-                            pool.give(sbase);
-                        }
-                        for op in words {
-                            m.push(core, op);
-                        }
-                    }
-                    break 'arm;
-                }
-                Op::Copy { dst, src, dst_offset, src_offset, shape: access, ref span } => {
-                    if strips.tails.contains(&at) {
-                        break 'arm;
-                    }
-                    if let Some(strip) = strips.heads.get(&at) {
-                        if mover != Some(Core::Reader) {
-                            eprintln!(
-                                "libskamandros: {}: stripped copy {at} is outside the reader segment, but the mover is {mover:?}",
-                                ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT
-                            );
-                            return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
-                        }
-                        strip_to(k, plan, param, &loops, &mut m, strip, access)?;
-                        break 'arm;
-                    }
-                    if let Some(core) = mover {
-                        // The pair of writes into one cb page: drain after the
-                        // first, so the second's response is what the page holds
-                        // (`later_writes` explains the ordering). The barrier is
-                        // free in the shape that needs it — one `readsflushed` in
-                        // the prologue, and a reader whose copies are all distinct
-                        // pages keeps byte-identical code.
-                        let mut ordered = false;
-                        if core == Core::Reader {
-                            if let (Op::CbId { dtype, page, .. }, Some(cb)) = (k.at(dst), plan.cb.get(&dst)) {
-                                let (_, _, page_bytes) = crate::dtype::unit_of(*page, *dtype)?;
-                                let offset = k.const_i32(dst_offset).unwrap_or(0);
-                                let page = if offset > 0 {
-                                    u32::try_from(offset).ok().and_then(|n| n.checked_mul(page_bytes)).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?
-                                } else {
-                                    0
-                                };
-                                ordered = later_writes.remove(&(*cb, page));
-                            }
-                        }
-                        // A writer copy draining an expand-delivered page is
-                        // refused: the drain path cannot be paced. The arrival
-                        // would need a GOT wait on the Writer and a DONE count
-                        // at the expand's rate, but the writer DMA runs outside
-                        // the unpacker's trip accounting and the two-core drain
-                        // hangs on silicon (receiver arrival wait never pairs).
-                        // A hang that compiles must not exist, so this refuses
-                        // loudly until the drain transport is proven.
-                        if core == Core::Writer
-                            && let Some(&cb) = plan.cb.get(&src)
-                            && expand_arrival.iter().any(|(c, _, _)| *c == cb_id(cb))
-                        {
-                            let _ = (at, loops.len());
-                            eprintln!(
-                                "libskamandros: {}: writer copy of {src} drains expanded {:?}, which has no paced lowering: the drain path hangs on silicon (two-core arrival never pairs), so the program is refused rather than launched into a wedge",
-                                ttStatus::TT_TODO_COLLECTIVE,
-                                cb_id(cb)
-                            );
-                            return Err(ttStatus::TT_TODO_COLLECTIVE);
-                        }
-                        copy_to(k, plan, param, &loops, &mut m, core, at, dst, src, dst_offset, src_offset, access, span)?;
-                        if ordered {
-                            drain_niu(&mut m, Core::Reader);
-                        }
-                    }
-                    break 'arm;
-                }
-                // A collective is a read-side move: it publishes a page the reader
-                // segment filled. Anywhere else the program has no page to move.
-                Op::Expand { src, offset, pages, ref span, ref from } | Op::ExpandPull { src, offset, pages, ref span, ref from } => {
-                    let pull = matches!(*op, Op::ExpandPull { .. });
-                    let kind = if pull { "expand_pull" } else { "expand" };
-                    if mover != Some(Core::Reader) {
+                // A `matmul` operand's page is waited for and released by its
+                // own `wait`/`pop` ops.
+                let _ = rows;
+                let _ = offset;
+            }
+            Op::Store { src, buffer, offset, shape: access, add } => {
+                // An accumulator is written in place in `DstId`, not packed: the
+                // only form the verifier admits is a fill from a constant of
+                // the accumulator's own dtype, and the SFPU writes it row by
+                // row.
+                if k.is_acc(buffer) {
+                    // `+=` is the packer adding into a cb page; an accumulator
+                    // is written in `DstId` by the SFPU, which has no accumulate
+                    // form here.
+                    if add {
+                        let _ = (at, src);
                         eprintln!(
-                            "libskamandros: {}: {kind} {src} with page count %{pages} needs the reader segment, but the mover is {mover:?}",
-                            ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT
-                        );
-                        return Err(ttStatus::TT_ERROR_COLLECTIVE_PLACEMENT);
-                    }
-                    let site = *plan.expand.get(&at).ok_or_else(|| crate::status::internal_bug(format_args!("lower: an {kind} has no site")))?;
-                    expand_to(k, plan, param, &loops, &mut m, site, src, offset, pages, span, from, &mut expand_arrival, pull, packer_fill.contains(&site))?;
-                    break 'arm;
-                }
-                Op::Roll { src, by, .. } => {
-                    eprintln!("libskamandros: {}: roll {src} by {by:?} has no mover lowering", ttStatus::TT_TODO_COLLECTIVE);
-                    return Err(ttStatus::TT_TODO_COLLECTIVE);
-                }
-                Op::Load { buffer, offset, shape: access, into } => {
-                    // A seed writes an accumulator, not a value of its own: it
-                    // always lands in `DstId`, in the accumulator's own rows. A block
-                    // accumulator has one region per tile.
-                    let seed = match into {
-                        Some(acc) => Some(dst_regs(alloc, acc)?),
-                        None => None,
-                    };
-                    if into.is_none() {
-                        // A scalar load is an index read: the mover evaluates it
-                        // from the page it copied, in RISC-V (see
-                        // `mover::eval_value`).
-                        if k.shape(value) == RegShape::Scalar {
-                            break 'arm;
-                        }
-                        // A vector load no datapath op reads is the mover's lane
-                        // bases: it reads one element per lane out of the page it just
-                        // copied, so no `DstId` slot ever holds it. (The movers clone
-                        // the load into their own segment to name that page, which
-                        // is why a copy's index is a second such load.)
-                        if !other_use.contains(&value) {
-                            break 'arm;
-                        }
-                    }
-                    let (dtype, page) = match cb_page_of(k, buffer) {
-                        Some(pair) => pair,
-                        None => {
-                            eprintln!("libskamandros: {}: load buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
-                            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
-                        }
-                    };
-                    let unit_shape = access_shape(access)?;
-                    // The page's shape is its layout. A narrow value that lands in
-                    // `DstId` names a page that holds the value itself, contiguous.
-                    // The FPU's broadcast is different: it reads `SrcB`'s row 0 (or
-                    // column 0) of each face straight out of a tile page, which is
-                    // tt-metal's operand layout, so a value that only an `Src`
-                    // reader consumes may name a part of a tile page.
-                    // A value only an `Src` reader consumes never enters `DstId`: the
-                    // unpack goes straight into `SrcA`/`SrcB` at the op that reads
-                    // it, and this load only reserves the page.
-                    let lands_in_dst = seed.is_some() || non_matmul_use.contains(&value) || !matmul_use.contains(&value);
-                    let page_shape = unit_of(page, dtype)?.0;
-                    // A block is `m * n` tile pages, whatever it lands in.
-                    let block_on_tiles = page_shape == RegShape::Tile && matches!(unit_shape, RegShape::Block { .. });
-                    // Which page a narrow unit may name follows its consumer
-                    // (`mover::page_of`). A row or column that lands in `DstId` is a
-                    // page of its own, the value contiguous, because the lane body
-                    // walks it as one face's two rows; one an `Src` reader consumes
-                    // keeps a tile page, because the broadcast and the Matrix Unit
-                    // read row 0 of each face straight out of the tile. Neither
-                    // page serves the other consumer, so a narrow page has to be
-                    // the one its consumers name -- and a value read both ways has
-                    // no page at all, which is refused here rather than lowered
-                    // with one of the two layouts.
-                    if matches!(unit_shape, RegShape::Row | RegShape::Column) {
-                        let src_read = matmul_use.contains(&value);
-                        if src_read == lands_in_dst {
-                            let _ = (at, access, page);
-                            eprintln!(
-                                "libskamandros: {}: load {value} {access:?} has no page: a matmul reads it = {src_read}, it lands in DstId = {lands_in_dst}",
-                                ttStatus::TT_TODO_ACCESS_SHAPE
-                            );
-                            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-                        }
-                        let want = if src_read { RegShape::Tile } else { unit_shape };
-                        if page_shape != want {
-                            let _ = (at, access, page);
-                            eprintln!(
-                                "libskamandros: {}: load {value} {access:?} names page {page:?}, but its {unit_shape:?} consumer needs {want:?}",
-                                ttStatus::TT_TODO_ACCESS_SHAPE
-                            );
-                            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-                        }
-                    } else if page_shape != unit_shape && !block_on_tiles {
-                        let _ = (at, access, page);
-                        eprintln!(
-                            "libskamandros: {}: load {value} access {access:?} is {unit_shape:?}, but its page {page:?} is {page_shape:?}",
-                            ttStatus::TT_TODO_ACCESS_SHAPE
-                        );
-                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-                    }
-                    let regs = match seed {
-                        Some(regs) => regs,
-                        None => dst_regs(alloc, owner(k, value))?,
-                    };
-                    // A narrow access that only an `Src` reader consumes needs no
-                    // unpack at all: that op reads the page's own layout. A narrow
-                    // value that lands in `DstId` is one x-run of its own element count,
-                    // sixteen elements to a `DstId` row. A column has no lane layout
-                    // yet.
-                    if unit_shape == RegShape::Column && lands_in_dst {
-                        let _ = (at, access);
-                        eprintln!(
-                            "libskamandros: {}: load {value} of column access {access:?} lands in DstId, which has no lane layout",
-                            ttStatus::TT_TODO_ACCESS_SHAPE
-                        );
-                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-                    }
-                    if !matches!(unit_shape, RegShape::Tile | RegShape::Block { .. }) && lands_in_dst && wide && dtype == crate::dtype::DType::Bf16 {
-                        // Widening is `MOVA2D`, and only its eight-row form is
-                        // modeled (`MOVA2D` on `ttsim` takes eight rows), so a
-                        // narrow bf16 row cannot be widened into a 32-bit `DstId`.
-                        let _ = (at, access);
-                        eprintln!(
-                            "libskamandros: {}: load {value} {access:?} of {dtype:?} into a wide DstId: widening is MOVA2D, which is modeled only eight rows at a time",
-                            ttStatus::TT_TODO_ACCESS_SHAPE
-                        );
-                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-                    }
-                    let rows = rows_of(unit_shape, at)?;
-                    let cb = cb_id(plan.cb.get(&buffer).copied().ok_or_else(|| {
-                        let _ = buffer;
-                        ttStatus::TT_ERROR_BUFFER_NOT_PLACED
-                    })?);
-                    if lands_in_dst {
-                        // An expand arrival consumed here: the unpack below reads
-                        // the page this expand delivered, so this load waits for
-                        // the unpacker's wake-up first, then counts itself done
-                        // after. The reader's deposit for trip t+1 waits for this
-                        // count, which is what keeps the leader's next send
-                        // behind this unpack.
-                        let arrival = expand_arrival.iter().position(|(c, _, _)| *c == cb).map(|pos| expand_arrival.remove(pos));
-                        if arrival.is_none() && expanded_cbs.contains(&cb) {
-                            eprintln!(
-                                "libskamandros: {}: load {value} of expanded {cb:?} at loop depth {} found no expand arrival: every expand pairs with one load, so this load reads a page no expand delivered and emits no GOT wait or DONE count",
-                                ttStatus::TT_INTERNAL_BUG,
-                                loops.len()
-                            );
-                            return Err(ttStatus::TT_INTERNAL_BUG);
-                        }
-                        if let Some((_, site, nest)) = arrival.as_ref() {
-                            let ops = arrival_wait_ops(k, *site, nest.len(), &compute_loop_at)?;
-                            if nest.len() < compute_loop_at.len() {
-                                let loop_id = compute_loop_at[nest.len()];
-                                loop_waits.entry(loop_id).or_default().extend(ops.into_iter().map(|op| (Core::Unpack, op)));
-                            } else {
-                                for op in ops {
-                                    m.push(Core::Unpack, op);
-                                }
-                            }
-                        }
-                        let mut scratch = Pool::new(&PAGE_POOL);
-                        // The page this load names inside the cb's block: a reuse
-                        // block keeps several pages live at once, so the unpacker
-                        // cannot simply take the read pointer's page. It is
-                        // tt-metal's `fifo_page_size * tile_index`, and the index
-                        // may be a loop value.
-                        let (page_offset, page_extra) = page_offset(&mut m, k, plan, param, &loops, Core::Unpack, buffer, offset, access, &mut scratch)?;
-                        // A block is one unpack per tile: the pages after the
-                        // first, each into its own `DstId` region. tt-metal reloads
-                        // its partial band exactly this way (`load` a page of
-                        // `interm0` per tile of the subblock).
-                        // One page per tile of the access: a block reloads its
-                        // `m * n` pages, a tile one, a narrow unit its own page.
-                        // Each tile is the same sequence, so the block case is the
-                        // tile case repeated.
-                        let (bm, bn) = unit_shape.tiles();
-                        let per_tile = unit_shape.elements() / (bm * bn);
-                        let (_, _, page_bytes) = unit_of(page, dtype)?;
-                        for t in 0..bm * bn {
-                            let reg = regs[usize::from(t as u16)];
-                            let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
-                            if wide && dtype == crate::dtype::DType::Bf16 {
-                                widen_tile(&mut m, cb, dtype, per_tile, po, pe, reg)?;
-                            } else {
-                                unpack_tile(&mut m, cb, dtype, per_tile, po, pe, reg)?;
-                            }
-                        }
-                        // An expand arrival consumed here: the unpack above ran,
-                        // so count it done for the site's next trip. The reader's
-                        // deposit for trip t+1 waits for this count, which is what
-                        // keeps the leader's next send behind this unpack.
-                        if let Some((_, site, _)) = arrival {
-                            let mut words = Vec::new();
-                            let sbase = site_base(&mut words, &mut scratch, site)?;
-                            let done = scratch.take()?;
-                            site_addr(&mut words, done, sbase, SITE_DONE)?;
-                            incr_word(&mut words, &mut scratch, done)?;
-                            scratch.give(done);
-                            scratch.give(sbase);
-                            for op in words {
-                                m.push(Core::Unpack, op);
-                            }
-                        }
-                    }
-                    // A `matmul` operand's page is waited for and released by its
-                    // own `wait`/`pop` ops.
-                    let _ = rows;
-                    let _ = offset;
-                }
-                Op::Store { src, buffer, offset, shape: access, add } => {
-                    // An accumulator is written in place in `DstId`, not packed: the
-                    // only form the verifier admits is a fill from a constant of
-                    // the accumulator's own dtype, and the SFPU writes it row by
-                    // row.
-                    if k.is_acc(buffer) {
-                        // `+=` is the packer adding into a cb page; an accumulator
-                        // is written in `DstId` by the SFPU, which has no accumulate
-                        // form here.
-                        if add {
-                            let _ = (at, src);
-                            eprintln!(
-                                "libskamandros: {}: store += into accumulator {buffer} does not exist: an accumulator is filled from a constant in DstId, not accumulated",
-                                ttStatus::TT_TODO_ACC_STORE
-                            );
-                            return Err(ttStatus::TT_TODO_ACC_STORE);
-                        }
-                        // A narrow accumulator still fills a whole tile region; a
-                        // block names its `m x n` tiles and is filled tile by tile.
-                        let acc_shape = k.shape(buffer);
-                        let wanted = match acc_shape {
-                            RegShape::Block { .. } => acc_shape,
-                            _ => RegShape::Tile,
-                        };
-                        if access_shape(access)? != wanted {
-                            let _ = (at, access);
-                            eprintln!(
-                                "libskamandros: {}: store to accumulator {buffer} of {acc_shape:?} with access {access:?} does not name {wanted:?}",
-                                ttStatus::TT_TODO_ACCESS_SHAPE
-                            );
-                            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-                        }
-                        let (bits, from) = match *k.at(src) {
-                            Op::Const { bits, dtype, .. } => (bits, dtype),
-                            _ => {
-                                let _ = src;
-                                eprintln!(
-                                    "libskamandros: {}: store to accumulator {buffer} from {src}, which is {:?}, not a const",
-                                    ttStatus::TT_TODO_ACC_STORE,
-                                    k.at(src)
-                                );
-                                return Err(ttStatus::TT_TODO_ACC_STORE);
-                            }
-                        };
-                        let acc_dtype = k.dtype(buffer);
-                        if from != acc_dtype {
-                            let _ = (from, acc_dtype);
-                            eprintln!(
-                                "libskamandros: {}: store to accumulator {buffer}: const {src} is {from:?}, but the accumulator is {acc_dtype:?}",
-                                ttStatus::TT_TODO_ACC_STORE
-                            );
-                            return Err(ttStatus::TT_TODO_ACC_STORE);
-                        }
-                        // The lane is one 32-bit image: a bf16 element widens to it.
-                        let bits = lane_image(from, bits);
-                        let rows = rows_of(RegShape::Tile, at)?;
-                        let regs = dst_regs(alloc, buffer)?;
-                        // A clean accumulator section is one `ZEROACC` on the
-                        // Matrix Unit, not a row sweep: tt-metal's math-side arm of
-                        // the acquire/commit/release protocol
-                        // (`_llk_math_clear_dest_section_`,
-                        // `llk_math_common.h:117-136`) clears the whole `DstId` or
-                        // the active 16-bit half, and the packer's arm
-                        // (`_llk_pack_dest_section_done_`, `llk_pack_common.h:61-80`)
-                        // does the same on release. `ZEROACC` only names the whole
-                        // bank or an aligned half, so it is used when the fill's
-                        // region is exactly one of those; any other region keeps
-                        // the row-by-row `SFPSTORE` sweep, which is the
-                        // `zeroacc_face_by_row` shape (`llk_math_eltwise_binary.h:356-376`).
-                        // `reg_sync` places the wait for a packer that still reads
-                        // the region, both arms alike.
-                        let slots = u32::from(m.dst_slots());
-                        let consecutive = regs.iter().enumerate().all(|(i, reg)| u32::from(*reg) == u32::from(regs[0]) + i as u32);
-                        // No half-section form: `ZEROACC`'s half is selected by the
-                        // hardware's dest-section parity, which flips at every
-                        // section-done sync this program emits — the lowering does
-                        // not track it, so a half fill can zero the wrong half and
-                        // leave the accumulator's other half stale (measured:
-                        // tile-path accumulation doubles every other launch).
-                        // The sweep below names absolute rows.
-                        // Full clear whenever the region is at least half the
-                        // Dst: the half form's section is selected by hardware
-                        // dest-section parity, which flips at sync points the
-                        // lowering does not count, so it can zero the wrong half
-                        // (measured: accumulation across launches on card).
-                        let clear = if consecutive && regs.len() * 2 >= slots as usize {
-                            Some(Op::ZeroaccAll { reg: regs[0] })
-                        } else {
-                            None
-                        };
-                        match clear {
-                            Some(op) => m.push(Core::Math, op),
-                            None => {
-                                if m.dst_is_16_bit {
-                                    // tt-metal's `zeroacc_face_by_row`
-                                    // (`llk_math_eltwise_binary.h:363-381`, 16-bit
-                                    // banks only): one ZEROACC(CLR_SPECIFIC) per
-                                    // row under ADDR_MOD_1 (dest.incr = 0,
-                                    // programmed here), DEST_TARGET at each
-                                    // register in turn. The SFPSTORE sweep this
-                                    // replaces used absolute Imm10 rows, which the
-                                    // simulator models absolutely but silicon does
-                                    // not (measured: multi-register fills left odd
-                                    // registers stale on the card, exact in sim).
-                                    m.push(
-                                        Core::Math,
-                                        thread_word(&[
-                                            (thread::ADDR_MOD_DST_SEC1_DestIncr, 0u16),
-                                            (thread::ADDR_MOD_DST_SEC1_DestCR, 0),
-                                            (thread::ADDR_MOD_DST_SEC1_DestClear, 0),
-                                        ])?,
-                                    );
-                                    for reg in regs {
-                                        for row in (0..rows).step_by(16) {
-                                            m.push(Core::Math, Op::ZeroaccSpecific { reg, row });
-                                        }
-                                    }
-                                } else {
-                                    // 32-bit banks keep the SFPSTORE sweep: tt-metal's
-                                    // per-row clear is restricted to 16-bit banks
-                                    // (`bank_is_16bit` gate above), and the sweep is
-                                    // exact there (measured: f32 fills pass on card).
-                                    m.push(Core::Math, Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0));
-                                    m.push(Core::Math, Op::lane_const(LRegId(0), bits));
-                                    m.push(
-                                        Core::Math,
-                                        thread_word(&[
-                                            (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
-                                            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
-                                            (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
-                                        ])?,
-                                    );
-                                    for reg in regs {
-                                        for row in (0..rows).step_by(2) {
-                                            m.push(Core::Math, Op::sfpstore(LRegId(0), reg, row, acc_dtype));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let _ = (offset, src);
-                        // An accumulator store never reads a CB page, but a page
-                        // this instruction was the last reader of is released here
-                        // exactly like the packed path's.
-                        break 'arm;
-                    }
-                    // `+=` is the packer's L1 accumulate: it adds the value in
-                    // `DstId` into the page. Only an accumulator is a defined value
-                    // for it; a store of anything else is an overwrite.
-                    if add && !k.is_acc(src) {
-                        let _ = at;
-                        eprintln!(
-                            "libskamandros: {}: store += from {src} ({:?}), which is not an accumulator; only the packer's accumulated store writes a DstId value into L1",
-                            ttStatus::TT_TODO_ACC_STORE,
-                            k.at(src)
+                            "libskamandros: {}: store += into accumulator {buffer} does not exist: an accumulator is filled from a constant in DstId, not accumulated",
+                            ttStatus::TT_TODO_ACC_STORE
                         );
                         return Err(ttStatus::TT_TODO_ACC_STORE);
                     }
-                    let (dtype, page) = match cb_page_of(k, buffer) {
-                        Some(pair) => pair,
-                        None => {
-                            eprintln!("libskamandros: {}: store buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
-                            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
-                        }
+                    // A narrow accumulator still fills a whole tile region; a
+                    // block names its `m x n` tiles and is filled tile by tile.
+                    let acc_shape = k.shape(buffer);
+                    let wanted = match acc_shape {
+                        RegShape::Block { .. } => acc_shape,
+                        _ => RegShape::Tile,
                     };
-                    let unit_shape = access_shape(access)?;
-                    // The page's shape is its layout, as on the load side.
-                    // A block accumulator spills as its `m * n` pages: one pack
-                    // per tile, the cb's circular-buffer operation stated by the buffer's `block`.
-                    // tt-metal's `interm0`/`out_dfb` band is written the same way
-                    // (`pack_tile` per tile of `out_subblock_num_tiles`).
-                    // A cb's page is one unit; a block access names `m * n` of
-                    // them, so a block stores into tile pages whatever the cb's
-                    // own page shape.
-                    let (bm, bn) = unit_shape.tiles();
-                    let block = matches!(unit_shape, RegShape::Block { .. });
-                    if unit_of(page, dtype)?.0 != unit_shape && !(block && unit_of(page, dtype)?.0 == RegShape::Tile) {
-                        let _ = (at, access, page);
+                    if access_shape(access)? != wanted {
+                        let _ = (at, access);
                         eprintln!(
-                            "libskamandros: {}: store of {value} with access {access:?} ({unit_shape:?}) does not fit cb page {page:?} of {dtype:?}",
+                            "libskamandros: {}: store to accumulator {buffer} of {acc_shape:?} with access {access:?} does not name {wanted:?}",
                             ttStatus::TT_TODO_ACCESS_SHAPE
                         );
                         return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                     }
-                    // A column has no pack form yet: its 32 elements are one lane
-                    // column of a tile, not a run the packer writes.
-                    if unit_shape == RegShape::Column {
-                        let _ = (at, access);
-                        eprintln!("libskamandros: {}: store of {value} with column access {access:?} has no pack run", ttStatus::TT_TODO_ACCESS_SHAPE);
-                        return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                    let (bits, from) = match *k.at(src) {
+                        Op::Const { bits, dtype, .. } => (bits, dtype),
+                        _ => {
+                            let _ = src;
+                            eprintln!(
+                                "libskamandros: {}: store to accumulator {buffer} from {src}, which is {:?}, not a const",
+                                ttStatus::TT_TODO_ACC_STORE,
+                                k.at(src)
+                            );
+                            return Err(ttStatus::TT_TODO_ACC_STORE);
+                        }
+                    };
+                    let acc_dtype = k.dtype(buffer);
+                    if from != acc_dtype {
+                        let _ = (from, acc_dtype);
+                        eprintln!(
+                            "libskamandros: {}: store to accumulator {buffer}: const {src} is {from:?}, but the accumulator is {acc_dtype:?}",
+                            ttStatus::TT_TODO_ACC_STORE
+                        );
+                        return Err(ttStatus::TT_TODO_ACC_STORE);
                     }
-                    // A narrow value is packed as its own rows: the packer's
-                    // `SETADCX` run is sixteen elements and the row mask names the
-                    // two `DstId` rows the value occupies.
-                    let rows = rows_of(unit_shape, at)?;
-                    let cb = cb_id(plan.cb.get(&buffer).copied().ok_or_else(|| {
-                        let _ = buffer;
-                        ttStatus::TT_ERROR_BUFFER_NOT_PLACED
-                    })?);
-                    // The cb's `reserve`/`push` are the ops `add_movers` placed
-                    // around this store. The `DstId` semaphore is `reg_sync`'s: the
-                    // math thread has published the section and the packer reads it
-                    // here.
-                    // The page the store names inside the cb's block: the
-                    // packer's base is the write pointer, and a block's pages are
-                    // contiguous from it, exactly as the unpacker's read side is.
-                    let mut scratch = Pool::new(&PAGE_POOL);
-                    let (page_offset, page_extra) = page_offset(&mut m, k, plan, param, &loops, Core::Pack, buffer, offset, access, &mut scratch)?;
-                    m.push(
-                        Core::Pack,
-                        Op::SetPackConfig {
-                            dtype,
-                            // A pack of a reduced accumulator carries the reduce's
-                            // edge mask; every other pack keeps the whole tile.
-                            mask: acc_mask[&owner(k, src)],
-                            l1_acc: add,
-                        },
-                    );
-                    // One page per tile of the access: `m * n` pages for a block,
-                    // one for a tile or a narrow unit.
-                    let regs = dst_regs(alloc, owner(k, src))?;
-                    let (_, _, page_bytes) = unit_of(page, dtype)?;
-                    if page_bytes % 16 != 0 {
-                        return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
-                    }
-                    for t in 0..bm * bn {
-                        let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
-                        m.push(Core::Pack, Op::set_pack_offset(regs[usize::from(t as u16)], 0));
-                        // Every tile rewrites its destination absolutely, as
-                        // tt-metal's `_llk_pack_` does (`program_packer_destination`
-                        // per tile, `llk_pack.h:600`). The GPR `ADDDMAREG` walk
-                        // raced the packer's destination latch on silicon
-                        // (measured: odd tiles stale on the card, exact in sim,
-                        // 2026-12-15). Quasar advances nothing here: its
-                        // `PackRows` walk (`PACR0_TILE_INC`) moves the L1 tile.
-                        match m.target {
-                            Target::Quasar => {
-                                if t == 0 {
-                                    push_pack_base(&mut m, cb, po, pe)?;
+                    // The lane is one 32-bit image: a bf16 element widens to it.
+                    let bits = lane_image(from, bits);
+                    let rows = rows_of(RegShape::Tile, at)?;
+                    let regs = dst_regs(alloc, buffer)?;
+                    // A clean accumulator section is one `ZEROACC` on the
+                    // Matrix Unit, not a row sweep: tt-metal's math-side arm of
+                    // the acquire/commit/release protocol
+                    // (`_llk_math_clear_dest_section_`,
+                    // `llk_math_common.h:117-136`) clears the whole `DstId` or
+                    // the active 16-bit half, and the packer's arm
+                    // (`_llk_pack_dest_section_done_`, `llk_pack_common.h:61-80`)
+                    // does the same on release. `ZEROACC` only names the whole
+                    // bank or an aligned half, so it is used when the fill's
+                    // region is exactly one of those; any other region keeps
+                    // the row-by-row `SFPSTORE` sweep, which is the
+                    // `zeroacc_face_by_row` shape (`llk_math_eltwise_binary.h:356-376`).
+                    // `reg_sync` places the wait for a packer that still reads
+                    // the region, both arms alike.
+                    let slots = u32::from(m.dst_slots());
+                    let consecutive = regs.iter().enumerate().all(|(i, reg)| u32::from(*reg) == u32::from(regs[0]) + i as u32);
+                    // No half-section form: `ZEROACC`'s half is selected by the
+                    // hardware's dest-section parity, which flips at every
+                    // section-done sync this program emits — the lowering does
+                    // not track it, so a half fill can zero the wrong half and
+                    // leave the accumulator's other half stale (measured:
+                    // tile-path accumulation doubles every other launch).
+                    // The sweep below names absolute rows.
+                    // Full clear whenever the region is at least half the
+                    // Dst: the half form's section is selected by hardware
+                    // dest-section parity, which flips at sync points the
+                    // lowering does not count, so it can zero the wrong half
+                    // (measured: accumulation across launches on card).
+                    let clear = if consecutive && regs.len() * 2 >= slots as usize {
+                        Some(Op::ZeroaccAll { reg: regs[0] })
+                    } else {
+                        None
+                    };
+                    match clear {
+                        Some(op) => m.push(Core::Math, op),
+                        None => {
+                            if m.dst_is_16_bit {
+                                // tt-metal's `zeroacc_face_by_row`
+                                // (`llk_math_eltwise_binary.h:363-381`, 16-bit
+                                // banks only): one ZEROACC(CLR_SPECIFIC) per
+                                // row under ADDR_MOD_1 (dest.incr = 0,
+                                // programmed here), DEST_TARGET at each
+                                // register in turn. The SFPSTORE sweep this
+                                // replaces used absolute Imm10 rows, which the
+                                // simulator models absolutely but silicon does
+                                // not (measured: multi-register fills left odd
+                                // registers stale on the card, exact in sim).
+                                m.push(
+                                    Core::Math,
+                                    thread_word(&[
+                                        (thread::ADDR_MOD_DST_SEC1_DestIncr, 0u16),
+                                        (thread::ADDR_MOD_DST_SEC1_DestCR, 0),
+                                        (thread::ADDR_MOD_DST_SEC1_DestClear, 0),
+                                    ])?,
+                                );
+                                for reg in regs {
+                                    for row in (0..rows).step_by(16) {
+                                        m.push(Core::Math, Op::ZeroaccSpecific { reg, row });
+                                    }
+                                }
+                            } else {
+                                // 32-bit banks keep the SFPSTORE sweep: tt-metal's
+                                // per-row clear is restricted to 16-bit banks
+                                // (`bank_is_16bit` gate above), and the sweep is
+                                // exact there (measured: f32 fills pass on card).
+                                m.push(Core::Math, Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0));
+                                m.push(Core::Math, Op::lane_const(LRegId(0), bits));
+                                m.push(
+                                    Core::Math,
+                                    thread_word(&[
+                                        (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
+                                        (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
+                                        (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
+                                    ])?,
+                                );
+                                for reg in regs {
+                                    for row in (0..rows).step_by(2) {
+                                        m.push(Core::Math, Op::sfpstore(LRegId(0), reg, row, acc_dtype));
+                                    }
                                 }
                             }
-                            Target::Blackhole => push_pack_base(&mut m, cb, po, pe)?,
                         }
-                        m.push(Core::Pack, Op::PackRows { rows, last: true });
                     }
+                    let _ = (offset, src);
+                    // An accumulator store never reads a CB page, but a page
+                    // this instruction was the last reader of is released here
+                    // exactly like the packed path's.
+                    break 'arm;
                 }
-                Op::Matmul { .. } | Op::Sum { .. }
-                    if matches!(*op, Op::Matmul { .. }) || {
-                        let acc = match *op {
-                            Op::Sum { acc, .. } => acc,
-                            _ => unreachable!(),
-                        };
-                        crate::dtype::ReduceDim::of(k.shape(acc)) == Some(crate::dtype::ReduceDim::Row)
-                    } =>
-                {
-                    let operands: Vec<OpId> = match *op {
-                        Op::Matmul { a, b, .. } => vec![a, b],
-                        Op::Sum { x, s, .. } => vec![x, s],
+                // `+=` is the packer's L1 accumulate: it adds the value in
+                // `DstId` into the page. Only an accumulator is a defined value
+                // for it; a store of anything else is an overwrite.
+                if add && !k.is_acc(src) {
+                    let _ = at;
+                    eprintln!(
+                        "libskamandros: {}: store += from {src} ({:?}), which is not an accumulator; only the packer's accumulated store writes a DstId value into L1",
+                        ttStatus::TT_TODO_ACC_STORE,
+                        k.at(src)
+                    );
+                    return Err(ttStatus::TT_TODO_ACC_STORE);
+                }
+                let (dtype, page) = match cb_page_of(k, buffer) {
+                    Some(pair) => pair,
+                    None => {
+                        eprintln!("libskamandros: {}: store buffer {buffer} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
+                };
+                let unit_shape = access_shape(access)?;
+                // The page's shape is its layout, as on the load side.
+                // A block accumulator spills as its `m * n` pages: one pack
+                // per tile, the cb's circular-buffer operation stated by the buffer's `block`.
+                // tt-metal's `interm0`/`out_dfb` band is written the same way
+                // (`pack_tile` per tile of `out_subblock_num_tiles`).
+                // A cb's page is one unit; a block access names `m * n` of
+                // them, so a block stores into tile pages whatever the cb's
+                // own page shape.
+                let (bm, bn) = unit_shape.tiles();
+                let block = matches!(unit_shape, RegShape::Block { .. });
+                if unit_of(page, dtype)?.0 != unit_shape && !(block && unit_of(page, dtype)?.0 == RegShape::Tile) {
+                    let _ = (at, access, page);
+                    eprintln!(
+                        "libskamandros: {}: store of {value} with access {access:?} ({unit_shape:?}) does not fit cb page {page:?} of {dtype:?}",
+                        ttStatus::TT_TODO_ACCESS_SHAPE
+                    );
+                    return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                }
+                // A column has no pack form yet: its 32 elements are one lane
+                // column of a tile, not a run the packer writes.
+                if unit_shape == RegShape::Column {
+                    let _ = (at, access);
+                    eprintln!("libskamandros: {}: store of {value} with column access {access:?} has no pack run", ttStatus::TT_TODO_ACCESS_SHAPE);
+                    return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                }
+                // A narrow value is packed as its own rows: the packer's
+                // `SETADCX` run is sixteen elements and the row mask names the
+                // two `DstId` rows the value occupies.
+                let rows = rows_of(unit_shape, at)?;
+                let cb = cb_id(plan.cb.get(&buffer).copied().ok_or_else(|| {
+                    let _ = buffer;
+                    ttStatus::TT_ERROR_BUFFER_NOT_PLACED
+                })?);
+                // The cb's `reserve`/`push` are the ops `add_movers` placed
+                // around this store. The `DstId` semaphore is `reg_sync`'s: the
+                // math thread has published the section and the packer reads it
+                // here.
+                // The page the store names inside the cb's block: the
+                // packer's base is the write pointer, and a block's pages are
+                // contiguous from it, exactly as the unpacker's read side is.
+                let mut scratch = Pool::new(&PAGE_POOL);
+                let (page_offset, page_extra) = page_offset(m, k, plan, param, loops, Core::Pack, buffer, offset, access, &mut scratch)?;
+                m.push(
+                    Core::Pack,
+                    Op::SetPackConfig {
+                        dtype,
+                        // A pack of a reduced accumulator carries the reduce's
+                        // edge mask; every other pack keeps the whole tile.
+                        mask: acc_mask[&owner(k, src)],
+                        l1_acc: add,
+                    },
+                );
+                // One page per tile of the access: `m * n` pages for a block,
+                // one for a tile or a narrow unit.
+                let regs = dst_regs(alloc, owner(k, src))?;
+                let (_, _, page_bytes) = unit_of(page, dtype)?;
+                if page_bytes % 16 != 0 {
+                    return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
+                }
+                for t in 0..bm * bn {
+                    let (po, pe) = tile_page(page_offset, page_extra, t, page_bytes);
+                    m.push(Core::Pack, Op::set_pack_offset(regs[usize::from(t as u16)], 0));
+                    // Every tile rewrites its destination absolutely, as
+                    // tt-metal's `_llk_pack_` does (`program_packer_destination`
+                    // per tile, `llk_pack.h:600`). The GPR `ADDDMAREG` walk
+                    // raced the packer's destination latch on silicon
+                    // (measured: odd tiles stale on the card, exact in sim,
+                    // 2026-12-15). Quasar advances nothing here: its
+                    // `PackRows` walk (`PACR0_TILE_INC`) moves the L1 tile.
+                    match m.target {
+                        Target::Quasar => {
+                            if t == 0 {
+                                push_pack_base(m, cb, po, pe)?;
+                            }
+                        }
+                        Target::Blackhole => push_pack_base(m, cb, po, pe)?,
+                    }
+                    m.push(Core::Pack, Op::PackRows { rows, last: true });
+                }
+            }
+            Op::Matmul { .. } | Op::Sum { .. }
+                if matches!(*op, Op::Matmul { .. }) || {
+                    let acc = match *op {
+                        Op::Sum { acc, .. } => acc,
                         _ => unreachable!(),
                     };
-                    let mut cbs = Vec::new();
-                    for v in operands {
-                        if let Some(cb) = operand_cb(k, plan, v) {
-                            cbs.push(cb);
-                        }
-                    }
-                    for cb in cbs {
-                        if let Some(pos) = expand_arrival.iter().position(|(c, _, _)| *c == cb) {
-                            let (_, site, nest) = expand_arrival.remove(pos);
-                            let ops = arrival_wait_ops(k, site, nest.len(), &compute_loop_at)?;
-                            if nest.len() < compute_loop_at.len() {
-                                let loop_id = compute_loop_at[nest.len()];
-                                loop_waits.entry(loop_id).or_default().extend(ops.into_iter().map(|op| (Core::Unpack, op)));
-                            } else {
-                                for o in ops {
-                                    m.push(Core::Unpack, o);
-                                }
-                            }
-                            expand_done_owed.push((cb, site, nest));
-                        }
+                    crate::dtype::ReduceDim::of(k.shape(acc)) == Some(crate::dtype::ReduceDim::Row)
+                } =>
+            {
+                let operands: Vec<OpId> = match *op {
+                    Op::Matmul { a, b, .. } => vec![a, b],
+                    Op::Sum { x, s, .. } => vec![x, s],
+                    _ => unreachable!(),
+                };
+                let mut cbs = Vec::new();
+                for v in operands {
+                    if let Some(cb) = operand_cb(k, plan, v) {
+                        cbs.push(cb);
                     }
                 }
-                _ => {}
+                for cb in cbs {
+                    if let Some(pos) = expand_arrival.iter().position(|(c, _, _)| *c == cb) {
+                        let (_, site, nest) = expand_arrival.remove(pos);
+                        let ops = arrival_wait_ops(k, site, nest.len(), loops)?;
+                        if nest.len() < loops.len() {
+                            let loop_id = loops[nest.len()];
+                            loop_waits.entry(loop_id).or_default().extend(ops.into_iter().map(|op| (Core::Unpack, op)));
+                        } else {
+                            for o in ops {
+                                m.push(Core::Unpack, o);
+                            }
+                        }
+                        expand_done_owed.push((cb, site, nest));
+                    }
+                }
             }
-            break 'arm;
+            _ => {}
         }
-        for (core, op) in m.drain_from(start) {
-            k.attach_after_virtual(at, core, op);
-        }
-    }
-    for (loop_id, ops) in loop_waits {
-        for (core, op) in ops {
-            k.attach_after_virtual(loop_id, core, op);
-        }
-    }
-    if let Some((cb, _, _)) = expand_arrival.first() {
-        let _ = cb;
-        eprintln!(
-            "libskamandros: {}: an expand arrival on {cb:?} was never consumed by a load: the unpacker's done count for its site never runs, and the next trip's done wait would hang",
-            ttStatus::TT_INTERNAL_BUG
-        );
-        return Err(ttStatus::TT_INTERNAL_BUG);
-    }
-    if let Some((cb, _, _)) = expand_done_owed.first() {
-        let _ = cb;
-        eprintln!("libskamandros: {}: an expand arrival on {cb:?} was never released by a pop: its DONE count never runs", ttStatus::TT_INTERNAL_BUG);
-        return Err(ttStatus::TT_INTERNAL_BUG);
+        break 'arm;
     }
     Ok(())
 }

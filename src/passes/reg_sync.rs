@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::kernel::{Core, DstId, Kernel, Op};
+use crate::kernel::{Core, DstId, Kernel, Op, OpId};
 use crate::status::ttStatus;
 
 /// The three compute cores, as 0/1/2: the movers have no `DstId` accesses.
@@ -103,43 +103,6 @@ struct Window {
     end: usize,
 }
 
-/// The rank of one data post's epoch on its edge within its scope: `n` is the
-/// rank of the epoch's post in that scope (the n-th post of that edge there).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct RankEntry {
-    epoch: usize,
-    scope: Option<Window>,
-    rank: usize,
-}
-
-/// A counted post: the edge, its scope, the position it posts at, and its rank
-/// among the distinct posts of that edge and scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CountedEntry {
-    edge: Edge,
-    scope: Option<Window>,
-    post: usize,
-    rank: usize,
-}
-
-/// How many tokens an edge/scope pair has accumulated: posts so far in
-/// `paced_counts`, takes seen so far in `taken`/`paced_seen`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct PacedEntry {
-    edge: Edge,
-    scope: Option<Window>,
-    count: usize,
-}
-
-/// A data post already published: the edge, its scope, and the position the
-/// (single, collapsed) post op goes at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PostedEntry {
-    edge: Edge,
-    scope: Option<Window>,
-    at: usize,
-}
-
 /// One write epoch of one `DstId` section: the writer and the position of its
 /// write, and per reader role the first and last read position in the epoch.
 #[derive(Debug)]
@@ -207,31 +170,72 @@ struct L1Selection {
 /// because the register's value is not known here; a runtime loop's *nesting*
 /// is tracked separately (`runtime_depth` in [`reg_sync`]), so two positions are
 /// only compared when they sit inside the same runtime-bound loops.
-fn exec_profile(ops: &[(Core, Op)]) -> BTreeMap<Core, Vec<u128>> {
+fn exec_profile(ops: &[(Core, Op)], ids: &[OpId]) -> Result<BTreeMap<Core, Vec<u128>>, ttStatus> {
     let mut profile: BTreeMap<Core, Vec<u128>> = BTreeMap::new();
     for role in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
-        let mut at = Vec::with_capacity(ops.len() + 1);
-        let mut stack: Vec<u128> = Vec::new();
-        let mut cur = 1u128;
-        for (r, op) in ops {
-            at.push(cur);
-            if *r != role {
-                continue;
-            }
-            match *op {
-                Op::Loop { count } => {
-                    stack.push(cur);
-                    cur *= u128::from(count).max(1);
+        let stream: Vec<(usize, OpId, &Op)> =
+            ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
+        let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+        for (i, (_, id, _)) in stream.iter().enumerate() {
+            index_of.insert(*id, i);
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (i, (_, _, op)) in stream.iter().enumerate() {
+            if let Op::VirtJal { target, .. } = **op {
+                if let Some(&top) = index_of.get(&target) {
+                    if top < i {
+                        let synthetic = i >= 3 && matches!(stream[i - 3].2, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 });
+                        if !synthetic {
+                            pairs.push((top, i));
+                        }
+                    }
                 }
-                Op::LoopReg { .. } => stack.push(cur),
-                Op::EndLoop => cur = stack.pop().unwrap_or(1),
-                _ => {}
             }
         }
-        at.push(cur);
+        pairs.sort_unstable_by_key(|(top, _)| *top);
+        let mut spans: Vec<(usize, usize, u128)> = Vec::new();
+        for &(top, back) in pairs.iter() {
+            let Some(&(_, _, close)) = stream.get(back.wrapping_sub(1)) else {
+                continue;
+            };
+            let Op::VirtBgeu { a: index, b: limit, .. } = *close else {
+                continue;
+            };
+            let v = top.saturating_sub(2);
+            let is_const = v >= 2
+                && matches!(stream[v - 2].2, Op::Li { reg, value: 0 } if *reg == index)
+                && matches!(stream[v - 1].2, Op::Li { reg, .. } if *reg == limit);
+            let (start_local, count) = if is_const {
+                let value = match *stream[v - 1].2 {
+                    Op::Li { value, .. } => value,
+                    _ => 0,
+                };
+                (v - 2, u128::from(value).max(1))
+            } else if v >= 1 && matches!(stream[v - 1].2, Op::Li { reg, .. } if *reg == index) {
+                (v - 1, 1)
+            } else {
+                (v, 1)
+            };
+            let end_local = if back + 1 < stream.len() && matches!(stream[back + 1].2, Op::Addi { d: 0, s: 0, imm: 0 }) {
+                back + 1
+            } else {
+                back
+            };
+            spans.push((stream[start_local].0, stream[end_local].0, count));
+        }
+        let mut at = Vec::with_capacity(ops.len() + 1);
+        for p in 0..=ops.len() {
+            let mut n = 1u128;
+            for &(start, end, count) in &spans {
+                if start < p && p <= end {
+                    n = n.saturating_mul(count);
+                }
+            }
+            at.push(n);
+        }
         profile.insert(role, at);
     }
-    profile
+    Ok(profile)
 }
 
 /// Which over-capacity edges the L1-word l1_semaphore holds, and the word each of
@@ -253,38 +257,44 @@ fn select_l1_semaphore(
 ) -> Result<L1Selection, ttStatus> {
     let excess = edges.len().saturating_sub(free_len);
     let mut l1_semaphore_edges: Vec<Edge> = Vec::new();
+    let mut selected: BTreeSet<Edge> = BTreeSet::new();
     let mut carries: Vec<SemaphoreEntry> = Vec::new();
     if excess == 0 {
         return Ok(L1Selection { edges: l1_semaphore_edges, carries });
+    }
+    let mut sem_counts: BTreeMap<Edge, usize> = BTreeMap::new();
+    for entry in semaphores {
+        *sem_counts.entry(entry.edge).or_insert(0) += 1;
+    }
+    let mut data_counts: BTreeMap<Edge, usize> = BTreeMap::new();
+    for entry in data {
+        *data_counts.entry(entry.edge).or_insert(0) += 1;
     }
     for edge in edges {
         if l1_semaphore_edges.len() >= excess {
             break;
         }
-        if edge.kind == EdgeKind::Semaphore
-            && semaphores.iter().filter(|entry| entry.edge == *edge).count() == 1
-            && !data.iter().any(|entry| entry.edge == *edge)
-        {
+        if edge.kind == EdgeKind::Semaphore && sem_counts.get(edge).copied().unwrap_or(0) == 1 && data_counts.get(edge).copied().unwrap_or(0) == 0 {
             l1_semaphore_edges.push(*edge);
+            selected.insert(*edge);
         }
     }
     if l1_semaphore_edges.len() < excess {
-        let words_on =
-            |edge: &Edge| -> usize { semaphores.iter().filter(|entry| entry.edge == *edge).count() + data.iter().filter(|entry| entry.edge == *edge).count() };
-        let mut rest: Vec<(usize, Edge)> =
-            edges.iter().copied().filter(|edge| !l1_semaphore_edges.contains(edge)).map(|edge| (words_on(&edge), edge)).collect();
+        let words_on = |edge: &Edge| -> usize { sem_counts.get(edge).copied().unwrap_or(0) + data_counts.get(edge).copied().unwrap_or(0) };
+        let mut rest: Vec<(usize, Edge)> = edges.iter().copied().filter(|edge| !selected.contains(edge)).map(|edge| (words_on(&edge), edge)).collect();
         rest.sort_unstable();
         for (_, edge) in rest.into_iter().take(excess - l1_semaphore_edges.len()) {
             l1_semaphore_edges.push(edge);
+            selected.insert(edge);
         }
     }
     for entry in semaphores {
-        if l1_semaphore_edges.contains(&entry.edge) {
+        if selected.contains(&entry.edge) {
             carries.push(SemaphoreEntry { edge: entry.edge, post: post_at(entry.post), take: take_at(entry.take) });
         }
     }
     for entry in data {
-        if l1_semaphore_edges.contains(&entry.edge) {
+        if selected.contains(&entry.edge) {
             carries.push(SemaphoreEntry { edge: entry.edge, post: post_at(entry.post), take: take_at(entry.take) });
         }
     }
@@ -363,10 +373,10 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
     }
     for (_, group) in grouped {
         let index = sections.len();
-        sections.push(group.clone());
-        for reg in group {
-            section_of.insert(reg, index);
+        for reg in &group {
+            section_of.insert(*reg, index);
         }
+        sections.push(group);
     }
     for (reg, info) in kernel.dsts.iter() {
         if info.section == 0 && !section_of.contains_key(&reg) {
@@ -379,6 +389,14 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
     let mut stalls: Vec<(usize, Op)> = Vec::new();
     let mut last_math_unit: Vec<Option<(usize, MathUnit)>> = vec![None; sections.len()];
     let mut touched_log: Vec<(usize, DstId, bool, usize, Option<MathUnit>)> = Vec::new();
+    let mut next_math_wait_matrix: Vec<Option<usize>> = vec![None; ops.len() + 1];
+    let mut next_wait = None;
+    for at in (0..ops.len()).rev() {
+        if ops[at].0 == Core::Math && matches!(&ops[at].1, Op::WaitMatrix) {
+            next_wait = Some(at);
+        }
+        next_math_wait_matrix[at] = next_wait;
+    }
     for (at, (role, op)) in ops.iter().enumerate() {
         if recorded[at] {
             // The physical stream position of a recorded instruction is not
@@ -413,7 +431,7 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
                     return Err(crate::status::internal_bug("reg_sync: a math MOP has no SetDstTarget register"));
                 };
                 touched.push((reg, false, at, Some(MathUnit::Matrix)));
-                let drain = ops[at..].iter().position(|(r, o)| *r == Core::Math && matches!(o, Op::WaitMatrix)).map(|k| at + k).unwrap_or(at);
+                let drain = next_math_wait_matrix[at].unwrap_or(at);
                 touched.push((reg, true, drain, Some(MathUnit::Matrix)));
             }
             // The Matrix Unit's accumulator: `MVMUL` carries the register it
@@ -425,7 +443,7 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
             // the unit's own.
             Op::Mvmul { reg, .. } => {
                 touched.push((reg, false, at, Some(MathUnit::Matrix)));
-                let drain = ops[at..].iter().position(|(r, o)| *r == Core::Math && matches!(o, Op::WaitMatrix)).map(|k| at + k).unwrap_or(at);
+                let drain = next_math_wait_matrix[at].unwrap_or(at);
                 touched.push((reg, true, drain, Some(MathUnit::Matrix)));
             }
             Op::Elw { reg, .. } | Op::Gapool { reg, .. } | Op::Gmpool { reg, .. } | Op::Mova2d { reg, .. } | Op::Movb2d { reg, .. } => {
@@ -556,58 +574,102 @@ struct LoopNest {
 }
 
 impl LoopNest {
-    fn new(ops: &[(Core, Op)]) -> Result<Self, ttStatus> {
+    fn new(ops: &[(Core, Op)], ids: &[OpId]) -> Result<Self, ttStatus> {
         let mut conditional_ends: Vec<(usize, usize, Core)> = Vec::new();
-        {
-            let mut open: BTreeMap<Core, Vec<usize>> = BTreeMap::new();
-            for (at, (role, op)) in ops.iter().enumerate() {
-                match *op {
-                    Op::IfNonZero { .. } => open.entry(*role).or_default().push(at),
-                    Op::EndIf => {
-                        if let Some(start) = open.get_mut(role).and_then(|v| v.pop()) {
-                            conditional_ends.push((start, at, *role));
+        let mut levels: Vec<(usize, usize)> = Vec::new();
+        // Every compute role's own loop-head anchor per loop ordinal: the
+        // inward Wrap repair re-emits a take just inside the consumer's body,
+        // so it needs the consumer's position, not the level's minimum over
+        // roles.
+        let mut markers: Vec<[Option<usize>; 3]> = Vec::new();
+        let mut runtime_level: Vec<bool> = Vec::new();
+        for role in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
+            let stream: Vec<(usize, OpId, &Op)> =
+                ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
+            let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+            for (i, (_, id, _)) in stream.iter().enumerate() {
+                index_of.insert(*id, i);
+            }
+            let mut backedges: Vec<(usize, usize)> = Vec::new();
+            for (i, (_, _, op)) in stream.iter().enumerate() {
+                if let Op::VirtJal { target, .. } = **op {
+                    if let Some(&top) = index_of.get(&target) {
+                        if top < i {
+                            backedges.push((top, i));
                         }
                     }
-                    _ => {}
                 }
             }
-        }
-        let mut levels: Vec<(usize, usize)> = Vec::new();
-        // Every compute role's own `Loop` marker per loop ordinal: the inward
-        // Wrap repair re-emits a take just inside the consumer's marker, so it
-        // needs the consumer's position, not the level's minimum over roles.
-        let mut markers: Vec<[Option<usize>; 3]> = Vec::new();
-        let mut stacks: Vec<Vec<usize>> = vec![Vec::new(); 3];
-        let mut opened = [0usize; 3];
-        for (at, (role, op)) in ops.iter().enumerate() {
-            let Some(r) = compute_slot(*role) else {
+            let back_tops: BTreeSet<usize> = backedges.iter().map(|(top, _)| *top).collect();
+            for (i, (at, _, op)) in stream.iter().enumerate() {
+                let Op::VirtBne { target, .. } = **op else {
+                    continue;
+                };
+                let Some(&top) = index_of.get(&target) else {
+                    continue;
+                };
+                if back_tops.contains(&top) {
+                    continue;
+                }
+                let Some((_, _, next)) = stream.get(i + 1) else {
+                    continue;
+                };
+                let Op::VirtJal { target: end_target, .. } = **next else {
+                    continue;
+                };
+                let Some(&end_idx) = index_of.get(&end_target) else {
+                    continue;
+                };
+                if end_idx > i {
+                    conditional_ends.push((*at, stream[end_idx].0, role));
+                }
+            }
+            let Some(r) = compute_slot(role) else {
                 continue;
             };
-            match op {
-                Op::Loop { .. } | Op::LoopReg { .. } => {
-                    let ordinal = opened[r];
-                    opened[r] += 1;
-                    stacks[r].push(ordinal);
-                    if ordinal == levels.len() {
-                        levels.push((at, 0));
-                        markers.push([None; 3]);
-                    } else {
-                        levels[ordinal].0 = levels[ordinal].0.min(at);
-                    }
-                    markers[ordinal][r] = Some(at);
+            let mut real_loops: Vec<(usize, usize)> =
+                backedges.into_iter().filter(|(_, back)| !(*back >= 3 && matches!(stream[*back - 3].2, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }))).collect();
+            real_loops.sort_unstable_by_key(|(top, _)| *top);
+            for (ordinal, (top, back)) in real_loops.into_iter().enumerate() {
+                let Some(&(_, _, close)) = stream.get(back.wrapping_sub(1)) else {
+                    continue;
+                };
+                let Op::VirtBgeu { a: index, b: limit, .. } = *close else {
+                    continue;
+                };
+                let v = top.saturating_sub(2);
+                let is_const = v >= 2
+                    && matches!(stream[v - 2].2, Op::Li { reg, value: 0 } if *reg == index)
+                    && matches!(stream[v - 1].2, Op::Li { reg, .. } if *reg == limit);
+                let runtime = !is_const;
+                let start_local = if is_const {
+                    v - 2
+                } else if v >= 1 && matches!(stream[v - 1].2, Op::Li { reg, .. } if *reg == index) {
+                    v - 1
+                } else {
+                    v
+                };
+                let end_local = if back + 1 < stream.len() && matches!(stream[back + 1].2, Op::Addi { d: 0, s: 0, imm: 0 }) {
+                    back + 1
+                } else {
+                    back
+                };
+                let start_at = stream[start_local].0;
+                let end_at = stream[end_local].0;
+                let top_at = stream[top].0;
+                if ordinal == levels.len() {
+                    levels.push((start_at, end_at));
+                    markers.push([None; 3]);
+                    runtime_level.push(runtime);
+                } else {
+                    levels[ordinal].0 = levels[ordinal].0.min(start_at);
+                    levels[ordinal].1 = levels[ordinal].1.max(end_at);
+                    runtime_level[ordinal] |= runtime;
                 }
-                Op::EndLoop => {
-                    let Some(ordinal) = stacks[r].pop() else {
-                        return Err(crate::status::internal_bug("reg_sync: an end-of-loop has no open loop"));
-                    };
-                    levels[ordinal].1 = levels[ordinal].1.max(at);
-                }
-                _ => {}
+                markers[ordinal][r] = Some(top_at);
             }
         }
-        let exec = exec_profile(ops);
-        let runtime_level =
-            markers.iter().map(|markers| markers.iter().any(|marker| marker.is_some_and(|at| matches!(ops[at].1, Op::LoopReg { .. })))).collect();
+        let exec = exec_profile(ops, ids)?;
         Ok(Self { levels, markers, runtime_level, exec, conditional_ends })
     }
 
@@ -670,8 +732,8 @@ fn derive_handshakes(
     let levels = &nest.levels;
     let markers = &nest.markers;
     let exec = &nest.exec;
-    // A wait placed inside an `IfNonZero` branch would run only on the trips
-    // that branch is taken, leaving the matching post undecremented on the
+    // A wait placed inside a conditional guard would run only on the trips
+    // that guard is taken, leaving the matching post undecremented on the
     // other trips until the semaphore saturates. Move it ahead of every guard
     // on its role: the guard itself still runs every trip, so the wait runs
     // once per trip on every path, which is what the post (also hoisted out of
@@ -809,7 +871,7 @@ fn derive_handshakes(
                 // a take that still runs fewer times than its post has no outward
                 // repair. It has an inward one: the deepest body holding the post
                 // but not the take is the post's own loop, and the consumer's own
-                // `Loop` marker for that body plus one is the first position in
+                // top anchor for that body plus one is the first position in
                 // the consumer's stream that runs once per trip. Re-emitting the
                 // take there pairs the counts trip by trip: with the one semaphore
                 // credit the edge starts with, the k-th take consumes the (k-1)-th
@@ -852,7 +914,7 @@ fn derive_handshakes(
                         take = take_at(marker + 1);
                     }
                 }
-                // A write inside an `IfNonZero` guard runs only on the trips
+                // A write inside a conditional guard runs only on the trips
                 // its branch is taken. The wrap wait must still run on every
                 // trip of the loop, or the undecremented posts from skipped
                 // trips saturate the semaphore and stall the producer; hoist
@@ -917,7 +979,7 @@ fn derive_handshakes(
     // slots is refused in allocation instead.
     // The handshake table at `SKAM_DEBUG=3`: one line per entry with its post
     // and take positions, how often each runs, the loop bodies each sits in,
-    // and any `IfNonZero` guard on the consumer's role still enclosing the
+    // and any conditional guard on the consumer's role still enclosing the
     // take. A deadlock cycle naming a semaphore can be checked against this
     // table alone — unequal counts or a guarded take are visible here, without
     // a pace dump.
@@ -961,43 +1023,66 @@ impl Kernel {
         // Analyze the order as a vector, then insert the semaphores in place.
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
         let ops: Vec<(Core, Op)> = self.snapshot();
-        // A fused body is one unit: a semaphore whose end is an op inside a `Repeat`
-        // must sit outside the whole body, never between the marker and its ops
-        // (that would put the semaphore in the repeated region and run it 32 times).
+        // A synthetic fused-body repeat loop is the explicit counted loop
+        // bracketed by `Setrwc` with `Incrwc(0,0,2)` at its close; its body is
+        // one unit, so a semaphore whose end is an op inside it must sit
+        // outside the whole sequence, never between the loop and its ops
+        // (that would put the semaphore in the repeated region and run it 32
+        // times).
         let mut repeats: Vec<(usize, usize)> = Vec::new();
-        for (at, (_, op)) in ops.iter().enumerate() {
-            if let Op::Repeat { len, .. } = *op {
-                repeats.push((at, at + 1 + usize::from(len)));
+        for role in [Core::Unpack, Core::Math, Core::Pack] {
+            let stream: Vec<(usize, OpId, &Op)> =
+                ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
+            let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+            for (i, (_, id, _)) in stream.iter().enumerate() {
+                index_of.insert(*id, i);
+            }
+            for (i, (_, _, op)) in stream.iter().enumerate() {
+                if let Op::VirtJal { target, .. } = **op {
+                    if let Some(&top) = index_of.get(&target) {
+                        if top < i && i >= 3 && matches!(stream[i - 3].2, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }) {
+                            let v = top.saturating_sub(2);
+                            let start_local = if v >= 3
+                                && matches!(stream[v - 3].2, Op::Setrwc { src_a: 0, src_b: 0, dst: 0, flip_src_a: false, flip_src_b: false, dst_cr: false })
+                            {
+                                v - 3
+                            } else {
+                                v.saturating_sub(2)
+                            };
+                            let end = if i + 2 < stream.len() { stream[i + 2].0 + 1 } else { ops.len() };
+                            repeats.push((stream[start_local].0, end));
+                        }
+                    }
+                }
             }
         }
         let take_at = |p: usize| -> usize { repeats.iter().filter(|(start, end)| *start < p && p < *end).map(|(start, _)| *start).min().unwrap_or(p) };
         let post_at = |p: usize| -> usize { repeats.iter().filter(|(start, end)| *start < p && p <= *end).map(|(_, end)| *end).max().unwrap_or(p) };
         let recorded = self.replay_mask()?;
         let model = collect_dsts(self, &ops, &recorded)?;
-        let nest = LoopNest::new(&ops)?;
+        let nest = LoopNest::new(&ops, &ids)?;
         let (data, semaphores) = derive_handshakes(&model.touches, &nest, &take_at, &post_at)?;
         let mut stalls: Vec<(usize, Op)> = Vec::new();
+        let mut stall_at: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (at, op) in model.stalls {
             let at = take_at(at);
-            if !stalls.iter().any(|(other, existing)| *other == at && *existing == op) {
+            let indices = stall_at.entry(at).or_default();
+            if !indices.iter().any(|&i| stalls[i].1 == op) {
+                indices.push(stalls.len());
                 stalls.push((at, op));
             }
         }
         if data.is_empty() && semaphores.is_empty() {
             return Ok(());
         }
-        let mut edges: Vec<Edge> = Vec::new();
+        let mut edge_set: BTreeSet<Edge> = BTreeSet::new();
         for entry in &data {
-            if !edges.contains(&entry.edge) {
-                edges.push(entry.edge);
-            }
+            edge_set.insert(entry.edge);
         }
         for entry in &semaphores {
-            if !edges.contains(&entry.edge) {
-                edges.push(entry.edge);
-            }
+            edge_set.insert(entry.edge);
         }
-        edges.sort_unstable();
+        let edges: Vec<Edge> = edge_set.into_iter().collect();
         // The lowering's fixed semaphores (`lower::FIXED_SEMS`) may not be
         // overlaid by a derived edge.
         let reserved = crate::lower::FIXED_SEMS;
@@ -1025,27 +1110,29 @@ impl Kernel {
         if excess > 0 && self.l1_sem_base == 0 {
             return Err(crate::status::internal_bug("reg_sync: an edge needs the L1 l1_semaphore, but the arena never placed its words"));
         }
-        let sync_edges: Vec<Edge> = edges.iter().copied().filter(|edge| !l1_semaphore_edges.contains(edge)).collect();
+        let l1_edges: BTreeSet<Edge> = l1_semaphore_edges.iter().copied().collect();
+        let sync_edges: Vec<Edge> = edges.iter().copied().filter(|edge| !l1_edges.contains(edge)).collect();
+        let sync_edge_index: BTreeMap<Edge, usize> = sync_edges.iter().enumerate().map(|(i, edge)| (*edge, i)).collect();
         let l1_at = |index: u8| self.l1_sem_base + u32::from(index) * 4;
         // The word each carried semaphore entry and each carried data entry owns, by
         // position in `semaphores`/`data`; `None` rides the Sync Unit.
         let mut semaphore_word: Vec<Option<u8>> = vec![None; semaphores.len()];
         let mut data_word: Vec<Option<u8>> = vec![None; data.len()];
         {
+            let mut carry_word: BTreeMap<(Edge, usize, usize), usize> = BTreeMap::new();
+            for (i, entry) in carries.iter().enumerate() {
+                carry_word.entry((entry.edge, entry.post, entry.take)).or_insert(i);
+            }
             let at_word = |edge: Edge, post: usize, take: usize| -> u8 {
-                carries
-                    .iter()
-                    .position(|entry| entry.edge == edge && entry.post == post && entry.take == take)
-                    .map(|i| i as u8)
-                    .expect("a carried semaphore owns a l1_semaphore word")
+                carry_word.get(&(edge, post, take)).map(|&i| i as u8).expect("a carried semaphore owns a l1_semaphore word")
             };
             for (i, entry) in semaphores.iter().enumerate() {
-                if l1_semaphore_edges.contains(&entry.edge) {
+                if l1_edges.contains(&entry.edge) {
                     semaphore_word[i] = Some(at_word(entry.edge, post_at(entry.post), take_at(entry.take)));
                 }
             }
             for (i, entry) in data.iter().enumerate() {
-                if l1_semaphore_edges.contains(&entry.edge) {
+                if l1_edges.contains(&entry.edge) {
                     data_word[i] = Some(at_word(entry.edge, post_at(entry.post), take_at(entry.take)));
                 }
             }
@@ -1065,8 +1152,8 @@ impl Kernel {
             }
         }
         let sem = |edge: Edge| -> Result<u8, ttStatus> {
-            match sync_edges.iter().position(|e| *e == edge) {
-                Some(index) => Ok(free[index]),
+            match sync_edge_index.get(&edge) {
+                Some(&index) => Ok(free[index]),
                 None => Err(crate::status::internal_bug("reg_sync: a semaphore's edge is not in the edge set")),
             }
         };
@@ -1093,7 +1180,9 @@ impl Kernel {
         //
         // The rank of each data post on its edge within its body: the n-th post of
         // that edge in that scope.
-        let mut rank: Vec<RankEntry> = Vec::new();
+        let mut counted_rank: BTreeMap<(Edge, Option<Window>, usize), usize> = BTreeMap::new();
+        let mut counted_scope: BTreeMap<(Edge, Option<Window>), usize> = BTreeMap::new();
+        let mut rank_by_epoch_scope: BTreeMap<(usize, Option<Window>), usize> = BTreeMap::new();
         // Ranked by *distinct* posting position, because the posts below collapse
         // two posts at one position into one publish (the token carries no
         // identity). Ranking every post while publishing one per position gave a
@@ -1101,23 +1190,24 @@ impl Kernel {
         // and the Sync Unit's four-bit count then stalled the producer once enough
         // output blocks had gone by -- a hang the simulator, whose `SEMPOST` into a
         // full semaphore is only verified, never shows.
-        let mut counted: Vec<CountedEntry> = Vec::new();
         let mut data_posts: Vec<&DataEntry> = data.iter().collect();
         data_posts.sort_by_key(|entry| entry.post);
         for entry in data_posts {
             let at = nest.scope(entry.post);
             let where_ = post_at(entry.post);
-            let n = match counted.iter().find(|c| c.edge == entry.edge && c.scope == at && c.post == where_) {
-                Some(k) => k.rank,
+            let n = match counted_rank.get(&(entry.edge, at, where_)).copied() {
+                Some(n) => n,
                 None => {
-                    let n = counted.iter().filter(|c| c.edge == entry.edge && c.scope == at).count() + 1;
-                    counted.push(CountedEntry { edge: entry.edge, scope: at, post: where_, rank: n });
+                    let count = counted_scope.entry((entry.edge, at)).or_insert(0);
+                    *count += 1;
+                    let n = *count;
+                    counted_rank.insert((entry.edge, at, where_), n);
                     n
                 }
             };
-            rank.push(RankEntry { epoch: entry.epoch, scope: at, rank: n });
+            rank_by_epoch_scope.entry((entry.epoch, at)).or_insert(n);
         }
-        let mut taken: Vec<PacedEntry> = Vec::new();
+        let mut taken: BTreeMap<(Edge, Option<Window>), usize> = BTreeMap::new();
         let mut data_order: Vec<usize> = (0..data.len()).collect();
         data_order.sort_by_key(|i| data[*i].take);
         let mut inserts: Vec<(usize, (Core, Op))> = Vec::new();
@@ -1134,18 +1224,11 @@ impl Kernel {
             let at = nest.scope(entry.take);
             let hops = entry.post == entry.epoch + 1 && nest.scope(entry.epoch) == at;
             let need = if hops {
-                rank.iter().find(|r| r.epoch == entry.epoch && r.scope == at).map(|r| r.rank).unwrap_or(1)
+                rank_by_epoch_scope.get(&(entry.epoch, at)).copied().unwrap_or(1)
             } else {
                 1
             };
-            let seen = match taken.iter().position(|t| t.edge == entry.edge && t.scope == at) {
-                Some(i) => &mut taken[i].count,
-                None => {
-                    taken.push(PacedEntry { edge: entry.edge, scope: at, count: 0 });
-                    let i = taken.len() - 1;
-                    &mut taken[i].count
-                }
-            };
+            let seen = taken.entry((entry.edge, at)).or_insert(0);
             for _ in *seen..need {
                 inserts.push((take_at(entry.take), (entry.edge.consumer, sync_take_op(entry.edge)?)));
             }
@@ -1166,24 +1249,17 @@ impl Kernel {
         let mut post_rank = vec![0usize; semaphores.len()];
         let mut post_order: Vec<usize> = (0..semaphores.len()).collect();
         post_order.sort_by_key(|i| semaphores[*i].post);
-        let mut paced_counts: Vec<PacedEntry> = Vec::new();
+        let mut paced_counts: BTreeMap<(Edge, Option<Window>), usize> = BTreeMap::new();
         for &i in &post_order {
             let entry = semaphores[i];
             let at = nest.scope(entry.post);
-            post_rank[i] = match paced_counts.iter().position(|p| p.edge == entry.edge && p.scope == at) {
-                Some(k) => {
-                    paced_counts[k].count += 1;
-                    paced_counts[k].count
-                }
-                None => {
-                    paced_counts.push(PacedEntry { edge: entry.edge, scope: at, count: 1 });
-                    1
-                }
-            };
+            let count = paced_counts.entry((entry.edge, at)).or_insert(0);
+            *count += 1;
+            post_rank[i] = *count;
         }
         let mut take_order: Vec<usize> = (0..semaphores.len()).collect();
         take_order.sort_by_key(|i| semaphores[*i].take);
-        let mut paced_seen: Vec<PacedEntry> = Vec::new();
+        let mut paced_seen: BTreeMap<(Edge, Option<Window>), usize> = BTreeMap::new();
         for &i in &take_order {
             let entry = semaphores[i];
             if let Some(word) = semaphore_word[i] {
@@ -1192,14 +1268,7 @@ impl Kernel {
             }
             let at = nest.scope(entry.take);
             let need = post_rank[i];
-            let seen = match paced_seen.iter().position(|p| p.edge == entry.edge && p.scope == at) {
-                Some(k) => &mut paced_seen[k].count,
-                None => {
-                    paced_seen.push(PacedEntry { edge: entry.edge, scope: at, count: 0 });
-                    let k = paced_seen.len() - 1;
-                    &mut paced_seen[k].count
-                }
-            };
+            let seen = paced_seen.entry((entry.edge, at)).or_insert(0);
             for _ in *seen..need {
                 inserts.push((take_at(entry.take), (entry.edge.consumer, sync_take_op(entry.edge)?)));
             }
@@ -1274,7 +1343,7 @@ impl Kernel {
         // non-contractual verify there, a stalled thread here), and it grows with
         // the number of output blocks, which is why the one-block program passed
         // and the reuse kernel never finished.
-        let mut posted: Vec<PostedEntry> = Vec::new();
+        let mut posted: BTreeSet<(Edge, Option<Window>, usize)> = BTreeSet::new();
         for (di, entry) in data.iter().enumerate() {
             let (edge, post) = (entry.edge, entry.post);
             let at = post_at(post);
@@ -1291,10 +1360,9 @@ impl Kernel {
                 continue;
             }
             let scope_of_post = nest.scope(post);
-            if posted.contains(&PostedEntry { edge, scope: scope_of_post, at }) {
+            if !posted.insert((edge, scope_of_post, at)) {
                 continue;
             }
-            posted.push(PostedEntry { edge, scope: scope_of_post, at });
             for op in sync_post_ops(edge)?.into_iter().rev() {
                 inserts.push((at, (edge.producer, op)));
             }

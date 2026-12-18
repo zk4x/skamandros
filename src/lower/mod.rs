@@ -23,7 +23,6 @@ use crate::kernel::{Bcast, BinarySfpOp, CbId, Core, DstId, ElwOp, IOp, LRegId, P
 use crate::kernel::{Kernel, OpId, OpKind};
 use crate::op::Op;
 use crate::riscv::reg;
-use crate::slab::Slab;
 use crate::status::ttStatus;
 use tt_isa::cfg::blackhole::thread;
 
@@ -668,11 +667,113 @@ impl Kernel {
     /// lowering passes run in order, only the kernel persists between them.
     pub fn lower_at_for(&mut self, data_base: u32, target: Target) -> Result<(), ttStatus> {
         self.target = target;
-        effects::run(self, data_base)?;
-        sfpu::run(self, data_base)?;
-        fpu::run(self, data_base)?;
-        loops::run(self, data_base)?;
-        scalar::run(self, data_base)?;
+        let (rewritten, strips) = match target {
+            Target::Blackhole => match u32::try_from(crate::runtime::dram_channels().len()).ok().filter(|banks| *banks > 0) {
+                Some(banks) => strip_blocks(self, banks)?,
+                None => (None, Strips::default()),
+            },
+            Target::Quasar => (None, Strips::default()),
+        };
+        if let Some(rewritten) = rewritten {
+            *self = rewritten;
+        }
+        let a = analyze(self, data_base, target)?;
+        let vk = self.clone();
+        install_metadata(self, &a.base);
+
+        let mut loops: Vec<OpId> = Vec::new();
+        let mut mover: Option<Core> = Some(Core::Reader);
+        let mut expand_arrival: Vec<(CbId, usize, Vec<OpId>)> = Vec::new();
+        let mut expand_done_owed: Vec<(CbId, usize, Vec<OpId>)> = Vec::new();
+        let mut later_writes = a.later_writes.clone();
+        let mut loop_waits: BTreeMap<OpId, Vec<(Core, Op)>> = BTreeMap::new();
+        let sfpu_acc_mask = a.acc_mask.clone();
+        let mut fpu_acc_mask = a.acc_mask.clone();
+        let mut matmul_prelude: Vec<(Core, Op)> = Vec::new();
+        let mut loop_stack: Vec<loops::Open> = Vec::new();
+        let mut loop_opens: BTreeMap<OpId, OpId> = BTreeMap::new();
+
+        let mut cur = self.head;
+        while !cur.is_null() {
+            let next = self.ops[cur].next;
+            let op = self.at(cur).clone();
+            match op {
+                Op::EndReader => {
+                    mover = None;
+                    cur = next;
+                    continue;
+                }
+                Op::EndCompute => {
+                    mover = Some(Core::Writer);
+                    cur = next;
+                    continue;
+                }
+                _ => {}
+            }
+            let saved_tail = self.tail;
+            if !next.is_null() {
+                self.ops[cur].next = OpId::NULL;
+                self.tail = cur;
+            }
+            if matches!(op, Op::VirtLoop { .. }) {
+                let before = self.ops[cur].prev;
+                loops::lower_one(&vk, self, &a, cur, &op, &loops, mover, &mut loop_stack)?;
+                let first = if before.is_null() { self.head } else { self.ops[before].next };
+                loop_opens.insert(cur, first);
+                loops.push(cur);
+            } else if matches!(op, Op::VirtEndLoop) {
+                loops::lower_one(&vk, self, &a, cur, &op, &loops, mover, &mut loop_stack)?;
+                loops.pop();
+            } else {
+                loops::lower_one(&vk, self, &a, cur, &op, &loops, mover, &mut loop_stack)?;
+            }
+            effects::lower_one(
+                &vk,
+                self,
+                &a,
+                &strips,
+                cur,
+                &op,
+                &loops,
+                mover,
+                &mut expand_arrival,
+                &mut expand_done_owed,
+                &mut later_writes,
+                &mut loop_waits,
+            )?;
+            sfpu::lower_one(&vk, self, &a, cur, &op, &loops, &sfpu_acc_mask)?;
+            fpu::lower_one(&vk, self, &a, cur, &op, &loops, &mut fpu_acc_mask, &mut matmul_prelude)?;
+            scalar::lower_one(&vk, self, &a, cur, &op, &loops, mover)?;
+            if !next.is_null() {
+                let new_tail = self.tail;
+                self.ops[new_tail].next = next;
+                self.ops[next].prev = new_tail;
+                self.tail = saved_tail;
+            }
+            cur = next;
+        }
+        for (loop_id, ops) in loop_waits {
+            let before = loop_opens.get(&loop_id).copied().unwrap_or(loop_id);
+            for (core, op) in ops {
+                self.insert_op_before(before, core, op);
+            }
+        }
+        if let Some((cb, _, _)) = expand_arrival.first() {
+            let _ = cb;
+            eprintln!(
+                "libskamandros: {}: an expand arrival on {cb:?} was never consumed by a load: the unpacker's done count for its site never runs, and the next trip's done wait would hang",
+                ttStatus::TT_INTERNAL_BUG
+            );
+            return Err(ttStatus::TT_INTERNAL_BUG);
+        }
+        if let Some((cb, _, _)) = expand_done_owed.first() {
+            let _ = cb;
+            eprintln!("libskamandros: {}: an expand arrival on {cb:?} was never released by a pop: its DONE count never runs", ttStatus::TT_INTERNAL_BUG);
+            return Err(ttStatus::TT_INTERNAL_BUG);
+        }
+        for (core, op) in matmul_prelude.into_iter().rev() {
+            self.prepend_machine(core, op);
+        }
         self.lower_setup()?;
         self.lower_cleanup();
         Ok(())
@@ -709,47 +810,33 @@ pub(super) struct Analysis {
     pub(super) later_writes: BTreeSet<(CbId, u32)>,
 }
 
-impl Analysis {
-    /// A fresh pass-local emission kernel carrying the prepared metadata.
-    pub(super) fn emit_kernel(&self) -> Kernel {
-        Kernel { ops: Slab::new(), head: OpId::NULL, tail: OpId::NULL, ..self.base.clone() }
-    }
-}
-
-/// Virtual ops in program order: machine ops emitted by later staged passes
-/// are not part of the virtual origin sequence.
-pub(super) fn virtual_ops(k: &Kernel) -> Vec<(OpId, Op)> {
-    k.ops_with_kind().filter(|(_, kind, _)| *kind == OpKind::Virtual).map(|(id, _, op)| (id, op.clone())).collect()
-}
-
 pub(super) fn analyze(k: &Kernel, data_base: u32, target: Target) -> Result<Analysis, ttStatus> {
     let (plan, mut base, alloc) = prepare(k, data_base)?;
     base.target = target;
     let wide = !base.dst_is_16_bit;
     let mut param: BTreeMap<OpId, u32> = BTreeMap::new();
     let mut next = 0u32;
-    for (id, op) in virtual_ops(k) {
+    for (id, op) in k.ops() {
         if matches!(op, Op::Param { .. } | Op::Variable { .. }) {
             param.insert(id, next);
             next += 1;
         }
     }
-    let acc_mask: BTreeMap<OpId, PackMask> = virtual_ops(k)
-        .iter()
+    let acc_mask: BTreeMap<OpId, PackMask> = k
+        .ops()
         .map(|(id, _)| {
-            let mask = match k.shape(*id) {
+            let mask = match k.shape(id) {
                 RegShape::Row => PackMask::Col,
                 RegShape::Column => PackMask::Row,
                 _ => PackMask::None,
             };
-            (*id, mask)
+            (id, mask)
         })
         .collect();
     let mut matmul_use: BTreeSet<OpId> = BTreeSet::new();
     let mut non_matmul_use: BTreeSet<OpId> = BTreeSet::new();
     let mut other_use: BTreeSet<OpId> = BTreeSet::new();
-    for (at, op) in virtual_ops(k) {
-        let op = &op;
+    for (at, op) in k.ops() {
         let transparent = match *op {
             Op::Cast { src, dtype } => crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype),
             _ => false,
@@ -810,9 +897,10 @@ pub(super) fn analyze(k: &Kernel, data_base: u32, target: Target) -> Result<Anal
     }
     let mut later_writes: BTreeSet<(CbId, u32)> = BTreeSet::new();
     {
-        let all = virtual_ops(k);
         let mut since_push: BTreeMap<CbId, BTreeSet<u32>> = BTreeMap::new();
-        for (_, op) in all.iter().rev() {
+        let mut cur = k.tail;
+        while !cur.is_null() {
+            let op = k.at(cur);
             match *op {
                 Op::Push { cb, .. } => {
                     if let Some(cb) = plan.cb.get(&cb) {
@@ -835,6 +923,7 @@ pub(super) fn analyze(k: &Kernel, data_base: u32, target: Target) -> Result<Anal
                 }
                 _ => {}
             }
+            cur = k.ops[cur].prev;
         }
     }
     let push_sites = effects::pair_expand_pushes(k, &plan.cb, &plan.expand);
@@ -842,7 +931,7 @@ pub(super) fn analyze(k: &Kernel, data_base: u32, target: Target) -> Result<Anal
     {
         let mut in_reader = true;
         let mut reader_ids: BTreeSet<OpId> = BTreeSet::new();
-        for (id, op) in virtual_ops(k) {
+        for (id, op) in k.ops() {
             if matches!(op, Op::EndReader) {
                 in_reader = false;
             } else if in_reader {
@@ -856,9 +945,9 @@ pub(super) fn analyze(k: &Kernel, data_base: u32, target: Target) -> Result<Anal
         }
     }
     let mut expanded_cbs: BTreeSet<CbId> = BTreeSet::new();
-    for (_, op) in virtual_ops(k) {
+    for (_, op) in k.ops() {
         if let Op::Expand { src, .. } | Op::ExpandPull { src, .. } = op {
-            if let Some(c) = plan.cb.get(&src) {
+            if let Some(c) = plan.cb.get(src) {
                 expanded_cbs.insert(*c);
             }
         }
@@ -881,20 +970,6 @@ pub(super) fn install_metadata(k: &mut Kernel, base: &Kernel) {
 }
 
 impl Kernel {
-    /// Attach one machine op after a virtual anchor, past any machine ops an
-    /// earlier pass already attached to it and before the next virtual op.
-    pub(super) fn attach_after_virtual(&mut self, anchor: OpId, core: Core, op: Op) {
-        let mut cur = self.ops[anchor].next;
-        while !cur.is_null() && self.ops[cur].kind != OpKind::Virtual {
-            cur = self.ops[cur].next;
-        }
-        if cur.is_null() {
-            self.push(core, op);
-        } else {
-            self.insert_op_before(cur, core, op);
-        }
-    }
-
     /// Insert a machine op at the absolute head, before every current op.
     pub(super) fn prepend_machine(&mut self, core: Core, op: Op) {
         if self.head.is_null() {

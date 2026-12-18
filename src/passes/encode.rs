@@ -3,19 +3,20 @@
 
 //! Machine IR to Tensix instructions.
 //!
-//! One [`Op`] is one or two instructions: a lane-register load is one
-//! `SFPLOAD`, a circular-buffer operation is `SEMWAIT`+`SEMGET` or a drain wait + `SEMPOST`, and a
-//! [`Op::Repeat`] is a RISC-V loop around its body with one `INCRWC`
-//! stepping `DstId` two rows per trip (tt-metal's runtime counter step,
-//! `llk_math_eltwise_binary.h:297`).
+//! One [`Op`] is one or more instructions: a lane-register load is one
+//! `SFPLOAD`, a circular-buffer operation is `SEMWAIT`+`SEMGET` or a drain wait + `SEMPOST`;
+//! control flow arrives as concrete RISC-V branches and jumps whose symbolic
+//! `OpId` targets resolve to word offsets here.
 //!
 //! The unpacker and packer configuration is emitted here, whole, per unit: the
 //! `ThreadConfig` entries, the `Config` words, the address counters and the
 //! `UNPACR`/`PACR` itself. Nothing above this module names a descriptor, a
 //! stride or a `DstId` address.
 
+use std::collections::HashMap;
+
 use crate::dtype::DType;
-use crate::kernel::{Bcast, BinarySfpOp, CbId, Core, DstId, ElwOp, IOp, Kernel, Op, PackMask, Target, UnarySfpOp};
+use crate::kernel::{Bcast, BinarySfpOp, CbId, Core, DstId, ElwOp, IOp, Kernel, Op, OpId, PackMask, Target, UnarySfpOp};
 use crate::riscv::{self as rv, Asm, reg};
 use crate::status::ttStatus;
 use tt_isa::arch::Arch;
@@ -87,14 +88,6 @@ impl Default for Stream {
 }
 
 impl Stream {
-    /// Take the callee-saved pair from the third loop level on, so [`words`]
-    /// brackets the program with the save and the restore.
-    fn save_if_callee(&mut self, pair: (u8, u8), depth: usize) {
-        if depth >= 2 {
-            self.keep_callee(&[pair.0, pair.1]);
-        }
-    }
-
     /// Declare callee-saved registers the program's temporaries use, so the
     /// bracket saves and restores them.
     fn keep_callee(&mut self, regs: &[u8]) {
@@ -103,6 +96,25 @@ impl Stream {
                 self.saved.push(*reg);
             }
         }
+    }
+
+    /// The declared saved registers plus every callee-saved register the
+    /// emitted words write, so concrete loop counters and any other generated
+    /// use are bracketed without the encoder knowing the loop depth.
+    pub(crate) fn effective_saved(&self) -> Vec<u8> {
+        let mut saved = self.saved.clone();
+        for elem in &self.elems {
+            let Elem::Riscv(word) = elem else { continue };
+            let opcode = word & 0x7f;
+            if !matches!(opcode, 0x37 | 0x17 | 0x13 | 0x03 | 0x33 | 0x6f | 0x67) {
+                continue;
+            }
+            let rd = ((word >> 7) & 31) as u8;
+            if matches!(rd, 8 | 9 | 18..=27) && !saved.contains(&rd) {
+                saved.push(rd);
+            }
+        }
+        saved
     }
 
     fn push(&mut self, instruction: Instruction) {
@@ -137,7 +149,7 @@ impl Stream {
     /// is the callee save, the ops, the restore and the return, so the ops
     /// start after the save.
     pub(crate) fn source(&self, at: usize) -> Option<u32> {
-        let save = crate::riscv::callee_save(&self.saved).len();
+        let save = crate::riscv::callee_save(&self.effective_saved()).len();
         self.tags.get(at.checked_sub(save)?).copied().filter(|tag| *tag != u32::MAX)
     }
 
@@ -176,13 +188,14 @@ impl Stream {
     /// needs, the ops, the closing restore and `ret`. One list, so the debug
     /// listing and the encoded words can never show different programs.
     pub(crate) fn rendered(&self) -> Vec<Elem> {
+        let saved = self.effective_saved();
         let mut out = Vec::with_capacity(self.elems.len() + 8);
         // The save goes in front and the restore at the end, where every
         // forward skip already lands: branches were patched with relative
         // distances, so shifting the whole body stays correct.
-        out.extend(crate::riscv::callee_save(&self.saved).into_iter().map(Elem::Riscv));
+        out.extend(crate::riscv::callee_save(&saved).into_iter().map(Elem::Riscv));
         out.extend_from_slice(&self.elems);
-        out.extend(crate::riscv::callee_restore(&self.saved).into_iter().map(Elem::Riscv));
+        out.extend(crate::riscv::callee_restore(&saved).into_iter().map(Elem::Riscv));
         out.push(Elem::Riscv(crate::riscv::ret()));
         out
     }
@@ -199,37 +212,9 @@ impl Stream {
             .collect()
     }
 
-    /// Audit: a callee-saved register this program writes but never declared
-    /// (so `rendered` does not save it) is clobbered for the firmware executor
-    /// that called it as a function — the s9/s10 icache-constant loss that
-    /// took a sim fault plus a card wedge to name. Report once per register
-    /// at encode time; the listing's `#op` tag on the first write is the
-    /// emitter to fix.
-    fn audit_callee_saved(&self) {
-        let mut reported: Vec<u8> = Vec::new();
-        for (at, elem) in self.elems.iter().enumerate() {
-            let Elem::Riscv(word) = elem else { continue };
-            let opcode = word & 0x7f;
-            if !matches!(opcode, 0x37 | 0x17 | 0x13 | 0x03 | 0x33 | 0x6f | 0x67) {
-                continue;
-            }
-            let rd = ((word >> 7) & 31) as u8;
-            let callee_saved = matches!(rd, 8 | 9 | 18..=27);
-            if callee_saved && !self.saved.contains(&rd) && !reported.contains(&rd) {
-                reported.push(rd);
-                let tag = self.tags.get(at).copied().filter(|t| *t != u32::MAX);
-                eprintln!(
-                    "AUDIT encode: stream writes callee-saved x{rd} at word {at} (op {:?}) without saving it — the executor's frame loses that register across the call",
-                    tag
-                );
-            }
-        }
-    }
-
     /// The encoded words, ending in `ret`. An empty program stays empty: it is
     /// not started, and a lone `ret` would make it look non-empty.
     fn words(&self) -> Result<Vec<u32>, ttStatus> {
-        self.audit_callee_saved();
         if self.elems.is_empty() {
             return Ok(Vec::new());
         }
@@ -246,41 +231,81 @@ impl Stream {
     }
 }
 
-/// One open [`Op::Loop`]: the register that counts up from zero, the register
-/// holding the limit, the word the zero-trip skip is patched into, and the word
-/// the body starts at.
-struct OpenLoop {
-    index: u8,
-    limit: u8,
-    top: usize,
-    skip: usize,
+/// Stable `OpId` targets for the symbolic control ops of one role program.
+#[derive(Default)]
+struct ControlTargets {
+    /// Word index of each op's first word, by stable op id.
+    at: HashMap<OpId, usize>,
+    /// Symbolic branch sites to patch once the role is laid out:
+    /// `(word index of jal, destination register, target op id)`.
+    pending: Vec<(usize, u8, OpId)>,
+    /// Loop heads: anchors a back-edge `VirtJal` jumps to.
+    loop_heads: std::collections::HashSet<OpId>,
+    /// Loop exits: anchors a `VirtBgeu` exits to (counted loops only).
+    loop_ends: std::collections::HashSet<OpId>,
+    /// Targets of any `VirtJal`: loop heads, loop/conditional exits.
+    jump_targets: std::collections::HashSet<OpId>,
 }
 
-/// A loop's `(index, limit)` pair per nesting level, shared with the lowering so
-/// the two can never disagree: the compute roles count in `t4`/`t5`, then
-/// `a7`/`a1`, then `s0`/`s1`; the movers in `a1`/`a2`, `a3`/`a4`, `s0`/`s1`
-/// (their `t5` is the NIU base).
-use crate::lower::{COMPUTE_PAIRS, MOVER_PAIRS};
+impl ControlTargets {
+    fn for_ops(ops: &[(OpId, Op)]) -> Self {
+        let mut targets = Self::default();
+        let mut pos_of: HashMap<OpId, usize> = HashMap::new();
+        for (i, (id, _)) in ops.iter().enumerate() {
+            pos_of.insert(*id, i);
+        }
+        for (i, (_, op)) in ops.iter().enumerate() {
+            match *op {
+                Op::VirtJal { target, .. } => {
+                    targets.jump_targets.insert(target);
+                    if pos_of.get(&target).is_some_and(|&top| top < i) {
+                        targets.loop_heads.insert(target);
+                    }
+                }
+                Op::VirtBgeu { target, .. } => {
+                    targets.loop_ends.insert(target);
+                }
+                Op::VirtBne { .. } => {}
+                _ => {}
+            }
+        }
+        targets
+    }
 
-/// Open a loop: `reg = count; if reg == 0 goto end; top:`.
-///
-/// The skip's target is the end, which is not known until [`close_loop`], so
-/// that one word is patched there. One caller-saved register per nesting level:
-/// `T4` then `T5`. A deeper loop is a concrete future item, not a guess at a
-/// register.
-fn open_loop(out: &mut Stream, loops: &mut Vec<OpenLoop>, count: u32) -> Result<(), ttStatus> {
-    open_loop_with(out, loops, count, &COMPUTE_PAIRS)
-}
+    fn record(&mut self, id: OpId, out: &Stream) {
+        self.at.insert(id, out.len());
+    }
 
-/// [`open_loop`] with an explicit counter set: the movers keep `t5` for their
-/// NIU base, so their counters are `a1..a4`.
-fn open_loop_with(out: &mut Stream, loops: &mut Vec<OpenLoop>, count: u32, pairs: &[(u8, u8)]) -> Result<(), ttStatus> {
-    let depth = loops.len();
-    let (index, limit) = *pairs.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
-    out.save_if_callee((index, limit), depth);
-    out.li(index, 0);
-    out.li(limit, count);
-    loop_head(out, loops, index, limit)
+    /// Forget straight-line caches when execution enters a loop body (the old
+    /// loop-open reset) or leaves a counted loop (the old close reset).
+    fn loop_head(&self, id: OpId) -> bool {
+        self.loop_heads.contains(&id)
+    }
+
+    fn loop_end(&self, id: OpId) -> bool {
+        self.loop_ends.contains(&id)
+    }
+
+    /// A target of an unconditional skip (`VirtJal`): a loop head, a loop
+    /// exit, or a conditional body's end.
+    fn jump_target(&self, id: OpId) -> bool {
+        self.jump_targets.contains(&id)
+    }
+
+    fn finish(&self, out: &mut Stream) -> Result<(), ttStatus> {
+        for &(site, d, target) in &self.pending {
+            let target_at = *self
+                .at
+                .get(&target)
+                .ok_or_else(|| crate::status::internal_bug(format_args!("encode: a branch target op {target} was not emitted in this role's stream")))?;
+            let delta = (target_at as i64 - site as i64)
+                .checked_mul(4)
+                .and_then(|d| i32::try_from(d).ok())
+                .ok_or_else(|| crate::status::internal_bug("encode: branch displacement overflow"))?;
+            out.patch(site, rv::jal(d, delta));
+        }
+        Ok(())
+    }
 }
 
 /// The loop-body nesting depth the `SKAM_TIMELINE` probe marks, if the
@@ -315,16 +340,36 @@ const TIMELINE_ROLE_MATH: u8 = 8;
 const TIMELINE_ROLE_PACK: u8 = 9;
 const TIMELINE_ROLE_WRITER: u8 = 10;
 
+/// Number of concrete loop spans (back-edge `VirtJal` to an earlier anchor)
+/// containing op position `pos`.
+fn loop_nesting_at(ops: &[(OpId, Op)], pos: usize) -> usize {
+    let mut index_of: HashMap<OpId, usize> = HashMap::new();
+    for (i, (id, _)) in ops.iter().enumerate() {
+        index_of.insert(*id, i);
+    }
+    let mut nesting = 0usize;
+    for (i, (_, op)) in ops.iter().enumerate() {
+        if let Op::VirtJal { target, .. } = *op {
+            if let Some(&top) = index_of.get(&target) {
+                if top < i && top <= pos && pos <= i {
+                    nesting += 1;
+                }
+            }
+        }
+    }
+    nesting
+}
+
 /// Emit one timeline probe at the tail of the loop body that is closing: the
 /// event names `role` and the site, the timestamper stamps the cycle. The two
 /// registers it uses are saved and restored on the stack, so the probe holds
 /// whatever the body left live (a debug tool never trades correctness for a
 /// register guess).
-fn timeline_probe(out: &mut Stream, loops: &[OpenLoop]) {
+fn timeline_probe(out: &mut Stream, ops: &[(OpId, Op)], pos: usize) {
     let Some(depth) = timeline_depth() else {
         return;
     };
-    if out.probe_role == 0 || loops.len() != depth as usize + 1 {
+    if out.probe_role == 0 || loop_nesting_at(ops, pos) != depth as usize + 1 {
         return;
     }
     let role = out.probe_role;
@@ -358,75 +403,6 @@ fn timeline_role_name(role: u8) -> &'static str {
     }
 }
 
-/// Close a loop: `index = index + 1; if index < limit goto top; end:`, and the
-/// zero-trip skip of [`open_loop`] patched to the end.
-fn close_loop(out: &mut Stream, loops: &mut Vec<OpenLoop>) -> Result<(), ttStatus> {
-    let loop_ = loops.pop().ok_or(ttStatus::TT_ERROR_ENDLOOP_MACHINE)?;
-    out.rv(rv::addi(loop_.index, loop_.index, 1));
-    let here = out.len();
-    // Long edges: `bgeu` skips the `jal` back to `top` once the index reaches
-    // the limit. The zero-trip skip's `jal` (the word after its `bne`) targets
-    // the end.
-    out.rv(rv::bgeu(loop_.index, loop_.limit, 8));
-    out.rv(rv::jal(reg::ZERO, 0));
-    let after = out.len();
-    let back = ((loop_.top as i32) - (here as i32 + 1)) * 4;
-    out.patch(here + 1, rv::jal(reg::ZERO, back));
-    let forward = ((after as i32) - (loop_.skip as i32 + 1)) * 4;
-    out.patch(loop_.skip + 1, rv::jal(reg::ZERO, forward));
-    Ok(())
-}
-
-/// Open a loop whose limit is already in `reg` (a dynamic bound). Same shape as
-/// [`open_loop`]; the limit arrives in a register instead of an immediate.
-fn open_loop_reg(out: &mut Stream, loops: &mut Vec<OpenLoop>, reg: u8, pairs: &[(u8, u8)]) -> Result<(), ttStatus> {
-    let depth = loops.len();
-    let (index, limit) = *pairs.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
-    out.save_if_callee((index, limit), depth);
-    if reg != limit {
-        out.rv(rv::addi(limit, reg, 0));
-    }
-    out.li(index, 0);
-    loop_head(out, loops, index, limit)
-}
-
-/// The loop head both openers share: the zero-trip skip (whose `jal` is
-/// patched at [`close_loop`]) and the recorded top. Both edges are long
-/// branches: a body is not bounded by the +-4 KiB a B-type branch reaches
-/// (`exp2`'s lane sequence is several KiB), so a conditional skips over a
-/// `jal` that carries the displacement.
-fn loop_head(out: &mut Stream, loops: &mut Vec<OpenLoop>, index: u8, limit: u8) -> Result<(), ttStatus> {
-    let skip = out.len();
-    out.rv(rv::bne(limit, reg::ZERO, 8));
-    out.rv(rv::jal(reg::ZERO, 0));
-    let top = out.len();
-    loops.push(OpenLoop { index, limit, top, skip });
-    Ok(())
-}
-
-/// Open a conditional body: `bne` skips the `jal` that jumps over the body,
-/// so the body may be long. The skip's target is patched at [`close_if`].
-fn open_if(out: &mut Stream, ifs: &mut Vec<usize>, cond: u8) -> Result<(), ttStatus> {
-    // A branch-bound loop's limit register is callee-saved from depth 2 up,
-    // and the IfNonZero form never passes through the Loop/LoopReg openers
-    // that declare the save — declare it here, where the cond is consumed.
-    if matches!(cond, 8 | 9 | 18..=27) {
-        out.keep_callee(&[cond]);
-    }
-    out.rv(rv::bne(cond, reg::ZERO, 8));
-    ifs.push(out.len());
-    out.rv(rv::jal(reg::ZERO, 0));
-    Ok(())
-}
-
-/// Close a conditional body: the skip's `jal` patched to here.
-fn close_if(out: &mut Stream, ifs: &mut Vec<usize>) -> Result<(), ttStatus> {
-    let at = ifs.pop().ok_or_else(|| crate::status::internal_bug("encode: an endif has no if"))?;
-    let forward = ((out.len() as i32) - (at as i32)) * 4;
-    out.patch(at, rv::jal(reg::ZERO, forward));
-    Ok(())
-}
-
 /// Report a refusal the way every encoder does: the status's name and the
 /// datum on stderr, then the error.
 fn refuse(status: ttStatus, args: std::fmt::Arguments<'_>) -> ttStatus {
@@ -436,17 +412,7 @@ fn refuse(status: ttStatus, args: std::fmt::Arguments<'_>) -> ttStatus {
 
 /// Encode one integer-scratch op. Returns `false` when `op` is not one, so a
 /// role encoder can fall through to its own instruction set.
-///
-/// These are the ops `lower` emits before a [`Op::LoopReg`] to compute a
-/// bound that is not a literal: a launch argument (a scalar parameter's value),
-/// this core's coordinate, or arithmetic over them. They are ordinary RISC-V,
-/// the way a C kernel computes its loop bound.
-///
-/// `pairs` is the calling role's counter pairs: the counters a `LoopReg` opens
-/// with are the role's own, so a mover's loop never lands in `t5` (its NIU
-/// base) and a compute role's never lands in `a1`/`a2` unless it is the second
-/// level.
-fn encode_int(op: &Op, out: &mut Stream, loops: &mut Vec<OpenLoop>, pairs: &[(u8, u8)], core_info: u32) -> Result<bool, ttStatus> {
+fn encode_int(op: &Op, out: &mut Stream, targets: &mut ControlTargets, core_info: u32) -> Result<bool, ttStatus> {
     match op.clone() {
         Op::Li { reg, value } => out.li(reg, value),
         Op::LoadArg { reg, arg } => out.rv(rv::lw(reg, reg::A0, arg)),
@@ -455,6 +421,33 @@ fn encode_int(op: &Op, out: &mut Stream, loops: &mut Vec<OpenLoop>, pairs: &[(u8
         // store consumes its reload this way (`ckernel.h:213`):
         // `and x0, x0, raw` — any op that reads the load holds the pipeline.
         Op::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
+        // Concrete RISC-V control flow.
+        Op::Bne { a, b, imm } => out.rv(rv::bne(a, b, imm)),
+        Op::Beq { a, b, imm } => out.rv(rv::beq(a, b, imm)),
+        Op::Bltu { a, b, imm } => out.rv(rv::bltu(a, b, imm)),
+        Op::Bgeu { a, b, imm } => out.rv(rv::bgeu(a, b, imm)),
+        Op::Jal { d, imm } => out.rv(rv::jal(d, imm)),
+        Op::Lui { d, imm20 } => out.rv(rv::lui(d, imm20 & 0xf_ffff)),
+        // Symbolic branches: a long conditional branch inverts the condition
+        // over the `jal` to the target, and an unconditional one is a `jal`.
+        // Their word offsets resolve after the role is laid out.
+        Op::VirtBne { a, b, target } => {
+            out.rv(rv::beq(a, b, 8));
+            let site = out.len();
+            out.rv(rv::jal(reg::ZERO, 0));
+            targets.pending.push((site, reg::ZERO, target));
+        }
+        Op::VirtBgeu { a, b, target } => {
+            out.rv(rv::bltu(a, b, 8));
+            let site = out.len();
+            out.rv(rv::jal(reg::ZERO, 0));
+            targets.pending.push((site, reg::ZERO, target));
+        }
+        Op::VirtJal { d, target } => {
+            let site = out.len();
+            out.rv(rv::jal(d, 0));
+            targets.pending.push((site, d, target));
+        }
         // A full fence: the `MOP_CFG` words must be visible to the expander
         // before the `MOP` that reads them reaches it (`tt-firmware`'s
         // `load_mop_config` is the nine stores and then its `publish()`).
@@ -556,15 +549,6 @@ fn encode_int(op: &Op, out: &mut Stream, loops: &mut Vec<OpenLoop>, pairs: &[(u8
                 out.rv(rv::sltu(d, reg::ZERO, d));
             }
         },
-        Op::Cmov { cond, a, b, d } => {
-            // `d` may alias either arm (`eval` passes `d == a`), so neither arm
-            // may be written before it is read: branch over both.
-            out.rv(rv::bne(cond, reg::ZERO, 12));
-            out.rv(rv::addi(d, b, 0));
-            out.rv(rv::jal(reg::ZERO, 8));
-            out.rv(rv::addi(d, a, 0));
-        }
-        Op::LoopReg { reg } => open_loop_reg(out, loops, reg, pairs)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -641,10 +625,10 @@ impl Kernel {
         let mut sim = Words::default();
         encode_mover(self, Core::Reader, false, &mut sim.reader)?;
         encode_mover(self, Core::Writer, true, &mut sim.writer)?;
-        let unpack_ops: Vec<Op> = self.stream(Core::Unpack).collect();
+        let unpack_ops: Vec<(OpId, Op)> = self.stream_with_ids(Core::Unpack).collect();
         encode_unpack(&unpack_ops, &mut sim.t0, self.dst_is_16_bit, self.core_info(), false)?;
-        encode_math(&self.stream(Core::Math).collect::<Vec<_>>(), &mut sim.t1, self.dst_is_16_bit, self.core_info())?;
-        encode_pack(&self.stream(Core::Pack).collect::<Vec<_>>(), &mut sim.t2, self.dst_is_16_bit, self.core_info())?;
+        encode_math(&self.stream_with_ids(Core::Math).collect::<Vec<_>>(), &mut sim.t1, self.dst_is_16_bit, self.core_info())?;
+        encode_pack(&self.stream_with_ids(Core::Pack).collect::<Vec<_>>(), &mut sim.t2, self.dst_is_16_bit, self.core_info())?;
         let mut card = Words { reader: sim.reader.clone(), writer: sim.writer.clone(), t0: Stream::default(), t1: sim.t1.clone(), t2: sim.t2.clone() };
         encode_unpack(&unpack_ops, &mut card.t0, self.dst_is_16_bit, self.core_info(), true)?;
         Ok((sim, card))
@@ -654,9 +638,9 @@ fn encode_of(m: &Kernel, tail: bool) -> Result<Words, ttStatus> {
     let mut out = Words::default();
     encode_mover(m, Core::Reader, false, &mut out.reader)?;
     encode_mover(m, Core::Writer, true, &mut out.writer)?;
-    encode_unpack(&m.stream(Core::Unpack).collect::<Vec<_>>(), &mut out.t0, m.dst_is_16_bit, m.core_info(), tail)?;
-    encode_math(&m.stream(Core::Math).collect::<Vec<_>>(), &mut out.t1, m.dst_is_16_bit, m.core_info())?;
-    encode_pack(&m.stream(Core::Pack).collect::<Vec<_>>(), &mut out.t2, m.dst_is_16_bit, m.core_info())?;
+    encode_unpack(&m.stream_with_ids(Core::Unpack).collect::<Vec<_>>(), &mut out.t0, m.dst_is_16_bit, m.core_info(), tail)?;
+    encode_math(&m.stream_with_ids(Core::Math).collect::<Vec<_>>(), &mut out.t1, m.dst_is_16_bit, m.core_info())?;
+    encode_pack(&m.stream_with_ids(Core::Pack).collect::<Vec<_>>(), &mut out.t2, m.dst_is_16_bit, m.core_info())?;
     Ok(out)
 }
 
@@ -667,7 +651,7 @@ fn encode_of(m: &Kernel, tail: bool) -> Result<Words, ttStatus> {
 /// writer on RISCV NC, and the two data movers use opposite NoCs
 /// (`brisc_noc_id = 1 - ncrisc's`).
 fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Result<(), ttStatus> {
-    let ops: Vec<Op> = m.stream(core).collect();
+    let ops: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
     if ops.is_empty() {
         return Ok(());
     }
@@ -722,28 +706,20 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     // `b2c559f`, so one test binary can run the same program with and without
     // the fence. Test-only: unset in every production launch.
     let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
-    let mut loops = Vec::new();
-    // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
-    let mut ifs: Vec<usize> = Vec::new();
-    for (index, op) in ops.iter().enumerate() {
+    let mut targets = ControlTargets::for_ops(&ops);
+    for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
-        if encode_int(op, out, &mut loops, &MOVER_PAIRS, m.core_info())? {
+        targets.record(*id, out);
+        if let Op::VirtJal { target, .. } = *op {
+            if targets.at.contains_key(&target) {
+                timeline_probe(out, &ops, index);
+            }
+        }
+        if encode_int(op, out, &mut targets, m.core_info())? {
             continue;
         }
         match op.clone() {
-            Op::Loop { count } => open_loop_with(out, &mut loops, count, &MOVER_PAIRS)?,
-            Op::EndLoop => {
-                timeline_probe(out, &loops);
-                close_loop(out, &mut loops)?;
-            }
-            // A conditional body, opened the way a loop is ([`open_if`]).
-            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
-            Op::EndIf => close_if(out, &mut ifs)?,
-            // `bne a, b, imm`: the back edge of a spin (a `Lw` then this).
-            // One instruction, so it is the hardware's, not a macro op; the
-            // L1 polls' `fence`/`lw`/`bne` triples live in `encode_int`.
-            Op::Bne { a, b, imm } => out.rv(rv::bne(a, b, imm)),
             // tt-metal's `ncrisc_noc_reads_flushed`: every read issued has
             // answered. The counter is cumulative from reset and `issued` was
             // seeded from it when the program started, so the comparison holds
@@ -790,7 +766,6 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
                 out.patch(skip, rv::jal(reg::ZERO, ((done as i32) - (skip as i32)) * 4));
             }
             Op::Increment { reg } => out.rv(rv::addi(reg, reg, 1)),
-            Op::Addi { d, s, imm } => out.rv(rv::addi(d, s, imm)),
             // A Quasar mover's NoC: the command buffer is written through RoCC
             // instructions, and the completion test is the overlay's own counter.
             // Buffer 2 is the simple command buffer (`OVERLAY_AT_CMD_BUF`): the
@@ -838,12 +813,7 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
             }
         }
     }
-    if !loops.is_empty() {
-        return Err(refuse(ttStatus::TT_ERROR_ENDLOOP_MACHINE, format_args!("the mover program ends with {} loop(s) still open", loops.len())));
-    }
-    if !ifs.is_empty() {
-        return Err(crate::status::internal_bug("encode: a mover program ends inside an if"));
-    }
+    targets.finish(out)?;
     // The mover's callee-saved request slots may also carry hoisted loop
     // invariants. Declare any of them the body names so the ABI bracket saves
     // and restores them like the pre-existing request temporaries.
@@ -1144,7 +1114,7 @@ struct UnpackState {
     override_set: Option<bool>,
 }
 
-fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u32, tail: bool) -> Result<(), ttStatus> {
+fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_info: u32, tail: bool) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
@@ -1181,58 +1151,40 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
     // the reference's word 5) and nothing clears it. tt-metal's
     // `_llk_unpack_hw_configure_` writes it once for exactly this reason, and
     // the reference stream has no later `SETC16` for it.
-    let any_dst = ops.iter().any(|op| matches!(*op, Op::UnpackConfig { to_src: false, .. }));
+    let any_dst = ops.iter().any(|(_, op)| matches!(op, Op::UnpackConfig { to_src: false, .. }));
     let mut state = UnpackState { override_set: Some(true), ..UnpackState::default() };
-    let mut loops = Vec::new();
-    let mut ifs: Vec<usize> = Vec::new();
-    for (i, op) in ops.iter().enumerate() {
-        out.cur_tag = i as u32;
-        out.note(i, op);
+    let mut targets = ControlTargets::for_ops(ops);
+    for (index, (id, op)) in ops.iter().enumerate() {
+        out.cur_tag = index as u32;
+        out.note(index, op);
+        targets.record(*id, out);
         // The unpacker's config bank is runtime state and the cache below is
-        // straight-line: at a loop head the previous execution is the loop's
-        // own tail, not the instruction before it in the stream, so every
-        // config in the body is rewritten on entry. A body that ends with a
-        // `Src` unpack and starts with a `DstId` one is how this went wrong: the
-        // second iteration's first `DstId` write was elided and
-        // `SRCA_SET_SetOvrdWithAddr` stayed *set* under an unpack to `DstId`,
-        // which ttsim refuses (`unpack_to_dst: SRCA_SET_SetOvrdWithAddr=1`)
-        // and which the card reads as the wrong L1 address. The toggle is the
-        // same runtime state, so it is forgotten with the bank.
-        //
-        // This sits before `encode_int` because that is what consumes
-        // `LoopReg`: with the forget only in the `Loop` arm, every
-        // run-time-bounded loop kept the stale bank and toggle, so a fold
-        // whose body starts with a `DstId` unpack drifted from its second trip
-        // on while the same body under a literal bound was exact.
-        if matches!(*op, Op::Loop { .. } | Op::LoopReg { .. }) {
+        // straight-line: at any control boundary the previous execution is the
+        // loop's own tail (or an untaken branch's pre-value), not the
+        // instruction before it in the stream, so every config in the body is
+        // rewritten on entry. A body that ends with a `Src` unpack and starts
+        // with a `DstId` one is how this went wrong: the second iteration's
+        // first `DstId` write was elided and `SRCA_SET_SetOvrdWithAddr` stayed
+        // *set* under an unpack to `DstId`, which ttsim refuses
+        // (`unpack_to_dst: SRCA_SET_SetOvrdWithAddr=1`) and which the card
+        // reads as the wrong L1 address. The toggle is the same runtime state,
+        // so it is forgotten with the bank.
+        if targets.loop_head(*id) || targets.loop_end(*id) {
             state.cfg = [None, None];
             state.override_set = None;
         }
-        if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
+        if let Op::VirtJal { target, .. } = *op {
+            if targets.at.contains_key(&target) {
+                timeline_probe(out, ops, index);
+            }
+        }
+        if encode_int(op, out, &mut targets, core_info)? {
             continue;
         }
         if encode_sem(op, out)? || encode_ctrl(op, out)? {
             continue;
         }
         match op.clone() {
-            Op::Loop { count } => open_loop(out, &mut loops, count)?,
-            // A conditional body is a RISC-V `bne` over a `jal` that jumps
-            // the body, exactly as the mover's encoder writes it.
-            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
-            Op::EndIf => close_if(out, &mut ifs)?,
-            Op::EndLoop => {
-                // The loop may run zero times, so nothing its body configured
-                // is in effect after it: the bank, the `Src` override and the
-                // base address are all forgotten. A zero-trip loop whose body
-                // configured `SrcB` and a peeled tail that reads `SrcB` right
-                // after it is how this went wrong -- the tail's `UnpackConfig`
-                // was elided and ttsim refused the `UNPACR` with
-                // `is_uncompressed=0`.
-                state.cfg = [None, None];
-                state.override_set = None;
-                timeline_probe(out, &loops);
-                close_loop(out, &mut loops)?;
-            }
             Op::Setdst { reg } => state.dst_row = u32::from(reg) * DstId::ROWS,
             Op::Setadcx { unit, first, count } | Op::SetadcxWord { unit, first, count } => {
                 let word = matches!(*op, Op::SetadcxWord { .. });
@@ -1459,9 +1411,7 @@ fn encode_unpack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u
             }
         }
     }
-    if !loops.is_empty() {
-        return Err(refuse(ttStatus::TT_ERROR_ENDLOOP_MACHINE, format_args!("the unpacker program ends with {} loop(s) still open", loops.len())));
-    }
+    targets.finish(out)?;
     Ok(())
 }
 
@@ -2025,115 +1975,31 @@ fn unpack_instruction(unit: u8, flip: bool, addr_mode: u8) -> Result<Instruction
 }
 
 // ---------------------------------------------------------------------------
-/// A [`Op::Repeat`] body the loop replay can walk: an `Sfpload`/`Sfpstore`
-/// whose two-row step the trip `INCRWC` provides, or a lane op with no row.
-/// This is exactly the set the two producers mint (`alloc::parse_sweeps`
-/// rows run `Sfpload` to `Sfpstore`, `fuse::triple` is load/op/store):
-/// an FPU op names its `DstId` row absolutely, and a semaphore or a nested loop
-/// would break the counter bracket, so anything else is refused rather than
-/// replayed wrong. tt-metal steps those rows through `addr_mod`
-/// auto-increment instead (`llk_math_eltwise_unary_sfpu.h`); this compiler's
-/// sequences use slot 0 with no increment, so the counter is the only step.
-fn repeat_body_op(op: &Op) -> Result<(), ttStatus> {
-    match op.clone() {
-        Op::Sfpload { .. }
-        | Op::Sfpstore { .. }
-        | Op::LaneConst { .. }
-        | Op::UnarySfp { .. }
-        | Op::BinarySfp { .. }
-        | Op::SfpMov { .. }
-        | Op::SfpAbs { .. }
-        | Op::SfpCast { .. }
-        | Op::SfpExexp { .. }
-        | Op::SfpExman { .. }
-        | Op::SfpIadd { .. }
-        | Op::SfpShft { .. }
-        | Op::SfpSetcc { .. }
-        | Op::SfpEncc { .. }
-        | Op::SfpArecip { .. }
-        | Op::SfpMul24 { .. }
-        | Op::SfpMad { .. }
-        | Op::SfpStochRnd { .. }
-        | Op::SfpGt { .. }
-        | Op::SfpLe { .. } => Ok(()),
-        op => {
-            eprintln!("libskamandros: {op:?}: a repeat body holds no rows but this op");
-            Err(ttStatus::TT_ERROR_MATH_REPEAT_BODY)
-        }
-    }
-}
-
-fn encode_math(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u32) -> Result<(), ttStatus> {
+fn encode_math(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_info: u32) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
     out.probe_role = TIMELINE_ROLE_MATH;
     alu_acc_ctrl(out, dst_is_16_bit)?;
-    let mut at = 0usize;
-    let mut loops = Vec::new();
-    let mut ifs: Vec<usize> = Vec::new();
-    while at < ops.len() {
-        out.cur_tag = at as u32;
-        out.note(at, &ops[at]);
-        if encode_int(&ops[at], out, &mut loops, &COMPUTE_PAIRS, core_info)? {
-            at += 1;
+    let mut targets = ControlTargets::for_ops(ops);
+    for (index, (id, op)) in ops.iter().enumerate() {
+        out.cur_tag = index as u32;
+        out.note(index, op);
+        targets.record(*id, out);
+        if let Op::VirtJal { target, .. } = *op {
+            if targets.at.contains_key(&target) {
+                timeline_probe(out, ops, index);
+            }
+        }
+        if encode_int(op, out, &mut targets, core_info)? {
             continue;
         }
-        if encode_sem(&ops[at], out)? || encode_ctrl(&ops[at], out)? {
-            at += 1;
+        if encode_sem(op, out)? || encode_ctrl(op, out)? {
             continue;
         }
-        match ops[at].clone() {
-            Op::Repeat { len, count } => {
-                let body = ops.get(at + 1..at + 1 + len as usize).ok_or_else(|| {
-                    let _ = at;
-                    ttStatus::TT_ERROR_MATH_REPEAT_BODY
-                })?;
-                // Loop replay with per-iteration row stepping. tt-metal
-                // steps rows across loop replays through the shared `DstId`
-                // counter: the effective row is counter + baked offset, and a
-                // runtime `INCRWC` moves the counter between replays
-                // (`TTI_INCRWC(p_setrwc::CR_D, ...)` between face MOP runs,
-                // `llk_math_eltwise_binary.h:149-152,297`). Mirror it: a
-                // `Setrwc` bracket, a RISC-V loop around the base-row body,
-                // one `INCRWC` stepping `DstId` two rows per trip. The entry
-                // counter is whatever the previous op left, and the trip
-                // stepping must not leak into the baked rows that follow
-                // (slot 0's `DestIncr` stays 0). Saves ~31 body copies per
-                // repeat (the fused linear-attention frame is 92% unrolled
-                // repeat bodies).
-                encode_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, dst_is_16_bit, out)?;
-                open_loop(out, &mut loops, u32::from(count))?;
-                for op in body {
-                    repeat_body_op(op)?;
-                    encode_math_op(op, 0, dst_is_16_bit, out)?;
-                }
-                encode_math_op(&Op::incrwc(0, 0, 2), 0, dst_is_16_bit, out)?;
-                close_loop(out, &mut loops)?;
-                encode_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, dst_is_16_bit, out)?;
-                at += 1 + len as usize;
-                continue;
-            }
-            Op::Loop { count } => {
-                open_loop(out, &mut loops, count)?;
-                at += 1;
-                continue;
-            }
-            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
-            Op::EndIf => close_if(out, &mut ifs)?,
-            Op::EndLoop => {
-                timeline_probe(out, &loops);
-                close_loop(out, &mut loops)?;
-                at += 1;
-                continue;
-            }
-            op => encode_math_op(&op, 0, dst_is_16_bit, out)?,
-        }
-        at += 1;
+        encode_math_op(op, 0, dst_is_16_bit, out)?;
     }
-    if !loops.is_empty() {
-        return Err(refuse(ttStatus::TT_ERROR_ENDLOOP_MACHINE, format_args!("the math program ends with {} loop(s) still open", loops.len())));
-    }
+    targets.finish(out)?;
     Ok(())
 }
 
@@ -2537,7 +2403,7 @@ fn encode_math_op(op: &Op, row_delta: u32, dst_is_16_bit: bool, out: &mut Stream
 // The pack core (T2)
 // ---------------------------------------------------------------------------
 
-fn encode_pack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u32) -> Result<(), ttStatus> {
+fn encode_pack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_info: u32) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
@@ -2566,13 +2432,25 @@ fn encode_pack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u32
     // the packer's init (`at` is 0), the tile once per pack.
     let mut last_base: Option<u32> = None;
     let mut last_offset: Option<DstId> = None;
-    let mut loops = Vec::new();
-    let mut ifs: Vec<usize> = Vec::new();
-    for (index, op) in ops.iter().enumerate() {
+    let mut targets = ControlTargets::for_ops(ops);
+    for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
+        targets.record(*id, out);
+        // The accumulate bit and selected tile are straight-line caches: at a
+        // control boundary the runtime bank may be the previous trip's (or the
+        // pre-branch value), so force the next pack to reconfigure.
+        if targets.loop_head(*id) {
+            last_acc = None;
+            last_offset = None;
+        }
+        if let Op::VirtJal { target, .. } = *op {
+            if targets.at.contains_key(&target) {
+                timeline_probe(out, ops, index);
+            }
+        }
         let before = if std::env::var_os("SKAM_COUNT").is_some() { Some(out.len()) } else { None };
-        if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, core_info)? {
+        if encode_int(op, out, &mut targets, core_info)? {
             if let Some(before) = before {
                 let name = format!("{op:?}");
                 let name = name.split([' ', '{']).next().unwrap_or("?");
@@ -2584,20 +2462,6 @@ fn encode_pack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u32
             // encoded by the shared semaphore/control helpers
         } else {
             match op.clone() {
-                Op::Loop { count } => {
-                    // The bank's format fields are what the first pack of the body
-                    // writes anyway; only the accumulate bit may differ from the
-                    // tail the loop came from, and that is the one-word reconfig.
-                    last_acc = None;
-                    last_offset = None;
-                    open_loop(out, &mut loops, count)?;
-                }
-                Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
-                Op::EndIf => close_if(out, &mut ifs)?,
-                Op::EndLoop => {
-                    timeline_probe(out, &loops);
-                    close_loop(out, &mut loops)?;
-                }
                 Op::SemPost { sem } => {
                     out.extend(sync::post_after(sync::Unit::Packer, semaphore(sem)?));
                 }
@@ -2696,11 +2560,7 @@ fn encode_pack(ops: &[Op], out: &mut Stream, dst_is_16_bit: bool, core_info: u32
             eprintln!("PACKOP {name} {}", out.len() - before);
         }
     }
-    if !loops.is_empty() {
-        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
-        eprintln!("libskamandros: {status}: the packer program ends with {} loop(s) still open", loops.len());
-        return Err(status);
-    }
+    targets.finish(out)?;
     Ok(())
 }
 
@@ -3419,7 +3279,7 @@ fn quasar_thread_word_op(op: &Op, out: &mut Stream) -> Result<bool, ttStatus> {
     Ok(false)
 }
 
-fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), ttStatus> {
+fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
@@ -3429,52 +3289,30 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
     let idle = quasar_idle(Core::Unpack);
     let block = quasar_block(Core::Unpack);
     let mut state = QuasarUnpackState::default();
-    let mut loops = Vec::new();
-    // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
-    let mut ifs: Vec<usize> = Vec::new();
-    for (index, op) in ops.iter().enumerate() {
+    let mut targets = ControlTargets::for_ops(ops);
+    for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
+        targets.record(*id, out);
+        if targets.loop_head(*id) {
+            // Forget only the write-suppression caches at a loop head
+            // (BH's `encode_unpack` forget is the same shape): `reg0`/`bd`
+            // must be rewritten inside the body, but the routing state
+            // (`to_src`, faces, dst tile) set ahead of the loop must survive —
+            // wiping it sent Src unpacks down the DstId arm. A face run named
+            // ahead of the loop is not the body's and must not stay armed for
+            // a later whole-tile unpack.
+            state.reg0 = [None, None];
+            state.bd = [None, None];
+            state.face_run = [false, false];
+        }
         if quasar_thread_word_op(op, out)? {
             continue;
         }
-        if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, m.core_info())? {
+        if encode_int(op, out, &mut targets, m.core_info())? {
             continue;
         }
         match op.clone() {
-            Op::Loop { count } => {
-                // Forget only the write-suppression caches at the loop head
-                // (BH's `encode_unpack` forget is the same shape): `reg0`/`bd`
-                // must be rewritten inside the body, but the routing state
-                // (`to_src`, faces, dst tile) set ahead of the loop must
-                // survive — wiping it sent Src unpacks down the DstId arm.
-                state.reg0 = [None, None];
-                state.bd = [None, None];
-                // A face run named ahead of the loop is not the body's: the
-                // body's own `Setadcx` records it, and a zero-trip loop must
-                // not leave the old one armed for a later whole-tile unpack.
-                state.face_run = [false, false];
-                open_loop(out, &mut loops, count)?;
-            }
-            // A conditional body: the branch the Quasar TRISC itself takes
-            // for `if (x != 0)`. tt-llk quasar writes it in C and the
-            // RISC-V toolchain compiles it to `bne rd, x0` — `cfg_rmw`'s
-            // `if (mask_b0 != 0) { TT_RMWCIB0(...); }`
-            // (`tt_llk_quasar/common/inc/ckernel.h:188-194`), and the busy
-            // spin `do { bstatus.val = csr_read<...>(); } while
-            // (bstatus.replay != 0);` (`ckernel.h:584-591`) is the same
-            // branch. There is no conditional Tensix instruction —
-            // `tt_llk_quasar/instructions/assembly.yaml` carries no branch
-            // form — and all three Quasar compute TRISCs are the one RISC-V
-            // core, so this arm is the Blackhole unpacker's word for word:
-            // a `bne` over the `jal` that jumps the body ([`open_if`]), the
-            // skip patched to the end at [`close_if`]. The lowering emits
-            // the pair on all three roles at once, so the math and pack
-            // encoders carry the same arm and every hart's stream runs the
-            // same If/EndIf structure.
-            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
-            Op::EndIf => close_if(out, &mut ifs)?,
-            Op::EndLoop => close_loop(out, &mut loops)?,
             Op::Setdst { reg } => {
                 // The `DstId` tile an unpack-to-`DstId` lands in.
                 state.dst_tile = u32::from(reg);
@@ -3645,7 +3483,7 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
                     } else {
                         let mut to_src = state.to_src[u];
                         let mut last = true;
-                        for next in &ops[index + 1..] {
+                        for (_, next) in &ops[index + 1..] {
                             match next {
                                 Op::UnpackConfig { unit: u2, to_src: t, .. } if *u2 == unit => to_src = *t,
                                 Op::Setadczw { .. } | Op::QuasarUnpackBase { .. } | Op::Setadcx { .. } => {}
@@ -3819,14 +3657,7 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
             other => return Err(quasar_unsupported(&other)),
         }
     }
-    if !loops.is_empty() {
-        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
-        eprintln!("libskamandros: {status}: the Quasar unpack program ends with {} loop(s) still open", loops.len());
-        return Err(status);
-    }
-    if !ifs.is_empty() {
-        return Err(crate::status::internal_bug("encode: a Quasar unpack program ends inside an if"));
-    }
+    targets.finish(out)?;
     Ok(())
 }
 
@@ -3838,7 +3669,7 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), 
 /// `64 = tile_index << get_dest_tile_size_log2(Tile32x32)`). Within a section the
 /// SFPU's own counter steps by two per row pair, which is exactly the `at` the
 /// lowering names, so the address the loop below emits is Blackhole's.
-fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), ttStatus> {
+fn encode_math_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
@@ -3898,79 +3729,26 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
     let idle = quasar_idle(Core::Math);
     let block = quasar_block(Core::Math);
     let mut section: Option<DstId> = None;
-    let mut at = 0usize;
-    let mut loops = Vec::new();
-    // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
-    let mut ifs: Vec<usize> = Vec::new();
-    while at < ops.len() {
-        out.cur_tag = at as u32;
-        out.note(at, &ops[at]);
-        if quasar_thread_word_op(&ops[at], out)? {
-            at += 1;
+    let mut targets = ControlTargets::for_ops(ops);
+    for (index, (id, op)) in ops.iter().enumerate() {
+        out.cur_tag = index as u32;
+        out.note(index, op);
+        targets.record(*id, out);
+        // The Dst section is straight-line runtime state: at a loop head or
+        // exit the runtime section may be the loop's last trip (or the
+        // pre-branch value for an untaken arm), while compile-time tracking
+        // holds the code before it. Reset so the next access writes
+        // `DEST_TARGET_REG_CFG_MATH_SEC1` before it runs.
+        if targets.jump_target(*id) {
+            section = None;
+        }
+        if quasar_thread_word_op(op, out)? {
             continue;
         }
-        if encode_int(&ops[at], out, &mut loops, &COMPUTE_PAIRS, m.core_info())? {
-            at += 1;
+        if encode_int(op, out, &mut targets, m.core_info())? {
             continue;
         }
-        match ops[at].clone() {
-            Op::Repeat { len, count } => {
-                let body = ops.get(at + 1..at + 1 + len as usize).ok_or({
-                    let _ = at;
-                    ttStatus::TT_ERROR_MATH_REPEAT_BODY
-                })?;
-                // Loop replay, same contract as the Blackhole arm above:
-                // the body once at its base rows, a RISC-V loop around it,
-                // one `INCRWC` stepping `DstId` two rows per trip, `Setrwc`
-                // zeroes containing the counter on both sides.
-                quasar_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, m.dst_is_16_bit, &mut section, out)?;
-                open_loop(out, &mut loops, u32::from(count))?;
-                // The body is compiled once but runs `count` times, so the runtime
-                // Dst section at the body's start is whatever the previous trip left
-                // (e.g. an `Sfpstore`'s section), not the pre-repeat value carried in
-                // `section`. Reset so the first body access emits its
-                // `DEST_TARGET_REG_CFG_MATH_SEC1` write *inside* the loop; otherwise
-                // that write is skipped and trips 2+ read/write the wrong section.
-                // The `Op::Loop` arm does the same at its head.
-                section = None;
-                for op in body {
-                    repeat_body_op(op)?;
-                    quasar_math_op(op, 0, m.dst_is_16_bit, &mut section, out)?;
-                }
-                quasar_math_op(&Op::incrwc(0, 0, 2), 0, m.dst_is_16_bit, &mut section, out)?;
-                close_loop(out, &mut loops)?;
-                quasar_math_op(&Op::setrwc(0, 0, 0, false, false, false), 0, m.dst_is_16_bit, &mut section, out)?;
-                at += 1 + len as usize;
-                continue;
-            }
-            Op::Loop { count } => {
-                section = None;
-                open_loop(out, &mut loops, count)?;
-            }
-            // The same RISC-V branch arm the unpacker carries: a `bne` over
-            // the `jal` that jumps the body ([`open_if`]/[`close_if`]), the
-            // TRISC's own branch for `if (x != 0)` — tt-llk quasar's
-            // `cfg_rmw` `if (mask_b0 != 0)`
-            // (`tt_llk_quasar/common/inc/ckernel.h:188-194`); no conditional
-            // Tensix instruction exists (`instructions/assembly.yaml`).
-            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
-            Op::EndIf => {
-                close_if(out, &mut ifs)?;
-                // An untaken branch leaves the runtime Dst section at its pre-If
-                // value while compile-time tracking holds the body's last section;
-                // the two disagree, so reset and force the next access to write.
-                // The body's own first access needs no reset: an `If` runs at most
-                // once and its runtime section at entry is the straight-line pre-If
-                // value the tracker already holds.
-                section = None;
-            }
-            Op::EndLoop => {
-                close_loop(out, &mut loops)?;
-                // A loop leaves the runtime section at its last trip's (or, for a
-                // zero-trip loop, the pre-loop value), not the compile-time one;
-                // reset so code after the loop writes before its next Dst access.
-                section = None;
-            }
+        match op.clone() {
             Op::SemPost { sem } => {
                 out.extend(qbackend::post_after(quasar_semaphore(sem)?, idle));
             }
@@ -4023,12 +3801,13 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
                 // again (measured: broadcast/scale timeout), so only the
                 // chunk's last ELW keeps its clear — the next Setrwc or
                 // semaphore op ends the chunk.
-                let mut op = ops[at].clone();
+                let mut op = op.clone();
                 let clear = bcast != Bcast::None
-                    || !ops[at + 1..]
+                    || !ops[index + 1..]
                         .iter()
-                        .take_while(|o| !matches!(o, Op::Setrwc { .. } | Op::SemPost { .. } | Op::SemWaitFree { .. } | Op::SemWait { .. }))
-                        .any(|o| matches!(o, Op::Elw { .. }));
+                        .map(|(_, o)| o)
+                        .take_while(|o| !matches!(*o, Op::Setrwc { .. } | Op::SemPost { .. } | Op::SemWaitFree { .. } | Op::SemWait { .. }))
+                        .any(|o| matches!(*o, Op::Elw { .. }));
                 if !clear {
                     if let Op::Elw { clear, .. } = &mut op {
                         *clear = 0;
@@ -4038,16 +3817,8 @@ fn encode_math_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
             }
             op => quasar_math_op(&op, 0, m.dst_is_16_bit, &mut section, out)?,
         }
-        at += 1;
     }
-    if !loops.is_empty() {
-        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
-        eprintln!("libskamandros: {status}: the Quasar math program ends with {} loop(s) still open", loops.len());
-        return Err(status);
-    }
-    if !ifs.is_empty() {
-        return Err(crate::status::internal_bug("encode: a Quasar math program ends inside an if"));
-    }
+    targets.finish(out)?;
     Ok(())
 }
 
@@ -4661,7 +4432,7 @@ fn quasar_thread_word(addr: u16) -> Result<u16, ttStatus> {
 
 /// The pack hart's program: one `PACR0_TILE_INC` per tile out of `DstId`
 /// (`_llk_pack_mop_config_`, `llk_pack.h:27-40`).
-fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), ttStatus> {
+fn encode_pack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Result<(), ttStatus> {
     if ops.is_empty() {
         return Ok(());
     }
@@ -4677,33 +4448,22 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
     // before it packs anything (`_llk_pack_reduce_mask_clear_`).
     let mut pack_mask: Option<PackMask> = None;
     let mut bd: Option<(CbId, u32)> = None;
-    let mut loops = Vec::new();
-    // Each open `IfNonZero`'s unconditional skip word (`jal` to the end).
-    let mut ifs: Vec<usize> = Vec::new();
-    for (index, op) in ops.iter().enumerate() {
+    let mut targets = ControlTargets::for_ops(ops);
+    for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
+        targets.record(*id, out);
+        if targets.loop_head(*id) {
+            in_format = None;
+            bd = None;
+        }
         if quasar_thread_word_op(op, out)? {
             continue;
         }
-        if encode_int(op, out, &mut loops, &COMPUTE_PAIRS, m.core_info())? {
+        if encode_int(op, out, &mut targets, m.core_info())? {
             continue;
         }
         match op.clone() {
-            Op::Loop { count } => {
-                in_format = None;
-                bd = None;
-                open_loop(out, &mut loops, count)?;
-            }
-            // The same RISC-V branch arm the unpacker carries: a `bne` over
-            // the `jal` that jumps the body ([`open_if`]/[`close_if`]), the
-            // TRISC's own branch for `if (x != 0)` — tt-llk quasar's
-            // `cfg_rmw` `if (mask_b0 != 0)`
-            // (`tt_llk_quasar/common/inc/ckernel.h:188-194`); no conditional
-            // Tensix instruction exists (`instructions/assembly.yaml`).
-            Op::IfNonZero { cond } => open_if(out, &mut ifs, cond)?,
-            Op::EndIf => close_if(out, &mut ifs)?,
-            Op::EndLoop => close_loop(out, &mut loops)?,
             Op::CbReserve { cb, n } => {
                 out.asm(|a| rv::cb::reserve_back(a, reg::A6, u32::from(cb), n, [reg::T0, reg::T1, reg::T2]))?;
             }
@@ -4863,14 +4623,7 @@ fn encode_pack_quasar(m: &Kernel, ops: &[Op], out: &mut Stream) -> Result<(), tt
             other => return Err(quasar_unsupported(&other)),
         }
     }
-    if !loops.is_empty() {
-        let status = ttStatus::TT_ERROR_ENDLOOP_MACHINE;
-        eprintln!("libskamandros: {status}: the Quasar pack program ends with {} loop(s) still open", loops.len());
-        return Err(status);
-    }
-    if !ifs.is_empty() {
-        return Err(crate::status::internal_bug("encode: a Quasar pack program ends inside an if"));
-    }
+    targets.finish(out)?;
     Ok(())
 }
 
@@ -4880,9 +4633,9 @@ pub fn quasar_programs(m: &Kernel) -> Result<crate::module::QuasarProgram, ttSta
     let mut out = Words::default();
     encode_mover(m, Core::Reader, false, &mut out.reader)?;
     encode_mover(m, Core::Writer, true, &mut out.writer)?;
-    let unpack: Vec<Op> = m.stream(Core::Unpack).collect();
-    let math: Vec<Op> = m.stream(Core::Math).collect();
-    let pack: Vec<Op> = m.stream(Core::Pack).collect();
+    let unpack: Vec<(OpId, Op)> = m.stream_with_ids(Core::Unpack).collect();
+    let math: Vec<(OpId, Op)> = m.stream_with_ids(Core::Math).collect();
+    let pack: Vec<(OpId, Op)> = m.stream_with_ids(Core::Pack).collect();
     encode_unpack_quasar(m, &unpack, &mut out.t0)?;
     encode_math_quasar(m, &math, &mut out.t1)?;
     encode_pack_quasar(m, &pack, &mut out.t2)?;

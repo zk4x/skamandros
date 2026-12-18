@@ -15207,3 +15207,60 @@ Full `cargo test --test e2e` on Blackhole simulator in debug mode:
 cargo test --test e2e` — **145 passed / 0 failed / 49 ignored, finished in
 16.33s wall (16.35s total)**. This exceeds the current AGENTS.md "under 5s"
 bar; the run is recorded as the baseline.
+
+### Concrete control, single-pass lowering, and row loops (2026-12-18)
+
+**Quasar 2D multicast regression root cause (fixed).** `lower/effects.rs` attaches
+unpack arrival polls (`GOT >= DONE+1`) after the virtual loop anchor, while the
+current `loops` pass inserts loop-open controls before that anchor. Historical
+HEAD ran `effects` before `loops` and appended opens after already-attached
+machine ops, so the polls sat before the loop open; the new order put them
+inside the outer loop. `effects` now inserts `loop_waits` immediately before the
+virtual loop's first open control (`loop_opens`), restoring the historical
+stream. Quasar default multicast test (`a_tt_metal_mcast_kernel_matmuls_a_band`,
+512x1024x256) passes again; full Quasar e2e: **145 passed / 0 failed / 49
+ignored** (8.76s). Recorded audit: Tensix/cmdbuf streams identical across roles;
+the only dynamic control change was the moved unpack polls.
+
+**Other control fixes in this refactor.**
+- `machine_peephole` recomputes raw forward immediates for all raw branches
+  (`Bne`/`Beq`/`Bltu`/`Bgeu`/`Jal`), not just `Bne`; a deleted skipped no-op
+  under `sel`'s `jal +8` no longer strands the jump (`a_grid_tail_is_each_sites_own_loop_length`,
+  `a_copy_index_page_stays_in_its_trip` green).
+- `strength_reduce::raw_target` forward target uses `imm/4 - 1` skipped words
+  (the branch itself occupies the first word); no live program hit the old
+  off-by-one because raw forward branches only span single-word ops.
+- `debug` audit shadow uses `effective_saved()` (declared plus generated loop
+  counters), avoiding false callee-save findings.
+
+**Single-pass in-place lowering.** The five staged passes (`effects`, `sfpu`,
+`fpu`, `scalar`, `loops`) each were a separate full scan with its own scratch
+`Kernel`, `analyze`, and `virtual_ops` clone; per-op `m.len()`/`drain_from`/
+`attach_scratch` made lowering quadratic on large programs (`lower` 3.37s on
+`gdn_fused_full.ir`). `lower_at_for` is now one forward walk over the live IR:
+`strip_blocks` + one `analyze` + `install_metadata`, a frozen virtual snapshot
+for handler reads, and a suffix-detached tail so each handler's `push` appends
+directly at its anchor before reconnecting the next virtual op. Loop-open
+ordering, scalar per-loop publishes, deferred `loop_waits`, matmul prelude, and
+`lower_setup`/`lower_cleanup` keep their prior order. No new structs; `Analyze`
+no longer clones the virtual op list (walks `k.ops()` and the tail-backward
+`prev` links); `sfp_rows` returns static row slices.
+
+**Direct row loops.** `lower` used to emit 32 unrolled `Dst` row sweeps per
+tile op (145,207 ops), which `fuse_bodies` later collapsed. `fpu::for_rows` now
+emits the sweep as a counted concrete loop (`SETRWC`, `li`, `VirtBne`/`VirtJal`,
+row-0 body, `INCRWC dst +2`, `VirtBgeu`/`VirtJal`, `SETRWC`) with the compute
+counter pair at the current loop depth; short walks (`Row`, 2 rows) stay
+unrolled. Applied to sfpu fill/cast/unary/binary/select/accbinary/transcendental
+sweeps and fpu broadcast zero-fill sweeps.
+
+**Measured (`the_recorded_fused_body_is_accepted_e2e`, BH sim, debug):**
+- `lower`: 145,207 ops / 3,373ms -> **44,710 ops / 78ms** (3.2x fewer emitted ops)
+- fused compile test: 5.02s -> **1.63s**; `fuse_bodies` 155ms -> 21ms (now a
+  structural no-op on SFPU sweeps; left in the pass order pending owner call)
+- full BH sim debug e2e: 21.70s -> **15.29s** (145/0/49; still above 5s bar)
+- full Quasar e2e: **145/0/49** in 8.76s
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean.
+- Full BH `cargo test --tests`: all integration tests green (e2e 145/0/49, coverage 20/0).
+- Quasar `tests/pull_vs_push.rs` times out on the same program at HEAD too (pre-existing;
+  BH passes it; Quasar e2e 145/0/49 green).

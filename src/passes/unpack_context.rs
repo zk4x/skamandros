@@ -65,22 +65,48 @@ impl Kernel {
                 let entries = self.snapshot();
                 let op_at = |i: usize| -> &Op { &entries[i].1 };
                 let entry_at = |i: usize| -> Option<(Core, &Op)> { entries.get(i).map(|(c, o)| (*c, o)) };
-                // Unpack-role loops, as (loop op index, matching end-loop index).
-                let mut unpack_loops: Vec<(usize, usize)> = Vec::new();
-                let mut stack: Vec<usize> = Vec::new();
-                for (i, (core, op)) in entries.iter().enumerate() {
-                    if *core != Core::Unpack {
+                // Unpack-role counted loops, oriented from the lowering's concrete
+                // close sequence: the three consecutive ops `addi index, index, 1;
+                // virtbgeu index, limit, end; virtjal zero, top`, whose branch targets
+                // name the loop's top and end anchor ops (`addi x0, x0, 0`) in this
+                // same unpack stream. As (top anchor index, end anchor index, body
+                // start index): the body begins at the top anchor the back edge jumps
+                // to, so the head reset lands there.
+                let mut unpack_loops: Vec<(usize, usize, usize)> = Vec::new();
+                let mut unpack_pos: BTreeMap<crate::kernel::OpId, usize> = BTreeMap::new();
+                for (i, (core, _)) in entries.iter().enumerate() {
+                    if *core == Core::Unpack {
+                        unpack_pos.insert(ids[i], i);
+                    }
+                }
+                for (i, (entry_core, _)) in entries.iter().enumerate() {
+                    if *entry_core != Core::Unpack {
                         continue;
                     }
-                    match op {
-                        Op::Loop { .. } | Op::LoopReg { .. } => stack.push(i),
-                        Op::EndLoop => {
-                            if let Some(open) = stack.pop() {
-                                unpack_loops.push((open, i));
-                            }
-                        }
-                        _ => {}
+                    let Op::Addi { d, s, imm } = op_at(i) else {
+                        continue;
+                    };
+                    let (Some(Op::VirtBgeu { a, target: end_id, .. }), Some(Op::VirtJal { d: link, target: top_id })) =
+                        (entry_at(i + 1).map(|e| e.1), entry_at(i + 2).map(|e| e.1))
+                    else {
+                        continue;
+                    };
+                    // The close's increment names the index the exit branch tests, and
+                    // the back edge discards its link register: the counted loop's
+                    // close, the one shape `lower::loops` spells it and nothing else
+                    // in the stream does.
+                    if *s != *d || *imm != 1 || *a != *d || *link != crate::riscv::reg::ZERO {
+                        continue;
                     }
+                    let (Some(&top_at), Some(&end_at)) = (unpack_pos.get(top_id), unpack_pos.get(end_id)) else {
+                        continue;
+                    };
+                    // Both targets are the loop's anchors: the no-op add the open's
+                    // skip and the back edge name, in this same stream.
+                    if !matches!(op_at(top_at), Op::Addi { d: 0, s: 0, imm: 0 }) || !matches!(op_at(end_at), Op::Addi { d: 0, s: 0, imm: 0 }) {
+                        continue;
+                    }
+                    unpack_loops.push((top_at, end_at, top_at));
                 }
                 for k in 3..entries.len() {
                     if let Op::Sw { base, at: 0, .. } = op_at(k) {
@@ -160,9 +186,9 @@ impl Kernel {
                 // and `sum_row_of_a_nested_fold_packs_every_key` both went red.)
                 let mut loop_start: BTreeMap<usize, u16> = BTreeMap::new();
                 let mut reset_write = vec![false; writes.len()];
-                for &(loop_at, end_at) in &unpack_loops {
+                for &(loop_at, end_at, body_start) in &unpack_loops {
                     if let Some((wi, _)) = writes.iter().enumerate().find(|(_, w)| loop_at < w.1 && w.1 < end_at) {
-                        loop_start.insert(loop_at, write_ctx[wi]);
+                        loop_start.insert(body_start, write_ctx[wi]);
                         reset_write[wi] = true;
                     }
                 }
@@ -207,7 +233,7 @@ impl Kernel {
                             self.insert_op_before(anchor, core, Op::stallwait(block::UNPACKER, 1 << 10));
                         }
                         let (op_core, op) = (entries[cursor].0, entries[cursor].1.clone());
-                        let is_unpack_loop = op_core == Core::Unpack && matches!(op, Op::Loop { .. } | Op::LoopReg { .. });
+                        let is_unpack_loop = op_core == Core::Unpack && loop_start.contains_key(&cursor);
                         if cursor == identity {
                             let new_op = if stored {
                                 match op {

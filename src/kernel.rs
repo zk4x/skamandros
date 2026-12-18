@@ -405,6 +405,12 @@ impl Kernel {
         self.ops_with_kind().filter(move |(_, k, _)| *k == kind).filter(|(_, _, op)| !matches!(op, Op::Semset { .. })).map(|(_, _, op)| op.clone())
     }
 
+    /// As [`Kernel::stream`], keeping each op's stable id for branch targets.
+    pub fn stream_with_ids(&self, kind: impl Into<OpKind>) -> impl Iterator<Item = (OpId, Op)> + '_ {
+        let kind = kind.into();
+        self.ops_with_kind().filter(move |(_, k, _)| *k == kind).filter(|(_, _, op)| !matches!(op, Op::Semset { .. })).map(|(id, _, op)| (id, op.clone()))
+    }
+
     /// The number of ops in the program order.
     pub fn len(&self) -> usize {
         let mut n = 0;
@@ -1167,9 +1173,6 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
         Op::L1Post { at } => write!(f, "l1post {at:#x}"),
         Op::L1WaitFree { at } => write!(f, "l1waitfree {at:#x}"),
         Op::L1Wait { at } => write!(f, "l1wait {at:#x}"),
-        Op::Repeat { len, count } => write!(f, "repeat {count} x {len}"),
-        Op::Loop { count } => write!(f, "loop {count}"),
-        Op::LoopReg { reg } => write!(f, "loop {}", rx(reg)),
         Op::Li { reg, value } => write!(f, "li {}, {value}", rx(reg)),
         Op::LoadArg { reg, arg } => write!(f, "lw {}, {arg}(a0)", rx(reg)),
         Op::Lw { reg, base, at } => write!(f, "lw {}, {at}({})", rx(reg), rx(base)),
@@ -1183,14 +1186,15 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
         Op::Increment { reg } => write!(f, "increment {}", rx(reg)),
         Op::Addi { d, s, imm } => write!(f, "addi {}, {}, {imm}", rx(d), rx(s)),
         Op::Bne { a, b, imm } => write!(f, "bne {}, {}, {imm}", rx(a), rx(b)),
+        Op::VirtBne { a, b, target } => write!(f, "virtbne {}, {}, op {target}", rx(a), rx(b)),
+        Op::VirtBgeu { a, b, target } => write!(f, "virtbgeu {}, {}, op {target}", rx(a), rx(b)),
+        Op::VirtJal { d, target } => write!(f, "virtjal {}, op {target}", rx(d)),
         Op::L1PollNonZero { base, reg } => {
             write!(f, "poll ({}) != 0 -> {}", rx(base), rx(reg))
         }
         Op::L1PollBelow { base, reg, bound } => {
             write!(f, "poll ({}) >= {} -> {}", rx(base), rx(bound), rx(reg))
         }
-        Op::IfNonZero { cond } => write!(f, "if {} != 0", rx(cond)),
-        Op::EndIf => write!(f, "endif"),
         Op::LoadCoord { reg, axis } => write!(f, "lw {}, core_info+{}(0)", rx(reg), axis * 4),
         Op::CmdbufWrReg { buffer, register, value } => write!(f, "cmdbuf_wr_reg {buffer}, {register}, {}", rx(value)),
         Op::CmdbufIssue { buffer } => write!(f, "cmdbuf_issue {buffer}"),
@@ -1201,10 +1205,6 @@ fn write_op(f: &mut dyn fmt::Write, op: &Op) -> fmt::Result {
         Op::IArith { op, d, a, b } => {
             write!(f, "{} {}, {}, {}", iop_name(op), rx(d), rx(a), rx(b))
         }
-        Op::Cmov { cond, a, b, d } => {
-            write!(f, "cmov {}, {}, {}, {}", rx(d), rx(a), rx(b), rx(cond))
-        }
-        Op::EndLoop => write!(f, "endloop"),
         // A text op prints through its own form; the machine listing never
         // holds one (the lowering removes them all).
         other => write!(f, "{other:?}"),
@@ -1695,7 +1695,6 @@ impl Kernel {
             | Op::Expand { .. }
             | Op::ExpandPull { .. }
             | Op::Roll { .. }
-            | Op::EndLoop
             | Op::EndReader
             | Op::EndCompute
             | Op::Wait { .. }
@@ -2369,7 +2368,6 @@ impl Kernel {
                         | Op::Roll { .. }
                         | Op::Store { .. }
                         | Op::FillCb { .. }
-                        | Op::EndLoop
                         | Op::EndReader
                         | Op::EndCompute
                         | Op::Grid { .. }
@@ -2544,16 +2542,37 @@ impl fmt::Display for MachineListing<'_> {
                 setup[slot] += 1;
             }
         }
+        // Nesting depth per op from each role's concrete counted loops: a
+        // `VirtJal` back-edge to an earlier op on the same role opens a span
+        // over the ops between its target and itself; the back edge prints at
+        // the enclosing depth, as a close marker did.
+        let mut per_core: [Vec<(usize, OpId, Op)>; 5] = std::array::from_fn(|_| Vec::new());
+        for (position, (id, op)) in self.0.ops().enumerate() {
+            let core = self.0.core_of(id);
+            per_core[core.slot()].push((position, id, op.clone()));
+        }
+        let mut depth_by_pos = vec![0usize; self.0.len()];
+        for entries in &per_core {
+            let mut at: BTreeMap<OpId, usize> = BTreeMap::new();
+            for (i, (_, id, _)) in entries.iter().enumerate() {
+                at.insert(*id, i);
+            }
+            for (i, (_, _, op)) in entries.iter().enumerate() {
+                if let Op::VirtJal { target, .. } = *op {
+                    if let Some(&top) = at.get(&target) {
+                        if top < i {
+                            for (position, _, _) in &entries[top..i] {
+                                depth_by_pos[*position] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let o = order(self.0);
-        let mut depths = [0usize; 5];
         for (step, &id) in o.order.iter().enumerate() {
             let (core, local, op, position) = o.nodes[id].clone();
-            let slot = core.slot();
-            let mut depth = depths[slot];
-            if let Op::EndLoop = op {
-                depth = depth.saturating_sub(1);
-                depths[slot] = depth;
-            }
+            let depth = depth_by_pos[position];
             let indent = " ".repeat(depth * 2);
             write!(f, "{step:5} {indent}{:<6} #{:<4} ", core.name(), local)?;
             if recorded[position] {
@@ -2568,9 +2587,6 @@ impl fmt::Display for MachineListing<'_> {
                 write!(f, "   <- {}#{}", p_core.name(), p_local)?;
             }
             writeln!(f)?;
-            if let Op::Loop { .. } = op {
-                depths[slot] += 1;
-            }
         }
         if !o.cycles.is_empty() {
             writeln!(f, "--- {} ops are not reachable: their synchronization is a cycle ---", o.cycles.len())?;

@@ -178,27 +178,37 @@ struct Access {
 /// Every circular buffer access in the machine kernel, in program order.
 ///
 /// `index` is the op's index in its role's stream, the tag the encoded listing
-/// prints beside each word; `depth` is the number of enclosing `Loop` ops.
+/// prints beside each word; `depth` is the number of loops that enclose it.
 fn cb_accesses(m: &Kernel) -> Vec<(u16, Access)> {
-    use crate::kernel::{Core, Op};
-    let mut depth = [0usize; 5];
+    use crate::kernel::{Core, Op, OpId};
+    use std::collections::BTreeMap;
+    let entries = m.snapshot();
+    // Concrete control: a `VirtJal` whose target is an earlier op is a loop's
+    // back edge, and the loop's body runs from the anchor it names
+    // (`addi x0, x0, 0`) through the back edge itself. A conditional's skip
+    // `VirtJal` jumps forward, so it adds no depth. Each loop counts only for
+    // the role owning its back edge, as the per-role markers did.
+    let mut pos = BTreeMap::<OpId, usize>::new();
+    for (i, (id, _)) in m.ops().enumerate() {
+        pos.insert(id, i);
+    }
+    let mut loops: Vec<(Core, usize, usize)> = Vec::new();
+    for (i, (core, op)) in entries.iter().enumerate() {
+        if let Op::VirtJal { target, .. } = op {
+            if let Some(&top_at) = pos.get(target) {
+                if top_at < i && entries[top_at].0 == *core && matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
+                    loops.push((*core, top_at, i));
+                }
+            }
+        }
+    }
     let mut nth = [0usize; 5];
     let mut accesses = Vec::new();
-    for (core, op) in m.iter() {
+    for (i, (core, op)) in entries.iter().enumerate() {
         let slot = core.slot();
         let n = nth[slot];
         nth[slot] += 1;
-        match *op {
-            Op::Loop { .. } => {
-                depth[slot] += 1;
-                continue;
-            }
-            Op::EndLoop => {
-                depth[slot] = depth[slot].saturating_sub(1);
-                continue;
-            }
-            _ => {}
-        }
+        let depth = loops.iter().filter(|l| l.0 == *core && l.1 <= i && i <= l.2).count();
         let (kind, cb, pages) = match *op {
             Op::CbWait { cb, n } => ("wait", cb, n),
             Op::CbPop { cb, n } => ("pop", cb, n),
@@ -213,7 +223,7 @@ fn cb_accesses(m: &Kernel) -> Vec<(u16, Access)> {
             Core::Pack => "pack",
             Core::Writer => "writer",
         };
-        accesses.push((cb.0, Access { role, kind, index: n, depth: depth[slot], pages }));
+        accesses.push((cb.0, Access { role, kind, index: n, depth, pages }));
     }
     accesses
 }
@@ -277,8 +287,25 @@ impl Kernel {
 /// when the unpack's post had no matching math wait.
 impl Kernel {
     pub fn print_sems(&self) {
-        use crate::kernel::{Core, Op};
-        let mut depth = [0usize; 5];
+        use crate::kernel::{Core, Op, OpId};
+        use std::collections::BTreeMap;
+        let entries = self.snapshot();
+        // As [`cb_accesses`]: a `VirtJal` back to an anchor op is a loop's back
+        // edge, and depth counts the loops of the access's own role.
+        let mut pos = BTreeMap::<OpId, usize>::new();
+        for (i, (id, _)) in self.ops().enumerate() {
+            pos.insert(id, i);
+        }
+        let mut loops: Vec<(Core, usize, usize)> = Vec::new();
+        for (i, (core, op)) in entries.iter().enumerate() {
+            if let Op::VirtJal { target, .. } = op {
+                if let Some(&top_at) = pos.get(target) {
+                    if top_at < i && entries[top_at].0 == *core && matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
+                        loops.push((*core, top_at, i));
+                    }
+                }
+            }
+        }
         let mut nth = [0usize; 5];
         // (sem, role, kind, index, depth, per-trip?)
         struct Use {
@@ -288,21 +315,11 @@ impl Kernel {
             depth: usize,
         }
         let mut uses: Vec<(u8, Use)> = Vec::new();
-        for (core, op) in self.iter() {
+        for (i, (core, op)) in entries.iter().enumerate() {
             let slot = core.slot();
             let n = nth[slot];
             nth[slot] += 1;
-            match *op {
-                Op::Loop { .. } => {
-                    depth[slot] += 1;
-                    continue;
-                }
-                Op::EndLoop => {
-                    depth[slot] = depth[slot].saturating_sub(1);
-                    continue;
-                }
-                _ => {}
-            }
+            let depth = loops.iter().filter(|l| l.0 == *core && l.1 <= i && i <= l.2).count();
             let (kind, sem) = match *op {
                 Op::SemWait { sem, .. } => ("take", sem),
                 Op::SemGet { sem } => ("get", sem),
@@ -318,7 +335,7 @@ impl Kernel {
                 Core::Pack => "pack",
                 Core::Writer => "writer",
             };
-            uses.push((sem, Use { role, kind, index: n, depth: depth[slot] }));
+            uses.push((sem, Use { role, kind, index: n, depth }));
         }
         eprintln!("--- semaphore credits ---");
         for (sem, _) in self.sems.iter() {
@@ -377,7 +394,8 @@ pub(crate) struct UnpackTrip {
 /// that states its count only that many), so a row's `trip` is the number the
 /// refusal's message names.
 fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
-    use crate::kernel::Op;
+    use crate::kernel::{Core, Op, OpId};
+    use std::collections::BTreeMap;
     use tt_isa::cfg::blackhole::{thcon, thread};
     let bases = [thcon::THCON_SEC0_REG3_Base_address.addr32(), thcon::THCON_SEC1_REG3_Base_address.addr32()];
     let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
@@ -398,38 +416,78 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
     let mut sel = 0u16;
     let mut sel_at: Option<usize> = None;
     let mut trips: Vec<UnpackTrip> = Vec::new();
-    let mut i = 0usize;
-    // (body start, trips done, trips to walk) of each enclosing loop, innermost
-    // last. A loop that states its count is walked no more trips than it has,
-    // so a one-trip body cannot produce a carryover that never happens; a count
-    // in a register is walked three, because the program must be right for
-    // every trip the hardware can take.
-    let mut loops: Vec<(usize, u32, u32)> = Vec::new();
     let entries = m.snapshot();
-    while i < entries.len() {
-        match entries[i].1 {
-            Op::Loop { count } => {
-                loops.push((i + 1, 0, count.clamp(1, 3)));
-                i += 1;
-                continue;
-            }
-            Op::LoopReg { .. } => {
-                loops.push((i + 1, 0, 3));
-                i += 1;
-                continue;
-            }
-            Op::EndLoop => {
-                if let Some((start, done, walk)) = loops.last_mut() {
-                    *done += 1;
-                    if *done < *walk {
-                        i = *start;
-                        continue;
+    // Concrete control: a `VirtJal` back to an earlier anchor op is a loop's
+    // back edge, and the body runs from the anchor through the back edge. The
+    // replay stack holds the unpack role's loops only — an `Unpacr`, the thread
+    // word and the base writes are unpack ops, and the compute roles' loops
+    // open adjacently, so one role's nest replays exactly the bodies the rows
+    // sit in. A conditional (no back edge) is walked once, its body not
+    // replayed. A loop that states its count — a `Li` of the branch's own
+    // register right before the open pair — is walked no more trips than it
+    // has, so a one-trip body cannot produce a carryover that never happens;
+    // a count in a register is walked three, because the program must be right
+    // for every trip the hardware can take.
+    let mut pos = BTreeMap::<OpId, usize>::new();
+    for (i, (id, _)) in m.ops().enumerate() {
+        pos.insert(id, i);
+    }
+    // (top anchor index, trips to walk) a body starts at, and (back edge index,
+    // top anchor index) a trip ends at.
+    let mut opens: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut backs: BTreeMap<usize, usize> = BTreeMap::new();
+    for (i, (core, op)) in entries.iter().enumerate() {
+        if *core != Core::Unpack {
+            continue;
+        }
+        let Op::VirtJal { target, .. } = op else { continue };
+        let Some(&top_at) = pos.get(target) else { continue };
+        if top_at >= i || entries[top_at].0 != *core || !matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
+            continue;
+        }
+        let mut walk = 3u32;
+        // The open pair sits directly before the top anchor: the `VirtBne` over
+        // its skip. A `Li` of the branch's own register before the pair states
+        // the count; a runtime bound leaves the index `Li` there and walks
+        // three.
+        if let Some(bne) = top_at.checked_sub(2).and_then(|k| entries.get(k)) {
+            if let Op::VirtBne { a, .. } = &bne.1 {
+                if let Some(count_op) = top_at.checked_sub(3).and_then(|k| entries.get(k)) {
+                    if let Op::Li { reg, value } = &count_op.1 {
+                        if reg == a {
+                            walk = (*value).clamp(1, 3);
+                        }
                     }
-                    loops.pop();
                 }
-                i += 1;
-                continue;
             }
+        }
+        opens.insert(top_at, walk);
+        backs.insert(i, top_at);
+    }
+    // (top anchor index, trips done, trips to walk) of each enclosing loop,
+    // innermost last.
+    let mut stack: Vec<(usize, u32, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < entries.len() {
+        // The back edge ends one trip of the loop it names: replay its body
+        // while trips remain, else the loop is done.
+        if let Some(&top_at) = backs.get(&i) {
+            if let Some(entry) = stack.iter_mut().rev().find(|e| e.0 == top_at) {
+                entry.1 += 1;
+                if entry.1 < entry.2 {
+                    i = top_at + 1;
+                    continue;
+                }
+                stack.retain(|e| e.0 != top_at);
+            }
+            i += 1;
+            continue;
+        }
+        // The top anchor starts the body: push the loop for trip numbering.
+        if let Some(&walk) = opens.get(&i) {
+            stack.push((i, 0, walk));
+        }
+        match entries[i].1 {
             Op::ThreadWord { addr, value } if addr == context_word => {
                 sel = value & 1;
                 sel_at = Some(i);
@@ -453,7 +511,7 @@ fn unpack_trips(m: &Kernel) -> Vec<UnpackTrip> {
             Op::Unpacr { unit, .. } => {
                 if let Some((ctx, wpos)) = last[unit as usize] {
                     trips.push(UnpackTrip {
-                        trip: loops.last().map_or(0, |&(_, done, _)| done + 1),
+                        trip: stack.last().map_or(0, |&(_, done, _)| done + 1),
                         op: i,
                         unit,
                         write_context: ctx,
@@ -483,7 +541,8 @@ pub(crate) type McastPairing = (Vec<[usize; 8]>, Vec<Option<usize>>, Vec<Option<
 /// construction.
 impl Kernel {
     pub(crate) fn mcast_walk(&self) -> McastPairing {
-        use crate::kernel::{IOp, Op};
+        use crate::kernel::{Core, IOp, Op, OpId};
+        use std::collections::BTreeMap;
         if self.mcast.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
@@ -519,16 +578,31 @@ impl Kernel {
         // Loop depth of each signal's first site: the wait must sit at the
         // expand trip's own loop head, the DONE increment at consumption —
         // a depth mismatch is the classic arrival placed at the wrong nest.
-        let mut depth = [0usize; 5];
+        // As [`cb_accesses`]: a `VirtJal` back to an anchor op is a loop's
+        // back edge, and depth counts the loops of the signal's own role.
+        let entries = self.snapshot();
+        let mut pos = BTreeMap::<OpId, usize>::new();
+        for (i, (id, _)) in self.ops().enumerate() {
+            pos.insert(id, i);
+        }
+        let mut loops: Vec<(Core, usize, usize)> = Vec::new();
+        for (i, (core, op)) in entries.iter().enumerate() {
+            if let Op::VirtJal { target, .. } = op {
+                if let Some(&top_at) = pos.get(target) {
+                    if top_at < i && entries[top_at].0 == *core && matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
+                        loops.push((*core, top_at, i));
+                    }
+                }
+            }
+        }
         let mut got_wait_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
         let mut done_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
         let mut arrive_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
-        for (core, op) in self.iter() {
+        for (i, (core, op)) in entries.iter().enumerate() {
             let slot = core.slot();
             let regs = &mut regval[slot];
+            let depth = loops.iter().filter(|l| l.0 == *core && l.1 <= i && i <= l.2).count();
             match *op {
-                Op::Loop { .. } | Op::LoopReg { .. } => depth[slot] += 1,
-                Op::EndLoop => depth[slot] = depth[slot].saturating_sub(1),
                 Op::Li { reg, value } => regs[reg as usize] = Some(Sym::Abs(value)),
                 Op::LoadArg { reg, arg } => {
                     regs[reg as usize] = (arg == crate::passes::mover::ARG_MCAST_SITES).then_some(Sym::Sites);
@@ -546,13 +620,13 @@ impl Kernel {
                             match off {
                                 ARRIVE => {
                                     if arrive_depth[site].is_none() {
-                                        arrive_depth[site] = Some(depth[slot]);
+                                        arrive_depth[site] = Some(depth);
                                     }
                                     counts[site][0] += 1
                                 }
                                 GOT => {
                                     if got_wait_depth[site].is_none() {
-                                        got_wait_depth[site] = Some(depth[slot]);
+                                        got_wait_depth[site] = Some(depth);
                                     }
                                     counts[site][3] += 1
                                 }
@@ -570,7 +644,7 @@ impl Kernel {
                                 GOT => counts[site][2] += 1,
                                 DONE => {
                                     if done_depth[site].is_none() {
-                                        done_depth[site] = Some(depth[slot]);
+                                        done_depth[site] = Some(depth);
                                     }
                                     counts[site][4] += 1
                                 }
@@ -1381,7 +1455,7 @@ impl fmt::Display for Stream {
         if self.elems.is_empty() {
             return Ok(());
         }
-        let mut shadow = Shadow { saved_regs: self.saved.clone(), ..Default::default() };
+        let mut shadow = Shadow { saved_regs: self.effective_saved(), ..Default::default() };
         for (at, elem) in self.rendered().iter().enumerate() {
             write!(f, "{at:4}: ")?;
             if let Elem::Riscv(word) = elem {

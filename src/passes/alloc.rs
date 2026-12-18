@@ -65,7 +65,7 @@ const VIRTUAL: u16 = 16;
 /// tile and immediately reads it back, one `DstId` slot per intermediate. This
 /// pass turns a run of sweeps into one body: the interior stores and loads
 /// disappear, their values cross in a lane register through an `SFPMOV`, and
-/// the merged body is run 32 times by a [`Op::Repeat`]. One load and one
+/// the merged body is run 32 times by a concrete counted loop. One load and one
 /// store per tile remain — the traffic of a hand-written activation.
 ///
 /// It is exact: a value is interior only when exactly one sweep writes it, no
@@ -96,11 +96,32 @@ impl Kernel {
                 }
             }
         }
-        let mut out: Vec<(Option<OpId>, OpKind, Op)> = Vec::with_capacity(entries.len());
+        // Every loop depth a Math op sits at, from the concrete back edges of
+        // lowering's counted loops.
+        let math: Vec<(OpId, &Op)> = entries.iter().filter(|(_, k, _)| *k == OpKind::Math).map(|(id, _, op)| (*id, op)).collect();
+        let mut math_at: BTreeMap<OpId, usize> = BTreeMap::new();
+        for (i, (id, _)) in math.iter().enumerate() {
+            math_at.insert(*id, i);
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (i, (_, op)) in math.iter().enumerate() {
+            if let Op::VirtJal { target, .. } = *op {
+                if let Some(&top) = math_at.get(target) {
+                    if top < i {
+                        spans.push((top, i));
+                    }
+                }
+            }
+        }
+        let depth_at = |id: OpId| -> usize {
+            let Some(&p) = math_at.get(&id) else {
+                return 0;
+            };
+            spans.iter().filter(|(top, end)| *top <= p && p <= *end).count()
+        };
         let mut removed: Vec<OpId> = Vec::new();
         let mut at = 0usize;
         while at < entries.len() {
-            let start = at;
             let mut rows: Vec<usize> = Vec::new();
             while at < entries.len() {
                 let (kind, op) = (entries[at].1, &entries[at].2);
@@ -112,51 +133,61 @@ impl Kernel {
                 }
             }
             if rows.is_empty() {
-                out.push((Some(entries[at].0), entries[at].1, entries[at].2.clone()));
                 at += 1;
                 continue;
             }
             let section: Vec<Op> = rows.iter().map(|&i| entries[i].2.clone()).collect();
-            match parse_sweeps(&section) {
-                Some(sweeps) => {
-                    removed.extend(rows.iter().map(|&i| entries[i].0));
-                    for op in fuse_section(self, &sweeps, &stores, &loads, &other)? {
-                        out.push((None, OpKind::Math, op));
-                    }
+            if let Some(sweeps) = parse_sweeps(&section) {
+                let anchor = entries[rows[0]].0;
+                let depth = depth_at(anchor);
+                for (count, body) in fuse_section(self, &sweeps, &stores, &loads, &other)? {
+                    insert_repeat_loop(self, anchor, OpKind::Math, count, depth, body)?;
                 }
-                None => {
-                    for e in &entries[start..at] {
-                        out.push((Some(e.0), e.1, e.2.clone()));
-                    }
-                }
+                removed.extend(rows.iter().map(|&i| entries[i].0));
             }
         }
         for id in removed {
             self.unlink_op(id);
         }
-        let mut pending: Vec<(OpKind, Op)> = Vec::new();
-        for (old, kind, op) in out {
-            if let Some(_id) = old {
-                if !pending.is_empty() {
-                    let anchor = _id;
-                    for (kind, op) in pending.drain(..) {
-                        self.insert_op_before(anchor, kind, op);
-                    }
-                }
-            } else {
-                pending.push((kind, op));
-            }
-        }
-        for (kind, op) in pending {
-            if self.tail.is_null() {
-                self.push(kind, op);
-            } else {
-                let tail = self.tail;
-                self.insert_op_after(tail, kind, op);
-            }
-        }
         Ok(())
     }
+}
+
+/// Wrap `body` in the concrete counted-loop sequence a repeat runs: a
+/// `Setrwc` bracket, the role's depth counter pair from [`COMPUTE_PAIRS`],
+/// the body, one `INCRWC` stepping `DstId` two rows per trip, and the counted
+/// loop close.
+fn insert_repeat_loop(m: &mut Kernel, at: OpId, kind: OpKind, count: u32, depth: usize, body: Vec<Op>) -> Result<(), ttStatus> {
+    let (index, limit) = *crate::lower::COMPUTE_PAIRS.get(depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+    let zero = crate::riscv::reg::ZERO;
+    m.insert_op_before(at, kind, Op::setrwc(0, 0, 0, false, false, false));
+    m.insert_op_before(at, kind, Op::li(index, 0));
+    m.insert_op_before(at, kind, Op::li(limit, count));
+    let bne = m.insert_op_before(at, kind, Op::virt_bne(limit, zero, OpId::NULL));
+    let skip = m.insert_op_before(at, kind, Op::virt_jal(zero, OpId::NULL));
+    let top = m.insert_op_before(at, kind, Op::addi(zero, zero, 0));
+    for op in body {
+        m.insert_op_before(at, kind, op);
+    }
+    m.insert_op_before(at, kind, Op::incrwc(0, 0, 2));
+    m.insert_op_before(at, kind, Op::addi(index, index, 1));
+    let bgeu = m.insert_op_before(at, kind, Op::virt_bgeu(index, limit, OpId::NULL));
+    let back = m.insert_op_before(at, kind, Op::virt_jal(zero, OpId::NULL));
+    let end = m.insert_op_before(at, kind, Op::addi(zero, zero, 0));
+    m.insert_op_before(at, kind, Op::setrwc(0, 0, 0, false, false, false));
+    if let Op::VirtBne { target, .. } = m.at_mut(bne) {
+        *target = top;
+    }
+    if let Op::VirtJal { target, .. } = m.at_mut(skip) {
+        *target = end;
+    }
+    if let Op::VirtBgeu { target, .. } = m.at_mut(bgeu) {
+        *target = end;
+    }
+    if let Op::VirtJal { target, .. } = m.at_mut(back) {
+        *target = top;
+    }
+    Ok(())
 }
 
 /// Every op that is part of a row body: the SFPU sequence, its load and store,
@@ -281,8 +312,8 @@ fn fuse_section(
     stores: &BTreeMap<DstId, usize>,
     loads: &BTreeMap<DstId, usize>,
     other: &BTreeSet<DstId>,
-) -> Result<Vec<Op>, ttStatus> {
-    let mut out: Vec<Op> = Vec::new();
+) -> Result<Vec<(u32, Vec<Op>)>, ttStatus> {
+    let mut out: Vec<(u32, Vec<Op>)> = Vec::new();
     // Who reads each value, over the whole section: the cone is the
     // reader-closure of its first sweep, so a value defined early and used at
     // the end pulls the sweeps in between with it.
@@ -316,8 +347,7 @@ fn fuse_section(
             end = next.min(sweeps.len());
         }
         let body = build_group(m, &sweeps[at..end], stores, loads, other)?;
-        out.push(Op::repeat(body.len() as u16, 32));
-        out.extend(body);
+        out.push((32, body));
         at = end;
     }
     Ok(out)
@@ -668,37 +698,47 @@ fn dst_touches(op: &Op) -> Vec<(DstId, bool)> {
 /// role opens is the n-th loop every other role opens, the same pairing
 /// `reg_sync::reg_sync` uses for its semaphores.
 fn loop_spans(m: &Kernel) -> Result<Vec<(usize, usize)>, ttStatus> {
-    let slot = |role: Core| match role {
-        Core::Unpack => Some(0),
-        Core::Math => Some(1),
-        Core::Pack => Some(2),
-        Core::Reader | Core::Writer => None,
-    };
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut stacks: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut opened = [0usize; 3];
-    for (at, (role, op)) in m.iter().enumerate() {
-        let Some(r) = slot(role) else {
-            continue;
-        };
-        match op {
-            Op::Loop { .. } | Op::LoopReg { .. } => {
-                let ordinal = opened[r];
-                opened[r] += 1;
-                stacks[r].push(ordinal);
-                if ordinal == spans.len() {
-                    spans.push((at, 0));
-                } else {
-                    spans[ordinal].0 = spans[ordinal].0.min(at);
+    for role in [Core::Unpack, Core::Math, Core::Pack] {
+        let kind = crate::kernel::OpKind::from(role);
+        let stream: Vec<(usize, OpId, Op)> = m
+            .ops_with_kind()
+            .enumerate()
+            .filter(|(_, (_, k, op))| *k == kind && !matches!(op, Op::Semset { .. }))
+            .map(|(at, (id, _, op))| (at, id, op.clone()))
+            .collect();
+        let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+        for (i, (_, id, _)) in stream.iter().enumerate() {
+            index_of.insert(*id, i);
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (i, (_, _, op)) in stream.iter().enumerate() {
+            if let Op::VirtJal { target, .. } = *op {
+                if i >= 3 && matches!(&stream[i - 3].2, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }) {
+                    continue;
+                }
+                if let Some(&top) = index_of.get(&target) {
+                    if top < i {
+                        let end = if i + 1 < stream.len() && matches!(stream[i + 1].2, Op::Addi { d: 0, s: 0, imm: 0 }) {
+                            i + 1
+                        } else {
+                            i
+                        };
+                        pairs.push((top, end));
+                    }
                 }
             }
-            Op::EndLoop => {
-                let Some(ordinal) = stacks[r].pop() else {
-                    return Err(crate::status::internal_bug("alloc: an end-of-loop has no open loop"));
-                };
-                spans[ordinal].1 = spans[ordinal].1.max(at);
+        }
+        pairs.sort_unstable_by_key(|(top, _)| *top);
+        for (ordinal, (top, end)) in pairs.into_iter().enumerate() {
+            let start_at = stream[top].0;
+            let end_at = stream[end].0;
+            if ordinal == spans.len() {
+                spans.push((start_at, end_at));
+            } else {
+                spans[ordinal].0 = spans[ordinal].0.min(start_at);
+                spans[ordinal].1 = spans[ordinal].1.max(end_at);
             }
-            _ => {}
         }
     }
     Ok(spans)

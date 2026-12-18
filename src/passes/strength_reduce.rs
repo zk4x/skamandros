@@ -21,7 +21,8 @@ pub(crate) fn reg_write(op: &Op) -> Option<u8> {
         | Op::RoccPoll { reg, .. }
         | Op::L1PollNonZero { reg, .. }
         | Op::L1PollBelow { reg, .. } => Some(*reg),
-        Op::Addi { d, .. } | Op::IArith { d, .. } | Op::Cmov { d, .. } => Some(*d),
+        Op::Addi { d, .. } | Op::IArith { d, .. } | Op::Lui { d, .. } => Some(*d),
+        Op::Jal { d, .. } | Op::VirtJal { d, .. } if *d != 0 => Some(*d),
         _ => None,
     }
 }
@@ -30,19 +31,19 @@ pub(crate) fn reg_reads(op: &Op, out: &mut Vec<u8>) {
     match op {
         Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => out.push(*bound),
         Op::Sw { value, base, .. } => out.extend([*value, *base]),
-        Op::Bne { a, b, .. } => out.extend([*a, *b]),
+        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => {
+            out.extend([*a, *b])
+        }
         Op::NiuReadsFlushed { issued, .. } => out.push(*issued),
         Op::NiuWritesFlushed { issued, .. } => out.push(*issued),
-        Op::Increment { reg } | Op::LoopReg { reg } => out.push(*reg),
+        Op::Increment { reg } => out.push(*reg),
         Op::RoccPoll { .. } => {}
         Op::Addi { s, .. } => out.push(*s),
         Op::CmdbufWrReg { value, .. } => out.push(*value),
         Op::L1PollNonZero { base, .. } => out.push(*base),
         Op::L1PollBelow { base, bound, .. } => out.extend([*base, *bound]),
-        Op::IfNonZero { cond } => out.push(*cond),
         Op::Lw { base, .. } => out.push(*base),
         Op::IArith { a, b, .. } => out.extend([*a, *b]),
-        Op::Cmov { cond, a, b, .. } => out.extend([*cond, *a, *b]),
         Op::SetDmaReg { value, .. } => out.push(*value),
         Op::QuasarUnpackBase { extra: Some(r), .. } | Op::QuasarPackBase { extra: Some(r), .. } => out.push(*r),
         _ => {}
@@ -83,91 +84,12 @@ pub(crate) fn writes_mask(op: &Op) -> u32 {
 
 struct ROp {
     pos: usize,
-    id: usize,
+    id: crate::kernel::OpId,
     op: Op,
 }
 
-enum RNode {
-    Op(ROp),
-    Loop { marker: ROp, end: ROp, body: Vec<RNode> },
-    If { marker: ROp, end: ROp, body: Vec<RNode> },
-    Repeat { marker: ROp, body: Vec<RNode> },
-}
-
-struct RParser {
-    seq: Vec<(usize, Op)>,
-    at: usize,
-    next_id: usize,
-}
-
-impl RParser {
-    fn op(&mut self) -> ROp {
-        let (pos, op) = self.seq[self.at].clone();
-        let id = self.next_id;
-        self.next_id += 1;
-        ROp { pos, id, op }
-    }
-
-    fn block(&mut self) -> Vec<RNode> {
-        let mut nodes = Vec::new();
-        while self.at < self.seq.len() {
-            match self.seq[self.at].1 {
-                Op::EndLoop | Op::EndIf => break,
-                Op::Loop { .. } | Op::LoopReg { .. } => {
-                    let marker = self.op();
-                    self.at += 1;
-                    let body = self.block();
-                    assert!(matches!(self.seq.get(self.at).map(|x| &x.1), Some(Op::EndLoop)), "strength_reduce: loop without endloop");
-                    let end = self.op();
-                    self.at += 1;
-                    nodes.push(RNode::Loop { marker, end, body });
-                }
-                Op::IfNonZero { .. } => {
-                    let marker = self.op();
-                    self.at += 1;
-                    let body = self.block();
-                    assert!(matches!(self.seq.get(self.at).map(|x| &x.1), Some(Op::EndIf)), "strength_reduce: if without endif");
-                    let end = self.op();
-                    self.at += 1;
-                    nodes.push(RNode::If { marker, end, body });
-                }
-                Op::Repeat { len, .. } => {
-                    let marker = self.op();
-                    self.at += 1;
-                    let mut body = Vec::with_capacity(usize::from(len));
-                    for _ in 0..usize::from(len) {
-                        assert!(self.at < self.seq.len(), "strength_reduce: repeat past stream");
-                        body.push(RNode::Op(self.op()));
-                        self.at += 1;
-                    }
-                    nodes.push(RNode::Repeat { marker, body });
-                }
-                _ => {
-                    nodes.push(RNode::Op(self.op()));
-                    self.at += 1;
-                }
-            }
-        }
-        nodes
-    }
-}
-
-fn remove_dead_branches(nodes: &mut Vec<RNode>) {
-    let mut i = 0;
-    while i < nodes.len() {
-        match &mut nodes[i] {
-            RNode::Op(ro) => {
-                if matches!(ro.op, Op::Bne { a, b, .. } if a == b) {
-                    nodes.remove(i);
-                    continue;
-                }
-            }
-            RNode::Loop { body, .. } | RNode::If { body, .. } | RNode::Repeat { body, .. } => {
-                remove_dead_branches(body);
-            }
-        }
-        i += 1;
-    }
+fn remove_dead_branches(ops: &mut Vec<ROp>) {
+    ops.retain(|ro| !matches!(ro.op, Op::Bne { a, b, .. } if a == b));
 }
 
 struct Cell {
@@ -178,72 +100,146 @@ struct Cell {
 }
 
 /// What the deadlock checker's symbolic register model does with an op: it
-/// evaluates `Li`, `LoadArg` and `IArith`, reads a register at `IfNonZero` and
-/// `LoopReg`, and leaves every other destination untouched. A rewrite that
-/// changes an `IArith` into an op the model does not evaluate must therefore
-/// keep the model-visible dependence set unchanged; `sens_out` is the register
-/// set whose value can reach a control read through that model.
+/// evaluates `Li`, `Addi`, `LoadArg`, `IArith` and `Lui`, computes branch
+/// guards from their read registers, and leaves every other destination
+/// untouched. A rewrite that changes an `IArith` into an op the model does not
+/// evaluate must therefore keep the model-visible dependence set unchanged;
+/// `sens_out` is the register set whose value can reach a control read through
+/// that model.
 enum ModelOp {
-    Control(u8),
+    Control,
     Handled(u8),
     Unhandled,
 }
 
 struct Live {
-    by_id: HashMap<usize, (u32, u32)>,
-    sens_out: HashMap<usize, u32>,
+    by_id: HashMap<crate::kernel::OpId, (u32, u32)>,
+    sens_out: HashMap<crate::kernel::OpId, u32>,
 }
 
 fn model_op(op: &Op) -> ModelOp {
     match op {
-        Op::IfNonZero { cond } => ModelOp::Control(*cond),
-        Op::LoopReg { reg } => ModelOp::Control(*reg),
-        Op::Li { reg, .. } | Op::LoadArg { reg, .. } => ModelOp::Handled(*reg),
-        Op::IArith { d, .. } => ModelOp::Handled(*d),
+        Op::Li { reg, .. } | Op::LoadArg { reg, .. } | Op::Addi { d: reg, .. } | Op::IArith { d: reg, .. } | Op::Lui { d: reg, .. } => ModelOp::Handled(*reg),
+        Op::Jal { d, .. } | Op::VirtJal { d, .. } if *d != 0 => ModelOp::Handled(*d),
+        Op::Jal { .. } | Op::VirtJal { .. } => ModelOp::Unhandled,
+        Op::Bne { .. } | Op::Beq { .. } | Op::Bltu { .. } | Op::Bgeu { .. } | Op::VirtBne { .. } | Op::VirtBgeu { .. } => ModelOp::Control,
         _ => ModelOp::Unhandled,
     }
 }
 
-fn build_cfg(nodes: &[RNode], next: usize, cells: &mut Vec<Cell>, ids: &mut HashMap<usize, usize>) -> usize {
-    let mut cur = next;
-    for node in nodes.iter().rev() {
-        match node {
-            RNode::Op(ro) => {
-                let idx = cells.len();
-                cells.push(Cell { reads: reads_mask(&ro.op), writes: writes_mask(&ro.op), succ: vec![cur], model: model_op(&ro.op) });
-                ids.insert(ro.id, idx);
-                cur = idx;
-            }
-            RNode::If { marker, body, .. } => {
-                let idx = cells.len();
-                cells.push(Cell { reads: 0, writes: 0, succ: Vec::new(), model: ModelOp::Unhandled });
-                ids.insert(marker.id, idx);
-                let body_entry = build_cfg(body, next, cells, ids);
-                cells[idx] = Cell { reads: reads_mask(&marker.op), writes: writes_mask(&marker.op), succ: vec![body_entry, next], model: model_op(&marker.op) };
-                cur = idx;
-            }
-            RNode::Loop { marker, body, .. } | RNode::Repeat { marker, body, .. } => {
-                let idx = cells.len();
-                cells.push(Cell { reads: 0, writes: 0, succ: Vec::new(), model: ModelOp::Unhandled });
-                ids.insert(marker.id, idx);
-                let body_entry = build_cfg(body, idx, cells, ids);
-                cells[idx] = Cell { reads: reads_mask(&marker.op), writes: writes_mask(&marker.op), succ: vec![body_entry, next], model: model_op(&marker.op) };
-                cur = idx;
-            }
-        }
-    }
-    cur
+fn is_control(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Bne { .. } | Op::Beq { .. } | Op::Bltu { .. } | Op::Bgeu { .. } | Op::Jal { .. } | Op::VirtBne { .. } | Op::VirtBgeu { .. } | Op::VirtJal { .. }
+    )
 }
 
-fn liveness(nodes: &[RNode]) -> Live {
-    let mut cells = vec![Cell { reads: 0, writes: 0, succ: Vec::new(), model: ModelOp::Unhandled }];
-    let mut ids = HashMap::new();
-    build_cfg(nodes, 0, &mut cells, &mut ids);
-    let n = cells.len();
+/// Instruction words the raw control ops around a branch occupy. Raw branches
+/// come from scalar selects (`bne +12; addi; jal +8; addi`) and short spins
+/// (`lw; bne -4`); every op between branch and target there is one word, and
+/// a multiword scalar op keeps its hardware length.
+fn branch_word_len(op: &Op) -> usize {
+    match op {
+        Op::Li { .. } => 2,
+        Op::LoadCoord { .. } => 3,
+        Op::IArith { op: IOp::Eq | IOp::Ne, .. } => 2,
+        Op::VirtBne { .. } | Op::VirtBgeu { .. } => 2,
+        _ => 1,
+    }
+}
+
+fn raw_target(ops: &[ROp], i: usize, imm: i32) -> Option<usize> {
+    if imm % 4 != 0 {
+        return None;
+    }
+    let delta = imm / 4;
+    if delta == 0 {
+        return Some(i);
+    }
+    if delta > 0 {
+        // The immediate is a byte offset from the branch PC and the first op
+        // after the branch starts at word offset 1, so the skipped ops between
+        // branch and target span imm/4 - 1 words.
+        let want = delta - 1;
+        let mut acc = 0i32;
+        let mut j = i + 1;
+        while j < ops.len() {
+            if acc == want {
+                return Some(j);
+            }
+            acc += branch_word_len(&ops[j].op) as i32;
+            j += 1;
+            if acc > want {
+                return None;
+            }
+        }
+        // The target fell at or past the end of the sequence; refuse it.
+        None
+    } else {
+        let want = -delta;
+        let mut acc = 0i32;
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            acc += branch_word_len(&ops[j].op) as i32;
+            if acc == want {
+                return Some(j);
+            }
+            if acc > want {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+/// The control successors of op `i`: (branch target, falls through).
+fn control_succ(ops: &[ROp], i: usize, by_id: &HashMap<crate::kernel::OpId, usize>) -> Option<(Option<usize>, bool)> {
+    let id_idx = |id| by_id.get(&id).copied();
+    match ops[i].op {
+        Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } => Some((id_idx(target), true)),
+        Op::VirtJal { target, .. } => Some((id_idx(target), false)),
+        Op::Bne { imm, .. } | Op::Beq { imm, .. } | Op::Bltu { imm, .. } | Op::Bgeu { imm, .. } => Some((raw_target(ops, i, imm), true)),
+        Op::Jal { imm, .. } => Some((raw_target(ops, i, imm), false)),
+        _ => None,
+    }
+}
+
+fn liveness(ops: &[ROp]) -> Live {
+    let n = ops.len();
+    let mut by_id: HashMap<crate::kernel::OpId, usize> = HashMap::new();
+    for (i, ro) in ops.iter().enumerate() {
+        by_id.insert(ro.id, i);
+    }
+    let cells: Vec<Cell> = ops
+        .iter()
+        .enumerate()
+        .map(|(i, ro)| {
+            let mut succ = Vec::new();
+            match control_succ(ops, i, &by_id) {
+                Some((target, fallthrough)) => {
+                    if let Some(t) = target {
+                        if !succ.contains(&t) {
+                            succ.push(t);
+                        }
+                    }
+                    if fallthrough && i + 1 < n {
+                        succ.push(i + 1);
+                    }
+                }
+                None => {
+                    if i + 1 < n {
+                        succ.push(i + 1);
+                    }
+                }
+            }
+            Cell { reads: reads_mask(&ro.op), writes: writes_mask(&ro.op), succ, model: model_op(&ro.op) }
+        })
+        .collect();
     let mut live_in = vec![0u32; n];
     loop {
         let mut changed = false;
-        for c in 0..n {
+        for c in (0..n).rev() {
             let mut out = 0u32;
             for &s in &cells[c].succ {
                 out |= live_in[s];
@@ -269,13 +265,13 @@ fn liveness(nodes: &[RNode]) -> Live {
     let mut sens_in = vec![0u32; n];
     loop {
         let mut changed = false;
-        for c in 0..n {
+        for c in (0..n).rev() {
             let mut out = 0u32;
             for &s in &cells[c].succ {
                 out |= sens_in[s];
             }
             let inn = match cells[c].model {
-                ModelOp::Control(reg) => out | rbit(reg),
+                ModelOp::Control => out | cells[c].reads,
                 ModelOp::Handled(dst) => {
                     if (out & rbit(dst)) != 0 {
                         (out & !rbit(dst)) | cells[c].reads
@@ -302,13 +298,13 @@ fn liveness(nodes: &[RNode]) -> Live {
         }
         sens_out_cell[c] = out;
     }
-    let mut by_id = HashMap::new();
+    let mut by_id_out = HashMap::new();
     let mut sens_out = HashMap::new();
-    for (id, c) in ids {
-        by_id.insert(id, (live_in[c], live_out[c]));
+    for (id, c) in by_id {
+        by_id_out.insert(id, (live_in[c], live_out[c]));
         sens_out.insert(id, sens_out_cell[c]);
     }
-    Live { by_id, sens_out }
+    Live { by_id: by_id_out, sens_out }
 }
 
 fn fold_add_sub(op: &Op, reg_val: u8, value: u32) -> Option<(u8, Op)> {
@@ -344,37 +340,56 @@ fn fold_add_sub(op: &Op, reg_val: u8, value: u32) -> Option<(u8, Op)> {
     }
 }
 
-fn fold_runs(nodes: &mut Vec<RNode>, live: &Live) {
-    let mut i = 0;
-    while i < nodes.len() {
-        if !matches!(nodes[i], RNode::Op(_)) {
-            match &mut nodes[i] {
-                RNode::Loop { body, .. } | RNode::If { body, .. } | RNode::Repeat { body, .. } => fold_runs(body, live),
-                RNode::Op(_) => {}
+/// The maximal straight-line runs: no control op inside, and no branch lands
+/// on an op between the run's first and last element.
+fn blocks(ops: &[ROp]) -> Vec<(usize, usize)> {
+    let n = ops.len();
+    let by_id: HashMap<crate::kernel::OpId, usize> = ops.iter().enumerate().map(|(i, ro)| (ro.id, i)).collect();
+    let mut target = vec![false; n];
+    for i in 0..n {
+        if let Some((Some(t), _)) = control_succ(ops, i, &by_id) {
+            if t < n {
+                target[t] = true;
             }
-            i += 1;
+        }
+    }
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    for i in 0..n {
+        if is_control(&ops[i].op) {
+            if start < i {
+                runs.push((start, i));
+            }
+            start = i + 1;
             continue;
         }
-        let start = i;
-        while i < nodes.len() && matches!(nodes[i], RNode::Op(_)) {
-            i += 1;
+        if i > start && target[i] {
+            runs.push((start, i));
+            start = i;
         }
-        let end = i;
+    }
+    if start < n {
+        runs.push((start, n));
+    }
+    runs
+}
+
+fn fold_runs(ops: &mut Vec<ROp>, live: &Live, runs: &[(usize, usize)]) {
+    let mut removes: Vec<usize> = Vec::new();
+    // Runs are processed in reverse so an earlier run's removals do not shift
+    // the indices of a later one.
+    for &(start, end) in runs.iter().rev() {
         let mut plans: Vec<(usize, usize, Op)> = Vec::new();
         let mut used_targets: HashSet<usize> = HashSet::new();
-        for li in 0..(end - start) {
-            let (reg_val, value) = match &nodes[start + li] {
-                RNode::Op(ro) => match ro.op {
-                    Op::Li { reg, value } => (reg, value),
-                    _ => continue,
-                },
-                _ => unreachable!(),
+        for li in start..end {
+            let (reg_val, value) = match ops[li].op {
+                Op::Li { reg, value } => (reg, value),
+                _ => continue,
             };
             if reg_val == 0 {
                 continue;
             }
-            for j in (li + 1)..(end - start) {
-                let RNode::Op(ro) = &nodes[start + j] else { unreachable!() };
+            for (j, ro) in ops.iter().enumerate().take(end).skip(li + 1) {
                 let rm = reads_mask(&ro.op);
                 let wm = writes_mask(&ro.op);
                 if (rm & rbit(reg_val)) != 0 {
@@ -396,29 +411,32 @@ fn fold_runs(nodes: &mut Vec<RNode>, live: &Live) {
                 }
             }
         }
-        if !plans.is_empty() {
-            for (_, target, new_op) in &plans {
-                let RNode::Op(ro) = &mut nodes[start + *target] else { unreachable!() };
-                ro.op = new_op.clone();
-            }
-            let mut removes: Vec<usize> = plans.iter().map(|(li, _, _)| start + *li).collect();
-            removes.sort_unstable();
-            removes.dedup();
-            for at in removes.into_iter().rev() {
-                nodes.remove(at);
-            }
+        for (_, target, new_op) in &plans {
+            ops[*target].op = new_op.clone();
         }
+        removes.extend(plans.iter().map(|(li, _, _)| *li));
+    }
+    removes.sort_unstable();
+    removes.dedup();
+    for at in removes.into_iter().rev() {
+        ops.remove(at);
     }
 }
 
-fn max_open_loops(nodes: &[RNode]) -> usize {
-    let mut best = 0usize;
-    for node in nodes {
-        match node {
-            RNode::Loop { body, .. } => best = best.max(1 + max_open_loops(body)),
-            RNode::If { body, .. } | RNode::Repeat { body, .. } => best = best.max(max_open_loops(body)),
-            RNode::Op(_) => {}
+fn max_open_loops(ops: &[ROp]) -> usize {
+    let by_id: HashMap<crate::kernel::OpId, usize> = ops.iter().enumerate().map(|(i, ro)| (ro.id, i)).collect();
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    for i in 0..ops.len() {
+        if let Some((Some(t), _)) = control_succ(ops, i, &by_id) {
+            if t <= i {
+                loops.push((t, i));
+            }
         }
+    }
+    let mut best = 0usize;
+    for i in 0..ops.len() {
+        let n = loops.iter().filter(|(a, b)| *a <= i && i <= *b).count();
+        best = best.max(n);
     }
     best
 }
@@ -435,26 +453,13 @@ fn hidden_loop_pair_mask(core: Core, max_loops: usize) -> u32 {
     m
 }
 
-fn fold_addi_runs(nodes: &mut Vec<RNode>, live: &Live, core: Core, max_loops: usize) {
-    let mut i = 0;
-    while i < nodes.len() {
-        if matches!(nodes[i], RNode::Op(_)) {
-            let start = i;
-            while i < nodes.len() && matches!(nodes[i], RNode::Op(_)) {
-                i += 1;
-            }
-            fold_addi_run_slice(nodes, start, i, live, core, max_loops);
-            continue;
-        }
-        match &mut nodes[i] {
-            RNode::Loop { body, .. } | RNode::If { body, .. } | RNode::Repeat { body, .. } => fold_addi_runs(body, live, core, max_loops),
-            RNode::Op(_) => {}
-        }
-        i += 1;
+fn fold_addi_runs(ops: &mut Vec<ROp>, live: &Live, core: Core, max_loops: usize, runs: &[(usize, usize)]) {
+    for &(start, end) in runs.iter().rev() {
+        fold_addi_run_slice(ops, start, end, live, core, max_loops);
     }
 }
 
-fn fold_addi_run_slice(nodes: &mut Vec<RNode>, start: usize, end: usize, live: &Live, core: Core, max_loops: usize) {
+fn fold_addi_run_slice(ops: &mut Vec<ROp>, start: usize, end: usize, live: &Live, core: Core, max_loops: usize) {
     struct Plan {
         at: usize,
         len: usize,
@@ -463,22 +468,18 @@ fn fold_addi_run_slice(nodes: &mut Vec<RNode>, start: usize, end: usize, live: &
     let mut plans: Vec<Plan> = Vec::new();
     let mut p = start;
     while p < end {
-        let (r, imm) = match &nodes[p] {
-            RNode::Op(ro) => match ro.op {
-                Op::Addi { d, s, imm } if d == s && d != 0 => (d, imm),
-                _ => {
-                    p += 1;
-                    continue;
-                }
-            },
-            _ => unreachable!(),
+        let (r, imm) = match ops[p].op {
+            Op::Addi { d, s, imm } if d == s && d != 0 => (d, imm),
+            _ => {
+                p += 1;
+                continue;
+            }
         };
         let mut q = p + 1;
         let mut total = imm;
         let mut overflow = false;
         while q < end {
-            let RNode::Op(ro) = &nodes[q] else { unreachable!() };
-            match ro.op {
+            match ops[q].op {
                 Op::Addi { d, s, imm: next_imm } if d == r && s == r => {
                     match total.checked_add(next_imm) {
                         Some(v) => total = v,
@@ -494,10 +495,7 @@ fn fold_addi_run_slice(nodes: &mut Vec<RNode>, start: usize, end: usize, live: &
         }
         let k = q - p;
         if k >= 2 && !overflow {
-            let last_id = match &nodes[q - 1] {
-                RNode::Op(ro) => Some(ro.id),
-                _ => None,
-            };
+            let last_id = ops[q - 1].id;
             if total == 0 {
                 plans.push(Plan { at: p, len: k, ops: Vec::new() });
             } else if (-2048..=2047).contains(&total) {
@@ -509,8 +507,8 @@ fn fold_addi_run_slice(nodes: &mut Vec<RNode>, start: usize, end: usize, live: &
                     for rr in [reg::ZERO, reg::A0, reg::A6, reg::T3, reg::T5, reg::SP, 1, 3, 4] {
                         reserved |= rbit(rr);
                     }
-                    let line = last_id.and_then(|id| live.by_id.get(&id).copied()).map_or(u32::MAX, |(_, out)| out);
-                    let sensitive = last_id.and_then(|id| live.sens_out.get(&id).copied()).unwrap_or(0);
+                    let line = live.by_id.get(&last_id).copied().map_or(u32::MAX, |(_, out)| out);
+                    let sensitive = live.sens_out.get(&last_id).copied().unwrap_or(0);
                     let tmp = if (sensitive & rbit(r)) == 0 {
                         (0..32u8).find(|t| *t != r && (reserved & rbit(*t)) == 0 && (line & rbit(*t)) == 0)
                     } else {
@@ -528,42 +526,18 @@ fn fold_addi_run_slice(nodes: &mut Vec<RNode>, start: usize, end: usize, live: &
     for plan in plans.into_iter().rev() {
         let new_len = plan.ops.len();
         for (j, op) in plan.ops.into_iter().enumerate() {
-            if let RNode::Op(ro) = &mut nodes[plan.at + j] {
-                ro.op = op;
-            }
+            ops[plan.at + j].op = op;
         }
         if plan.len > new_len {
-            nodes.drain(plan.at + new_len..plan.at + plan.len);
-        }
-    }
-}
-
-fn flatten(nodes: &[RNode], out: &mut Vec<(usize, Op)>) {
-    for node in nodes {
-        match node {
-            RNode::Op(ro) => out.push((ro.pos, ro.op.clone())),
-            RNode::Loop { marker, end, body } => {
-                out.push((marker.pos, marker.op.clone()));
-                flatten(body, out);
-                out.push((end.pos, end.op.clone()));
-            }
-            RNode::If { marker, end, body } => {
-                out.push((marker.pos, marker.op.clone()));
-                flatten(body, out);
-                out.push((end.pos, end.op.clone()));
-            }
-            RNode::Repeat { marker, body } => {
-                out.push((marker.pos, marker.op.clone()));
-                flatten(body, out);
-            }
+            ops.drain(plan.at + new_len..plan.at + plan.len);
         }
     }
 }
 
 /// Replace `Mul`/`Div`/`Rem` by a constant power of two with a shift or a mask,
-/// remove loops whose bodies are empty, drop branches whose operands are equal
-/// (a `bne x, x` is never taken), and fold a same-block literal `li` plus
-/// `add`/`sub` into the hardware's `addi` when the literal dies at that use.
+/// drop branches whose operands are equal (a `bne x, x` is never taken), and
+/// fold a same-block literal `li` plus `add`/`sub` into the hardware's `addi`
+/// when the literal dies at that use.
 impl Kernel {
     fn strength_reduce_pow2(&mut self) {
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
@@ -607,19 +581,17 @@ impl Kernel {
             if seq.is_empty() {
                 continue;
             }
-            let mut parser = RParser { seq, at: 0, next_id: 0 };
-            let mut nodes = parser.block();
-            assert_eq!(parser.at, parser.seq.len(), "strength_reduce: core stream ends on closing marker");
-            remove_dead_branches(&mut nodes);
-            let live = liveness(&nodes);
-            fold_runs(&mut nodes, &live);
-            let max_loops = max_open_loops(&nodes);
-            let live = liveness(&nodes);
-            fold_addi_runs(&mut nodes, &live, core, max_loops);
-            let mut flat = Vec::new();
-            flatten(&nodes, &mut flat);
-            for (pos, op) in flat {
-                present.insert(pos, op);
+            let mut ops: Vec<ROp> = seq.iter().map(|(pos, op)| ROp { pos: *pos, id: ids[*pos], op: op.clone() }).collect();
+            remove_dead_branches(&mut ops);
+            let live = liveness(&ops);
+            let runs = blocks(&ops);
+            fold_runs(&mut ops, &live, &runs);
+            let live = liveness(&ops);
+            let runs = blocks(&ops);
+            let max_loops = max_open_loops(&ops);
+            fold_addi_runs(&mut ops, &live, core, max_loops, &runs);
+            for ro in ops {
+                present.insert(ro.pos, ro.op);
             }
             changed = true;
         }

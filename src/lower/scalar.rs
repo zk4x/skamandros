@@ -4,6 +4,7 @@
 //! Scalar index expressions and computed-scalar staging.
 
 use super::fpu::*;
+use super::loops::{emit_close_counted_loop, emit_open_counted_loop};
 use super::sfpu::*;
 /// A scalar launch argument into the datapath.
 ///
@@ -29,6 +30,7 @@ pub(super) fn lower_scalar_page(
     alloc: &Alloc,
     value: OpId,
     mover: Option<Core>,
+    loop_depth: usize,
 ) -> Result<(), ttStatus> {
     let Some(cb) = plan.scalar_page.get(&value).copied() else {
         return Ok(());
@@ -58,10 +60,11 @@ pub(super) fn lower_scalar_page(
     m.push(Core::Reader, Op::LoadArg { reg: word, arg });
     m.push(Core::Reader, Op::li(ptr, info.base));
     m.push(Core::Reader, Op::li(step, 4));
-    m.push(Core::Reader, Op::loop_op(info.page_bytes / 4));
+    let (index, limit) = *MOVER_PAIRS.get(loop_depth).ok_or(ttStatus::TT_TODO_LOOP_DEPTH)?;
+    let (top, end) = emit_open_counted_loop(m, Core::Reader, info.page_bytes / 4, index, limit);
     m.push(Core::Reader, Op::sw(word, ptr, 0));
     m.push(Core::Reader, Op::i_arith(IOp::Add, ptr, ptr, step));
-    m.push(Core::Reader, Op::EndLoop);
+    emit_close_counted_loop(m, Core::Reader, top, end, index, limit);
     m.push(Core::Reader, Op::CbPush { cb, n: 1 });
     // One wait, at the start of the compute program: the page never changes,
     // so every later use reads it without another circular-buffer operation.
@@ -247,7 +250,10 @@ pub(super) fn eval(
             let f = scratch.take()?;
             eval(k, role, param, loops, if_false, f, scratch, counters, plan, cbs)?;
             eval(k, role, param, loops, if_true, dest, scratch, counters, plan, cbs)?;
-            role.push(Op::cmov(c, dest, f, dest));
+            role.push(Op::bne(c, reg::ZERO, 12));
+            role.push(Op::addi(dest, f, 0));
+            role.push(Op::jal(reg::ZERO, 8));
+            role.push(Op::addi(dest, dest, 0));
             scratch.give(f);
             scratch.give(c);
             Ok(())
@@ -305,80 +311,44 @@ pub(super) fn eval(
     }
 }
 
-pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
-    let target = k.target;
-    let a = analyze(k, data_base, target)?;
+pub(super) fn lower_one(k: &Kernel, m: &mut Kernel, a: &Analysis, at: OpId, op: &Op, loops: &[OpId], mover: Option<Core>) -> Result<(), ttStatus> {
     let plan = &a.plan;
     let param = &a.param;
     let alloc = &a.alloc;
-    let entries = virtual_ops(k);
-    let mut m = a.emit_kernel();
-
-    let mut loops: Vec<OpId> = Vec::new();
-    let mut mover: Option<Core> = Some(Core::Reader);
-    for (at, op) in entries.iter() {
-        let at = *at;
-        let value = at;
+    let m = &mut *m;
+    let value = at;
+    'arm: {
         match *op {
-            Op::VirtLoop { .. } => {
-                loops.push(value);
+            Op::Variable { .. } => {
+                lower_scalar_page(m, plan, param, alloc, value, mover, loops.len())?;
             }
-            Op::VirtEndLoop => {
-                loops.pop();
+            Op::Cast { .. } | Op::Bitcast { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Select { .. } if k.shape(value) == RegShape::Scalar => {
+                if let Some(cb) = plan.staged_scalar.get(&value).copied() {
+                    // A scalar published per trip of a loop is emitted at that
+                    // loop's head, not here; see the `VirtLoop` handling below.
+                    if plan.staged_publish_at.get(&value).copied().flatten().is_none() {
+                        stage_computed_scalar(m, k, plan, param, loops, alloc, value, cb)?;
+                    }
+                }
             }
-            Op::EndReader => {
-                mover = None;
-                continue;
-            }
-            Op::EndCompute => {
-                mover = Some(Core::Writer);
-                continue;
-            }
+
             _ => {}
         }
-        let start = m.len();
-        'arm: {
-            match *op {
-                Op::Variable { .. } => {
-                    lower_scalar_page(&mut m, plan, param, alloc, value, mover)?;
+        break 'arm;
+    }
+    // Computed scalar published at the head of the loop that encloses all
+    // its lane uses.
+    if matches!(*op, Op::VirtLoop { .. }) && mover.is_none() {
+        let mut publish: Vec<(OpId, CbId)> = Vec::new();
+        for (v, at) in &plan.staged_publish_at {
+            if *at == Some(value) {
+                if let Some(cb) = plan.staged_scalar.get(v).copied() {
+                    publish.push((*v, cb));
                 }
-                Op::Cast { .. } | Op::Bitcast { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Select { .. } if k.shape(value) == RegShape::Scalar => {
-                    if let Some(cb) = plan.staged_scalar.get(&value).copied() {
-                        // A scalar published per trip of a loop is emitted at that
-                        // loop's head, not here; see the `Loop` arm below.
-                        if plan.staged_publish_at.get(&value).copied().flatten().is_none() {
-                            stage_computed_scalar(&mut m, k, plan, param, &loops, alloc, value, cb)?;
-                        }
-                    }
-                }
-
-                _ => {}
             }
-            break 'arm;
         }
-        for (core, op) in m.drain_from(start) {
-            k.attach_after_virtual(at, core, op);
-        }
-        // Computed scalar published at the head of the loop that encloses all
-        // its lane uses.
-        if matches!(*op, Op::VirtLoop { .. }) && mover.is_none() {
-            let mut publish: Vec<(OpId, CbId)> = Vec::new();
-            for (v, at) in &plan.staged_publish_at {
-                if *at == Some(value) {
-                    if let Some(cb) = plan.staged_scalar.get(v).copied() {
-                        publish.push((*v, cb));
-                    }
-                }
-            }
-            if !publish.is_empty() {
-                let pstart = m.len();
-                for (v, cb) in publish {
-                    stage_computed_scalar(&mut m, k, plan, param, &loops, alloc, v, cb)?;
-                }
-                for (core, op) in m.drain_from(pstart) {
-                    k.attach_after_virtual(at, core, op);
-                }
-            }
+        for (v, cb) in publish {
+            stage_computed_scalar(m, k, plan, param, loops, alloc, v, cb)?;
         }
     }
     Ok(())

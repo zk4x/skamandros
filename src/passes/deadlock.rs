@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::kernel::{Core, Kernel, Op};
+use crate::kernel::{Core, Kernel, Op, OpId};
 use crate::status::ttStatus;
 
 /// The counter of one circular buffer.
@@ -37,85 +37,36 @@ struct CbCounters {
     acked: u32,
 }
 
-/// Write out `Repeat { len, count }` bodies.
-///
-/// `Repeat` is a meta-op: the encoder emits the `len` ops after it `count`
-/// times (`encode.rs`), so the hardware runs the body, while a walk that treats
-/// the marker as one op sees none of its waits. The `gdn_fused` wedge sat inside
-/// one such body: the model accepted the launch and the card hung.
-/// Expansion here makes the model see exactly the ops the encoder emits; a
-/// nested `Repeat` is expanded inside its body first, and loops inside a
-/// repeated body become one `Loop`/`EndLoop` pair per copy, which is what the
-/// encoder produces.
-fn expand_repeats(ops: Vec<Op>) -> Vec<Op> {
-    let mut out = Vec::with_capacity(ops.len());
-    let mut at = 0usize;
-    while at < ops.len() {
-        match ops[at].clone() {
-            Op::Repeat { len, count } => {
-                let end = at + 1 + usize::from(len);
-                let body = expand_repeats(ops[at + 1..end].to_vec());
-                for _ in 0..count {
-                    out.extend_from_slice(&body);
-                }
-                at = end;
-            }
-            op => {
-                out.push(op);
-                at += 1;
-            }
-        }
-    }
-    out
-}
-
-/// One open loop: where it started, the trips left, and the counter pair the
-/// encoder keeps for it.
-///
-/// The per-iteration index is not a MIR op. `open_loop`/`open_loop_reg` zero
-/// the pair's index register and copy the bound into its limit register, and
-/// `close_loop` increments the index before the back edge
-/// (`encode.rs:253-296`), so the body reads the trip number from a register
-/// the model has to write itself.
-#[derive(Debug)]
-struct LoopFrame {
-    start: usize,
-    left: u32,
-    /// The pair's index and limit registers at this nesting depth, when the
-    /// depth has a pair (`lower::COMPUTE_PAIRS`/`MOVER_PAIRS`, the table the
-    /// encoder reads for the same loop).
-    index: Option<u8>,
-    /// The trip this iteration is on, 0-based: the value `close_loop` leaves
-    /// in the index register.
-    trip: u32,
-}
-
-/// One role's program counter, its open loops and the integer registers its
-/// scalar ops have written.
+/// One role's program counter and the integer registers its scalar and
+/// control ops have written.
 struct Role {
     core: Core,
     ops: Vec<Op>,
+    /// Stable `OpId` of each op's branch target to its role-stream position.
+    targets: BTreeMap<OpId, usize>,
     pc: usize,
-    loops: Vec<LoopFrame>,
-    /// Trips the model gives a runtime-bound loop, see [`symbolic_trips`].
+    /// Trips the model gives a runtime-bound loop with an unknown compare,
+    /// see [`symbolic_trips`].
     reg_trips: u32,
     /// The value of every launch argument the model loads: a chosen launch, not
     /// the host's. Scalars, page counts and addresses all get the same word, so
-    /// a loop's bound and a guard's recomputation of it read the same value;
-    /// `LoopReg` clamps the trips to [`Self::reg_trips`]. The factor 4 is the
-    /// tile-grid divide (`k / in0_block_w`, `>> 2`), so a bound written that
-    /// way runs exactly `reg_trips` times.
+    /// a loop's bound and a guard's recomputation of it read the same value.
+    /// The factor 4 is the tile-grid divide (`k / in0_block_w`, `>> 2`), so a
+    /// bound written that way runs exactly `reg_trips` times.
     arg_value: u32,
-    /// The `loop` and `endloop` pairs, so a zero-trip loop can be skipped.
-    exits: BTreeMap<usize, usize>,
-    /// The `IfNonZero` and `EndIf` pairs, and the bodies whose guard the model
-    /// could not compute: with no value in the condition register the body runs
-    /// once per launch (the first reach) and is skipped after that, as before.
-    conds: BTreeMap<usize, usize>,
+    /// Branch positions whose guard the model could not compute: with no value
+    /// in the condition register the taken path runs once per launch (the first
+    /// reach) and is skipped after that, as before.
     taken: std::collections::BTreeSet<usize>,
+    /// How many times an unknown-bound `VirtBgeu` has closed its loop, so a
+    /// runtime bound whose value the model cannot compute still runs
+    /// [`Self::reg_trips`] trips instead of spinning forever.
+    unknown_loops: BTreeMap<usize, u32>,
     /// The RISC-V integer registers the role's scalar ops have written; `None`
     /// is a register the model has not computed.
     regs: [Option<u32>; 32],
+    /// An upper bound on this role's executed ops over all loop trips.
+    budget: u64,
     done: bool,
 }
 
@@ -123,53 +74,78 @@ struct Role {
 /// (`k / in0_block_w`, `src/lower.rs`'s `scalar_with` bound).
 const ARG_SCALE: u32 = 4;
 
+/// Upper bound on one role's executed ops, summing the product of the loop
+/// counts enclosing each op. Counts come from the concrete counted-loop open
+/// `li index,0; li limit,count`; a runtime bound (a scalar-computed limit)
+/// counts one trip, matching the model's old runtime-bound budget.
+fn stream_budget(stream: &[(OpId, Op)]) -> u64 {
+    let mut index_of: BTreeMap<OpId, usize> = BTreeMap::new();
+    for (i, (id, _)) in stream.iter().enumerate() {
+        index_of.insert(*id, i);
+    }
+    let mut spans: Vec<(usize, usize, u64)> = Vec::new();
+    for (i, (_, op)) in stream.iter().enumerate() {
+        let Op::VirtJal { target, .. } = *op else {
+            continue;
+        };
+        let Some(&top) = index_of.get(&target) else {
+            continue;
+        };
+        if top >= i {
+            continue;
+        }
+        let v = top.saturating_sub(2);
+        let (start, count) = if v >= 2 && matches!(&stream[v - 2].1, Op::Li { value: 0, .. }) && matches!(&stream[v - 1].1, Op::Li { .. }) {
+            let count = match &stream[v - 1].1 {
+                Op::Li { value, .. } => u64::from(*value).max(1),
+                _ => 1,
+            };
+            (v - 2, count)
+        } else if v >= 1 && matches!(&stream[v - 1].1, Op::Li { value: 0, .. }) {
+            (v - 1, 1)
+        } else {
+            (v, 1)
+        };
+        let end = if i + 1 < stream.len() && matches!(&stream[i + 1].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
+            i + 1
+        } else {
+            i
+        };
+        spans.push((start, end, count));
+    }
+    let mut budget = 0u64;
+    for p in 0..stream.len() {
+        let mut trips = 1u64;
+        for &(start, end, count) in &spans {
+            if start <= p && p <= end {
+                trips = trips.saturating_mul(count);
+            }
+        }
+        budget = budget.saturating_add(trips);
+    }
+    budget
+}
+
 impl Role {
     fn new(m: &Kernel, core: Core, reg_trips: u32) -> Self {
-        let ops: Vec<Op> = expand_repeats(m.stream(core).collect());
-        let mut exits = BTreeMap::new();
-        let mut open: Vec<usize> = Vec::new();
-        for (at, op) in ops.iter().enumerate() {
-            match op {
-                // A runtime-bound loop is still a loop: the encoder pairs
-                // `LoopReg` with the same `EndLoop` (`encode.rs::open_loop_reg`),
-                // and `EndLoop` is documented as the back edge of *either*
-                // marker (`mir.rs`). Without it here, the loop's `EndLoop` closes
-                // the enclosing literal loop instead.
-                Op::Loop { .. } | Op::LoopReg { .. } => open.push(at),
-                Op::EndLoop => {
-                    if let Some(start) = open.pop() {
-                        exits.insert(start, at);
-                        exits.insert(at, start);
-                    }
-                }
-                _ => {}
-            }
+        let tagged: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
+        let ops: Vec<Op> = tagged.iter().map(|(_, op)| op.clone()).collect();
+        let mut targets = BTreeMap::new();
+        for (i, (id, _)) in tagged.iter().enumerate() {
+            targets.insert(*id, i);
         }
-        let mut conds = BTreeMap::new();
-        let mut open_if: Vec<usize> = Vec::new();
-        for (at, op) in ops.iter().enumerate() {
-            match op {
-                Op::IfNonZero { .. } => open_if.push(at),
-                Op::EndIf => {
-                    if let Some(start) = open_if.pop() {
-                        conds.insert(start, at);
-                        conds.insert(at, start);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let budget = stream_budget(&tagged);
         Self {
             core,
             ops,
+            targets,
             pc: 0,
-            loops: Vec::new(),
             reg_trips,
             arg_value: reg_trips.saturating_mul(ARG_SCALE),
-            exits,
-            conds,
             taken: std::collections::BTreeSet::new(),
+            unknown_loops: BTreeMap::new(),
             regs: [None; 32],
+            budget,
             done: false,
         }
     }
@@ -191,31 +167,16 @@ impl Role {
         }
     }
 
-    /// The index and limit registers of the loop at `depth`: the same pair the
-    /// encoder opens it with (`lower::COMPUTE_PAIRS` for the Tensix roles,
-    /// `lower::MOVER_PAIRS` for the movers).
-    fn pair(&self, depth: usize) -> (Option<u8>, Option<u8>) {
-        let pairs: &[(u8, u8)] = match self.core {
-            Core::Reader | Core::Writer => &crate::lower::MOVER_PAIRS,
-            Core::Unpack | Core::Math | Core::Pack => &crate::lower::COMPUTE_PAIRS,
-        };
-        match pairs.get(depth) {
-            Some(&(index, limit)) => (Some(index), Some(limit)),
-            None => (None, None),
-        }
+    /// Target role-stream position of a symbolic branch, or the next op when
+    /// the target is somehow absent (verify refuses that before launch).
+    fn target(&self, target: OpId) -> usize {
+        self.targets.get(&target).copied().unwrap_or(self.pc + 1)
     }
 
-    /// Open a loop at this pc: the encoder's `li(index, 0)` and the bound in
-    /// the limit register (`open_loop_reg`, `encode.rs:281-284`).
-    fn open_loop(&mut self, trips: u32) {
-        let (index, limit) = self.pair(self.loops.len());
-        if let Some(index) = index {
-            self.set_reg(index, Some(0));
-        }
-        if let Some(limit) = limit {
-            self.set_reg(limit, Some(trips));
-        }
-        self.loops.push(LoopFrame { start: self.pc, left: trips, index, trip: 0 });
+    /// RISC-V byte-displacement branch/jump target: PC-relative bytes measured
+    /// from the branch instruction itself.
+    fn pc_offset(&self, imm: i32) -> usize {
+        (self.pc as isize + (imm as isize) / 4) as usize
     }
 
     /// The value of `d = a op b` in RISC-V, or `None` when either operand is
@@ -274,74 +235,110 @@ impl Role {
             self.done = true;
             return false;
         };
+        // Any register the op writes is unknown again until the modeled arms
+        // below compute it: a `Lw` or a CB macro's scratch sits between a
+        // literal and a branch, and keeping the old value made a spin on that
+        // register never exit.
+        let mut touched: Vec<u8> = Vec::new();
+        let modeled =
+            matches!(op, Op::Li { .. } | Op::Addi { .. } | Op::LoadArg { .. } | Op::IArith { .. } | Op::Lui { .. } | Op::Jal { .. } | Op::VirtJal { .. });
+        if let Some(reg) = super::strength_reduce::reg_write(&op) {
+            if !modeled {
+                touched.push(reg);
+            }
+        }
+        super::strength_reduce::hidden_gpr_writes(&op, &mut touched);
+        for reg in touched {
+            self.set_reg(reg, None);
+        }
         match op {
-            // A guard the model computed runs its body exactly on the trips the
-            // condition holds on: `block < n-1` is the k-loop's own index
-            // against its own bound, not a free choice. A guard it could not
-            // compute keeps the old law -- run the body on the first reach so
-            // its pushes are visible, skip it afterwards.
-            Op::IfNonZero { cond } => {
-                let take = match self.reg(cond) {
-                    Some(value) => value != 0,
-                    None => self.taken.insert(self.pc),
+            // A concrete branch runs on the values the model computed. A
+            // guard it could not compute keeps the old law -- run the taken
+            // path on the first reach so its pushes are visible, skip it
+            // afterwards.
+            Op::VirtBne { a, b, target } => {
+                let take = match (self.reg(a), self.reg(b)) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => self.taken.insert(self.pc),
                 };
                 if take {
-                    self.pc += 1;
+                    self.pc = self.target(target);
                 } else {
-                    match self.conds.get(&self.pc).copied() {
-                        Some(end) => self.pc = end + 1,
-                        None => self.pc += 1,
-                    }
-                }
-                true
-            }
-            Op::EndIf => {
-                self.pc += 1;
-                true
-            }
-            Op::Loop { count } => {
-                if count == 0 {
-                    if let Some(&end) = self.exits.get(&self.pc) {
-                        self.pc = end + 1;
-                    } else {
-                        self.pc += 1;
-                    }
-                } else {
-                    self.open_loop(count);
                     self.pc += 1;
                 }
                 true
             }
-            Op::EndLoop => {
-                let mut index_update: Option<(u8, u32)> = None;
-                let next = match self.loops.last_mut() {
-                    Some(frame) => {
-                        frame.left -= 1;
-                        if frame.left == 0 {
-                            let start = frame.start;
-                            self.loops.pop();
-                            // The loop just closed: step past its `endloop`.
-                            match self.exits.get(&start).copied() {
-                                Some(end) => Some(end + 1),
-                                None => Some(start + 1),
-                            }
-                        } else {
-                            frame.trip += 1;
-                            if let Some(index) = frame.index {
-                                index_update = Some((index, frame.trip));
-                            }
-                            Some(frame.start + 1)
-                        }
+            Op::VirtBgeu { a, b, target } => {
+                let mut reset_trips = false;
+                let take = match (self.reg(a), self.reg(b)) {
+                    (Some(a), Some(b)) => a >= b,
+                    _ => {
+                        let n = self.unknown_loops.entry(self.pc).or_insert(0);
+                        *n += 1;
+                        let done = *n >= self.reg_trips.max(1);
+                        reset_trips = done;
+                        done
                     }
-                    // Unbalanced marker: the parse has already refused this.
-                    None => Some(self.pc + 1),
                 };
-                if let Some((index, trip)) = index_update {
-                    self.set_reg(index, Some(trip));
+                if reset_trips {
+                    self.unknown_loops.remove(&self.pc);
                 }
-                if let Some(next) = next {
-                    self.pc = next;
+                if take {
+                    self.pc = self.target(target);
+                } else {
+                    self.pc += 1;
                 }
+                true
+            }
+            Op::VirtJal { d, target } => {
+                if d != 0 {
+                    self.set_reg(d, Some((self.pc as u32 + 1).wrapping_mul(4)));
+                }
+                self.pc = self.target(target);
+                true
+            }
+            Op::Bne { a, b, imm } => {
+                let take = match (self.reg(a), self.reg(b)) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => self.taken.insert(self.pc),
+                };
+                self.pc = if take { self.pc_offset(imm) } else { self.pc + 1 };
+                true
+            }
+            Op::Beq { a, b, imm } => {
+                let take = match (self.reg(a), self.reg(b)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => self.taken.insert(self.pc),
+                };
+                self.pc = if take { self.pc_offset(imm) } else { self.pc + 1 };
+                true
+            }
+            Op::Bltu { a, b, imm } => {
+                let take = match (self.reg(a), self.reg(b)) {
+                    (Some(a), Some(b)) => a < b,
+                    _ => self.taken.insert(self.pc),
+                };
+                self.pc = if take { self.pc_offset(imm) } else { self.pc + 1 };
+                true
+            }
+            Op::Bgeu { a, b, imm } => {
+                let take = match (self.reg(a), self.reg(b)) {
+                    (Some(a), Some(b)) => a >= b,
+                    _ => self.taken.insert(self.pc),
+                };
+                self.pc = if take { self.pc_offset(imm) } else { self.pc + 1 };
+                true
+            }
+            Op::Jal { d, imm } => {
+                if d != 0 {
+                    self.set_reg(d, Some((self.pc as u32 + 1).wrapping_mul(4)));
+                }
+                self.pc = self.pc_offset(imm);
+                true
+            }
+            Op::Lui { d, imm20 } => {
+                self.set_reg(d, Some(imm20 << 12));
+                self.pc += 1;
                 true
             }
             Op::CbReserve { cb, n } => {
@@ -453,37 +450,6 @@ impl Role {
             }
             Op::TensixSync => {
                 self.pc += 1;
-                true
-            }
-            // A runtime-bound loop's trips are a launch value. The model loads
-            // every argument as the same word, so the bound's own arithmetic
-            // evaluates, and the trips are that value clamped to
-            // [`symbolic_trips`] (one more than a saturating counter): long
-            // enough to expose a leak, never longer than the old fixed count.
-            Op::LoopReg { reg } => {
-                // The clamp must not fall below a bound the same symbolic arg
-                // derives with a smaller shift than the loop's own (`arg >> 1`
-                // here, trips clamped at `arg_value >> 2`): the guard that
-                // compares the counter against that bound (`counter == bound-1`
-                // gating the last channel's push) then never fires in the
-                // model and the push is invisible — a false deadlock on the
-                // 7-channel part, whose bounds shift by one more than the
-                // 8-channel part's. `reg_trips * ARG_SCALE` is the arg word
-                // itself, so every shift of it stays reachable.
-                let trips = match self.reg(reg) {
-                    Some(value) => value.min(self.reg_trips * ARG_SCALE),
-                    None => self.reg_trips,
-                };
-                if trips == 0 {
-                    if let Some(&end) = self.exits.get(&self.pc) {
-                        self.pc = end + 1;
-                    } else {
-                        self.pc += 1;
-                    }
-                } else {
-                    self.open_loop(trips);
-                    self.pc += 1;
-                }
                 true
             }
             // The scalar register file: the ops `lower` emits to compute a
@@ -779,7 +745,7 @@ fn report_waits(roles: &[Role]) {
                 "  {wcore:?}[{wpc}] {wop:?} --needs {want}--> {pcore:?}[{at}] {prov:?}{wrapped}",
                 wcore = roles[waiter].core,
                 wpc = roles[waiter].pc,
-                wop = roles[waiter].current().unwrap_or(Op::EndLoop),
+                wop = roles[waiter].current().unwrap_or(Op::Nop),
                 want = want.name(),
                 pcore = roles[provider].core,
                 at = at,
@@ -828,25 +794,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive {
     let mut pace = Pace::new(m);
     let mut budget = 0u64;
     for role in &roles {
-        let mut trips = 1u64;
-        let mut open: Vec<u64> = Vec::new();
-        for op in &role.ops {
-            match op {
-                Op::Loop { count } => {
-                    let count = u64::from(*count).max(1);
-                    open.push(count);
-                    trips = trips.saturating_mul(count);
-                }
-                Op::LoopReg { .. } => open.push(1),
-                Op::EndLoop => {
-                    if let Some(count) = open.pop() {
-                        trips /= count;
-                    }
-                }
-                _ => {}
-            }
-            budget = budget.saturating_add(trips);
-        }
+        budget = budget.saturating_add(role.budget);
     }
     for _ in 0..budget.max(1) {
         let mut progress = false;
@@ -870,7 +818,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive {
             if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
                 eprintln!("pace: {pace:?}");
                 for role in &roles {
-                    eprintln!("pace: {:?} at op {} of {}, loops {:?}", role.core, role.pc, role.ops.len(), role.loops);
+                    eprintln!("pace: {:?} at op {} of {}", role.core, role.pc, role.ops.len());
                     let from = role.pc.saturating_sub(4);
                     let to = (role.pc + 6).min(role.ops.len());
                     for at in from..to {

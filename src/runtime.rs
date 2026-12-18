@@ -660,6 +660,7 @@ fn quasar_launch(device: &mut Device, module: &Module, params: &[u64], grid: [u3
                 program_area: module.program_area,
                 cb4_base: module.cbs.get(4).map(|cb| cb.base),
                 mcast_base: (module.mcast_sites != 0).then_some(module.mcast_base),
+                mcast_sites: module.mcast_sites,
             }),
         );
         for hart in 0..8u8 {

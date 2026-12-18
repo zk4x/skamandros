@@ -576,13 +576,6 @@ pub enum Op {
     /// while the word at `at` is zero, then store zero. The take happens before
     /// the consumer's next access, exactly where `SEMWAIT`+`SEMGET` sat.
     L1Wait { at: u32 },
-    /// The next `len` ops form one row body run `count` times.
-    Repeat { len: u16, count: u16 },
-    /// Start of a loop: the ops up to the matching [`Op::EndLoop`] run
-    /// `count` times.
-    Loop { count: u32 },
-    /// Start of a loop whose trip count is already in `reg`.
-    LoopReg { reg: u8 },
     /// `reg = value`.
     Li { reg: u8, value: u32 },
     /// `reg = *(a0 + arg)`: a launch argument word.
@@ -596,9 +589,26 @@ pub enum Op {
     /// `bne a, b, imm`: branch by `imm` bytes when the two registers differ.
     /// This is the hardware instruction, so a spin is written as the two
     /// instructions it is — a `Lw` and a `Bne` back to it — rather than as a
-    /// macro op that fixes its own base register. A spin has no trip count, so
-    /// it is not a [`Op::Loop`].
+    /// macro op that fixes its own base register.
     Bne { a: u8, b: u8, imm: i32 },
+    /// `beq a, b, imm`: branch by `imm` bytes when the two registers are equal.
+    Beq { a: u8, b: u8, imm: i32 },
+    /// `bltu a, b, imm`: branch by `imm` bytes when `a < b` unsigned.
+    Bltu { a: u8, b: u8, imm: i32 },
+    /// `bgeu a, b, imm`: branch by `imm` bytes when `a >= b` unsigned.
+    Bgeu { a: u8, b: u8, imm: i32 },
+    /// `jal d, imm`: jump by `imm` bytes, linking into `d` (`x0` discards).
+    Jal { d: u8, imm: i32 },
+    /// `lui d, imm20`: load the upper 20 bits into `d`.
+    Lui { d: u8, imm20: u32 },
+    /// `bne a, b, target`: branch to the op `target` when `a != b`. The
+    /// target is a stable `OpId`; encode resolves it to the instruction's
+    /// byte offset once the role's words are laid out.
+    VirtBne { a: u8, b: u8, target: OpId },
+    /// `bgeu a, b, target`: branch to `target` when `a >= b` unsigned.
+    VirtBgeu { a: u8, b: u8, target: OpId },
+    /// `jal d, target`: jump to `target`, linking into `d` (`x0` discards).
+    VirtJal { d: u8, target: OpId },
     /// The mover's read barrier, tt-metal's `noc_async_read_barrier`
     /// (`ncrisc_noc_reads_flushed`): poll this NIU's read-response counter until
     /// it equals the number of reads the program has issued, which `issued`
@@ -648,23 +658,10 @@ pub enum Op {
     /// an equality so the counter is never re-armed: credits accumulate, and a
     /// sender that has run ahead of them simply waits.
     L1PollBelow { base: u8, reg: u8, bound: u8 },
-    /// Run the ops up to the matching [`Op::EndIf`] when `cond` is non-zero.
-    /// A two-word long branch (`bne` over a `jal`, as [`Op::Loop`] opens):
-    /// a body may carry a whole multicast request.
-    IfNonZero { cond: u8 },
-    /// The end of an [`Op::IfNonZero`] body.
-    EndIf,
     /// `reg = core_info[axis]`: this core's logical grid coordinate.
     LoadCoord { reg: u8, axis: u8 },
     /// `d = a op b`, in RISC-V.
     IArith { op: IOp, d: u8, a: u8, b: u8 },
-    /// `d = cond != 0 ? a : b`, in RISC-V. The ISA has no conditional move
-    /// (no Zicond), so this is the branch form:
-    /// `bne cond, zero, +12; addi d, b, 0; jal zero, +8; addi d, a, 0` — four
-    /// words, which also keeps working when `d` aliases `a` or `b`.
-    Cmov { cond: u8, a: u8, b: u8, d: u8 },
-    /// The branch back to the matching [`Op::Loop`] or [`Op::LoopReg`].
-    EndLoop,
 
     // ---- virtual half: the text program's, removed by the lowering ----
     /// A literal. `bits` holds the two's-complement `i32` or the `f32` bits.
@@ -942,9 +939,7 @@ impl Op {
             return terms.get(idx).copied();
         }
         match *self {
-            Op::Const { .. } | Op::Variable { .. } | Op::CbId { .. } | Op::Acc { .. } | Op::EndLoop | Op::EndReader | Op::EndCompute | Op::GridCoord { .. } => {
-                None
-            }
+            Op::Const { .. } | Op::Variable { .. } | Op::CbId { .. } | Op::Acc { .. } | Op::EndReader | Op::EndCompute | Op::GridCoord { .. } => None,
             Op::Shape(_) => None,
             Op::Param { shape, .. } => [shape].get(idx).copied(),
             Op::Grid { x, y } => [x, y].get(idx).copied(),
@@ -994,7 +989,7 @@ impl Op {
     /// operands (the allocator's reuse step).
     pub fn parameters_mut(&mut self) -> ParamsMut<'_> {
         match self {
-            Op::Const { .. } | Op::Variable { .. } | Op::CbId { .. } | Op::Acc { .. } | Op::EndLoop | Op::EndReader | Op::EndCompute | Op::GridCoord { .. } => {
+            Op::Const { .. } | Op::Variable { .. } | Op::CbId { .. } | Op::Acc { .. } | Op::EndReader | Op::EndCompute | Op::GridCoord { .. } => {
                 ParamsMut::Empty
             }
             Op::Shape(terms) => ParamsMut::Slice(terms.iter_mut()),
@@ -1086,16 +1081,28 @@ impl Op {
         Op::Bne { a, b, imm }
     }
 
+    pub(crate) const fn jal(d: u8, imm: i32) -> Op {
+        Op::Jal { d, imm }
+    }
+
+    pub(crate) const fn virt_bne(a: u8, b: u8, target: OpId) -> Op {
+        Op::VirtBne { a, b, target }
+    }
+
+    pub(crate) const fn virt_bgeu(a: u8, b: u8, target: OpId) -> Op {
+        Op::VirtBgeu { a, b, target }
+    }
+
+    pub(crate) const fn virt_jal(d: u8, target: OpId) -> Op {
+        Op::VirtJal { d, target }
+    }
+
     pub(crate) const fn cb(dtype: DType, page: [Dim; 2], len: Dim) -> Op {
         Op::CbId { dtype, page, len }
     }
 
     pub(crate) const fn cmdbuf_wr_reg(buffer: u8, register: u8, value: u8) -> Op {
         Op::CmdbufWrReg { buffer, register, value }
-    }
-
-    pub(crate) const fn cmov(cond: u8, a: u8, b: u8, d: u8) -> Op {
-        Op::Cmov { cond, a, b, d }
     }
 
     pub(crate) const fn const_op(dtype: DType, bits: u32) -> Op {
@@ -1156,10 +1163,6 @@ impl Op {
 
     pub(crate) const fn load_arg(reg: u8, arg: i32) -> Op {
         Op::LoadArg { reg, arg }
-    }
-
-    pub(crate) const fn loop_op(count: u32) -> Op {
-        Op::Loop { count }
     }
 
     pub(crate) const fn lw(reg: u8, base: u8, at: i32) -> Op {
@@ -1391,10 +1394,6 @@ impl Op {
 
     pub(crate) fn pop(cb: OpId, n: Dim) -> Op {
         Op::Pop { cb, n }
-    }
-
-    pub(crate) fn repeat(len: u16, count: u16) -> Op {
-        Op::Repeat { len, count }
     }
 
     pub(crate) fn roll(src: OpId, span: Span, by: [OpId; 2]) -> Op {

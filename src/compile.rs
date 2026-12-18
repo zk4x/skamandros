@@ -85,7 +85,7 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     const PROGRAM_BLOCK: u32 = 512 * 1024;
     let block = PROGRAM_BLOCK;
     let data_base = u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
-    let mut machine = timed!("clone_machine", k.len(), k.clone());
+    let mut machine = timed!("clone_machine", k.len(), k);
     let dst_dump = crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC);
     timed!("lower", machine.len(), machine.lower_at_for(data_base, target)?);
     if dst_dump {
@@ -108,7 +108,7 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
         print_sfp_dsts("after reg_sync", &machine);
     }
     machine.sems.extend(crate::lower::FIXED_SEMS);
-    timed!("fuse", machine.len(), machine.fuse());
+    timed!("fuse", machine.len(), machine.fuse()?);
     if dst_dump {
         print_sfp_dsts("after fuse", &machine);
     }

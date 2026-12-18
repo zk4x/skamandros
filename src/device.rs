@@ -704,8 +704,8 @@ impl Link {
 
 /// What a Quasar launch timeout report reads before latching the device:
 /// the CB interface table's base and entry count, the argument block's base,
-/// cb4's base for the wr-at-base comparison, and the first multicast site's
-/// base for its protocol words and `SKAM_STAGES` step beacon.
+/// cb4's base for the wr-at-base comparison, and the multicast site table's
+/// base and count for its protocol words and `SKAM_STAGES` step beacons.
 #[derive(Clone, Copy)]
 pub struct QuasarDump {
     pub iface: u32,
@@ -713,6 +713,7 @@ pub struct QuasarDump {
     pub program_area: u32,
     pub cb4_base: Option<u32>,
     pub mcast_base: Option<u32>,
+    pub mcast_sites: u32,
 }
 impl Device {
     /// Is this device the simulator?
@@ -3962,7 +3963,7 @@ impl Device {
                 let ready = self.read32(u64::from(crate::runtime::QUASAR_READY_AT)).unwrap_or(0);
                 let mut cbs = String::new();
                 let mut probe = String::new();
-                if let Some(QuasarDump { iface, count, program_area, cb4_base, mcast_base }) = dump {
+                if let Some(QuasarDump { iface, count, program_area, cb4_base, mcast_base, mcast_sites }) = dump {
                     for cb in 0..count {
                         let base = u64::from(iface) + 32 * cb as u64;
                         let rd = self.read32(base + 16).unwrap_or(0);
@@ -3995,11 +3996,15 @@ impl Device {
                     }
                     probe.push_str(&format!(" pristine cb4: [{}]", words.join(", ")));
                     if let Some(mbase) = mcast_base {
-                        let mut site = Vec::new();
-                        for w in 0..24 {
-                            site.push(format!("{:#x}", self.read32(u64::from(mbase) + 4 * w).unwrap_or(0xFFFF_FFFF)));
+                        let words = (crate::kernel::McastSite::BYTES / 4) as usize;
+                        for site in 0..mcast_sites {
+                            let at = u64::from(mbase) + 4 * u64::from(site) * words as u64;
+                            let mut site_words = Vec::new();
+                            for w in 0..words {
+                                site_words.push(format!("{:#x}", self.read32(at + 4 * w as u64).unwrap_or(0xFFFF_FFFF)));
+                            }
+                            probe.push_str(&format!(" mcast{site}=[{}]", site_words.join(",")));
                         }
-                        probe.push_str(&format!(" mcast0=[{}]", site.join(",")));
                     }
                 }
                 self.wedged = true;

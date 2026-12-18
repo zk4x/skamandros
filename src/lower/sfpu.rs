@@ -6,14 +6,20 @@
 use super::fpu::*;
 use super::*;
 
-pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
-    let target = k.target;
-    let a = analyze(k, data_base, target)?;
+pub(super) fn lower_one(
+    k: &Kernel,
+    m: &mut Kernel,
+    a: &Analysis,
+    at: OpId,
+    op: &Op,
+    loops: &[OpId],
+    acc_mask: &BTreeMap<OpId, PackMask>,
+) -> Result<(), ttStatus> {
     let plan = &a.plan;
     let param = &a.param;
     let alloc = &a.alloc;
     let wide = a.wide;
-    let acc_mask = a.acc_mask.clone();
+    let m = &mut *m;
     let storage = |dtype: crate::dtype::DType| {
         if dtype == crate::dtype::DType::Tf32 {
             crate::dtype::DType::F32
@@ -25,554 +31,554 @@ pub(super) fn run(k: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
             dtype
         }
     };
-    let entries = virtual_ops(k);
-    let mut m = a.emit_kernel();
-
-    let mut loops: Vec<OpId> = Vec::new();
-    for (at, op) in entries.iter() {
-        let at = *at;
-        let value = at;
+    let value = at;
+    'arm: {
         match *op {
-            Op::VirtLoop { .. } => {
-                loops.push(value);
+            Op::FillCb { cb, value } => {
+                let (dtype, page) = match cb_page_of(k, cb) {
+                    Some(pair) => pair,
+                    None => {
+                        eprintln!("libskamandros: {}: fill cb {cb} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(cb));
+                        return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    }
+                };
+                let bits = match *k.at(value) {
+                    Op::Const { bits, dtype: from, .. } if from == dtype => bits,
+                    _ => {
+                        eprintln!(
+                            "libskamandros: {}: fill of cb {cb} from {value}: {:?} is not a const of the page dtype {dtype:?}",
+                            ttStatus::TT_ERROR_FILL_VALUE,
+                            k.at(value)
+                        );
+                        return Err(ttStatus::TT_ERROR_FILL_VALUE);
+                    }
+                };
+                // The page is one tile: the fill writes every `DstId` row and the
+                // packer drains the whole region into it.
+                let fill = cb_id(plan.cb.get(&cb).copied().ok_or_else(|| {
+                    let _ = cb;
+                    ttStatus::TT_ERROR_BUFFER_NOT_PLACED
+                })?);
+                let reg = dst_reg(alloc, at)?;
+                // The fill's `reserve`/`push` are placed by `sync_cbs` around
+                // this op, and the `DstId` semaphores by `reg_sync`.
+                m.push(Core::Math, Op::lane_const(LRegId(0), lane_image(dtype, bits)));
+                let fill_rows = SFP_TILE_ROWS;
+                for_rows(m, loops.len(), &fill_rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                    m.push(Core::Math, Op::sfpstore(LRegId(0), reg, row, storage(dtype)));
+                    Ok(())
+                })?;
+                m.push(Core::Pack, Op::set_pack_config(dtype, PackMask::None, false));
+                m.push(Core::Pack, Op::SetPackOffset { reg, at: 0 });
+                push_pack_base(m, fill, 0, None)?;
+                m.push(Core::Pack, Op::pack_rows(DST_ROWS, true));
+                let _ = page;
             }
-            Op::VirtEndLoop => {
-                loops.pop();
+            Op::Cast { src, dtype } if k.shape(value) != RegShape::Scalar => {
+                // `tf32` is a `Src` view of `f32` bits: neither direction
+                // changes the `DstId` element, so there is nothing to emit.
+                if crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype) {
+                    break 'arm;
+                }
+                let from = k.dtype(src);
+                let shape = k.shape(src);
+                let rows = sfp_rows(shape, at)?;
+                let s = dst_reg(alloc, owner(k, src))?;
+                let out = dst_reg(alloc, owner(k, value))?;
+                let (la, ld) = alloc.lreg[&owner(k, value)];
+                // The conversion happens in the lane. 16-bit mode stores every
+                // value as a bf16 element, so a `bool` lane *is* `-1.0`/`0.0` there
+                // and an `f32` one is already bf16 precision; 32-bit mode holds
+                // bf16 as the f32 it widens to. Either way the recipe is the
+                // 32-bit lane's, so `cast_lanes` never sees `Bf16`.
+                let lane = |dtype: crate::dtype::DType| {
+                    if dtype == crate::dtype::DType::Bf16 {
+                        crate::dtype::DType::F32
+                    } else {
+                        dtype
+                    }
+                };
+                for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                    m.push(Core::Math, Op::sfpload(la, s, row, storage(from)));
+                    for op in cast_lanes(lane(from), lane(dtype), la, ld, LRegId(2))? {
+                        m.push(Core::Math, op);
+                    }
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, storage(dtype)));
+                    Ok(())
+                })?;
             }
-            _ => {}
-        }
-        let start = m.len();
-        'arm: {
-            match *op {
-                Op::FillCb { cb, value } => {
-                    let (dtype, page) = match cb_page_of(k, cb) {
-                        Some(pair) => pair,
-                        None => {
-                            eprintln!("libskamandros: {}: fill cb {cb} is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(cb));
-                            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+            // A bitcast is resolved, not lowered: every reader reads the source.
+            Op::Bitcast { .. } => {}
+            Op::Unary { op, a } if k.shape(value) != RegShape::Scalar => {
+                let shape = k.shape(a);
+                let rows = sfp_rows(shape, at)?;
+                let src = dst_reg(alloc, owner(k, a))?;
+                let out = dst_reg(alloc, owner(k, value))?;
+                let (la, ld) = alloc.lreg[&owner(k, value)];
+                let dtype = storage(k.dtype(a));
+                // `exp2` is the one transcendental no IR op spells: its
+                // exponent assembly is `SFPEXEXP`/`SFPSETEXP`, so it is a body
+                // here rather than a line in `src/unfold.rs`.
+                if op == UOp::Exp2 {
+                    for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                        let mut body = Vec::new();
+                        exp2_body(&mut body, src, out, &[row], la, dtype);
+                        for op in body {
+                            m.push(Core::Math, op);
                         }
-                    };
-                    let bits = match *k.at(value) {
-                        Op::Const { bits, dtype: from, .. } if from == dtype => bits,
+                        Ok(())
+                    })?;
+                    break 'arm;
+                }
+                if op == UOp::Rsqrt {
+                    for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                        let mut body = Vec::new();
+                        rsqrt_body(&mut body, src, out, &[row], la, dtype)?;
+                        for op in body {
+                            m.push(Core::Math, op);
+                        }
+                        Ok(())
+                    })?;
+                    break 'arm;
+                }
+                if op == UOp::Log2 {
+                    for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                        let mut body = Vec::new();
+                        log2_body(&mut body, src, out, &[row], la, dtype);
+                        for op in body {
+                            m.push(Core::Math, op);
+                        }
+                        Ok(())
+                    })?;
+                    break 'arm;
+                }
+                if op == UOp::Sin || op == UOp::Cos {
+                    for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                        let mut body = Vec::new();
+                        sin_cos_body(&mut body, src, out, &[row], la, op == UOp::Cos, dtype)?;
+                        for op in body {
+                            m.push(Core::Math, op);
+                        }
+                        Ok(())
+                    })?;
+                    break 'arm;
+                }
+                if op == UOp::Reciprocal {
+                    // One Newton step per element width: a bf16 value carries
+                    // seven mantissa bits, so the quadratic estimate needs one.
+                    let steps = usize::from(k.dtype(a) != crate::dtype::DType::Bf16) + 1;
+                    for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                        let mut body = Vec::new();
+                        reciprocal_body(&mut body, src, out, &[row], la, steps, dtype);
+                        for op in body {
+                            m.push(Core::Math, op);
+                        }
+                        Ok(())
+                    })?;
+                    break 'arm;
+                }
+                let sfp = unary(op, at)?;
+                for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                    m.push(Core::Math, Op::sfpload(la, src, row, dtype));
+                    m.push(Core::Math, Op::unary_sfp(sfp, la, ld));
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, dtype));
+                    Ok(())
+                })?;
+            }
+            Op::AccBinary { op, acc, x } => {
+                // tt-metal's `binary_max_tile(reg, prev, reg)` in place: the
+                // accumulator's own `DstId` rows are read, maxed and written
+                // (`compute_common.hpp:255-303`,
+                // `binary_max_min.h:126` → `calculate_binary_max_min`).
+                if k.shape(acc) != k.shape(x) {
+                    eprintln!("libskamandros: in-place {op:?} of {acc}:{:?} and {x}:{:?} needs the same shape", k.shape(acc), k.shape(x));
+                    return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
+                }
+                if !matches!(k.dtype(acc), DType::F32 | DType::Bf16) || !matches!(k.dtype(x), DType::F32 | DType::Bf16) {
+                    eprintln!("libskamandros: in-place {op:?} takes f32/bf16 lanes, got {:?}/{:?}", k.dtype(acc), k.dtype(x));
+                    return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
+                }
+                let rows = sfp_rows(k.shape(acc), at)?;
+                let out = dst_reg(alloc, owner(k, acc))?;
+                let src = dst_reg(alloc, owner(k, x))?;
+                let (la, ld) = alloc.lreg[&owner(k, acc)];
+                let lb = LRegId(2);
+                let dtype = storage(k.dtype(acc));
+                for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                    m.push(Core::Math, Op::sfpload(la, out, row, dtype));
+                    m.push(Core::Math, Op::sfpload(lb, src, row, dtype));
+                    let mut body = Vec::new();
+                    if op == BOp::Max {
+                        sfp_max(&mut body, la, lb, ld);
+                    } else {
+                        sfp_min(&mut body, la, lb, ld);
+                    }
+                    for op in body {
+                        m.push(Core::Math, op);
+                    }
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, dtype));
+                    Ok(())
+                })?;
+            }
+            Op::Binary { op, a, b } if k.shape(value) != RegShape::Scalar => {
+                // A scalar constant operand is a lane immediate, not a tile:
+                // every coefficient and mask `src/unfold.rs` writes is a
+                // literal, and a lane load is two instructions where a filled
+                // tile would be a `DstId` slot and a sweep. Any other scalar
+                // (an index expression) still has no lane and is refused.
+                let ca = scalar_const(k, a);
+                let cb = scalar_const(k, b);
+                // A scalar launch argument has no immediate: it is a page the
+                // reader filled, staged in `DstId`, so it takes the lane path
+                // like any other scalar operand -- every row reads the same
+                // `DstId` element, which is the broadcast. A staged computed scalar
+                // is staged per trip instead of once, but reads the same way.
+                let ra = plan.scalar_page.contains_key(&a) || plan.staged_scalar.contains_key(&a);
+                let rb = plan.scalar_page.contains_key(&b) || plan.staged_scalar.contains_key(&b);
+                if k.shape(a) != k.shape(b)
+                    && !(k.shape(a) == RegShape::Scalar && (ca.is_some() || ra))
+                    && !(k.shape(b) == RegShape::Scalar && (cb.is_some() || rb))
+                {
+                    // A broadcast is an FPU op, and the FPU's `Src` path takes
+                    // `f32` and `bf16` only. Anything else (`i32`, `bool`) needs
+                    // the SFPU route, which is not lowered: say so rather than
+                    // report the FPU form as merely pending.
+                    if !matches!(k.dtype(a), DType::F32 | DType::Tf32 | DType::Bf16) || !matches!(k.dtype(b), DType::F32 | DType::Tf32 | DType::Bf16) {
+                        let _ = (k.dtype(a), k.dtype(b));
+                        eprintln!(
+                            "libskamandros: {}: binary {op:?} of {a}:{:?} and {b}:{:?} needs an FPU broadcast, which takes f32/bf16 only",
+                            ttStatus::TT_TODO_BROADCAST_SFPU,
+                            k.dtype(a),
+                            k.dtype(b)
+                        );
+                        return Err(ttStatus::TT_TODO_BROADCAST_SFPU);
+                    }
+                    // The FPU's `ELWADD`/`ELWSUB`/`ELWMUL` broadcast `SrcB`:
+                    // one operand is the tile, the other its row, column or
+                    // scalar. Both come from pages, so each is a `load`'s page
+                    // or the compiler's staged one.
+                    if !matches!(op, BOp::Add | BOp::Sub | BOp::Mul) {
+                        let _ = (op, k.shape(a), k.shape(b));
+                        eprintln!(
+                            "libskamandros: {}: binary {op:?} between {:?} and {:?} operands: only add/sub/mul have a SrcB broadcast",
+                            ttStatus::TT_TODO_BROADCAST,
+                            k.shape(a),
+                            k.shape(b)
+                        );
+                        return Err(ttStatus::TT_TODO_BROADCAST);
+                    }
+                    let (tile, narrow) = match (k.shape(a), k.shape(b)) {
+                        (RegShape::Tile, _) => (a, b),
+                        (_, RegShape::Tile) => (b, a),
                         _ => {
+                            let _ = (k.shape(a), k.shape(b));
                             eprintln!(
-                                "libskamandros: {}: fill of cb {cb} from {value}: {:?} is not a const of the page dtype {dtype:?}",
-                                ttStatus::TT_ERROR_FILL_VALUE,
-                                k.at(value)
-                            );
-                            return Err(ttStatus::TT_ERROR_FILL_VALUE);
-                        }
-                    };
-                    // The page is one tile: the fill writes every `DstId` row and the
-                    // packer drains the whole region into it.
-                    let fill = cb_id(plan.cb.get(&cb).copied().ok_or_else(|| {
-                        let _ = cb;
-                        ttStatus::TT_ERROR_BUFFER_NOT_PLACED
-                    })?);
-                    let reg = dst_reg(alloc, at)?;
-                    // The fill's `reserve`/`push` are placed by `sync_cbs` around
-                    // this op, and the `DstId` semaphores by `reg_sync`.
-                    m.push(Core::Math, Op::lane_const(LRegId(0), lane_image(dtype, bits)));
-                    for row in (0..DST_ROWS).step_by(2) {
-                        m.push(Core::Math, Op::sfpstore(LRegId(0), reg, row, storage(dtype)));
-                    }
-                    m.push(Core::Pack, Op::set_pack_config(dtype, PackMask::None, false));
-                    m.push(Core::Pack, Op::SetPackOffset { reg, at: 0 });
-                    push_pack_base(&mut m, fill, 0, None)?;
-                    m.push(Core::Pack, Op::pack_rows(DST_ROWS, true));
-                    let _ = page;
-                }
-                Op::Cast { src, dtype } if k.shape(value) != RegShape::Scalar => {
-                    // `tf32` is a `Src` view of `f32` bits: neither direction
-                    // changes the `DstId` element, so there is nothing to emit.
-                    if crate::dtype::tf32_cast_is_alias(k.dtype(src), dtype) {
-                        break 'arm;
-                    }
-                    let from = k.dtype(src);
-                    let shape = k.shape(src);
-                    let rows = sfp_rows(shape, at)?;
-                    let s = dst_reg(alloc, owner(k, src))?;
-                    let out = dst_reg(alloc, owner(k, value))?;
-                    let (la, ld) = alloc.lreg[&owner(k, value)];
-                    // The conversion happens in the lane. 16-bit mode stores every
-                    // value as a bf16 element, so a `bool` lane *is* `-1.0`/`0.0` there
-                    // and an `f32` one is already bf16 precision; 32-bit mode holds
-                    // bf16 as the f32 it widens to. Either way the recipe is the
-                    // 32-bit lane's, so `cast_lanes` never sees `Bf16`.
-                    let lane = |dtype: crate::dtype::DType| {
-                        if dtype == crate::dtype::DType::Bf16 {
-                            crate::dtype::DType::F32
-                        } else {
-                            dtype
-                        }
-                    };
-                    for row in rows {
-                        m.push(Core::Math, Op::sfpload(la, s, row, storage(from)));
-                        for op in cast_lanes(lane(from), lane(dtype), la, ld, LRegId(2))? {
-                            m.push(Core::Math, op);
-                        }
-                        m.push(Core::Math, Op::sfpstore(ld, out, row, storage(dtype)));
-                    }
-                }
-                // A bitcast is resolved, not lowered: every reader reads the source.
-                Op::Bitcast { .. } => {}
-                Op::Unary { op, a } if k.shape(value) != RegShape::Scalar => {
-                    let shape = k.shape(a);
-                    let rows = sfp_rows(shape, at)?;
-                    let src = dst_reg(alloc, owner(k, a))?;
-                    let out = dst_reg(alloc, owner(k, value))?;
-                    let (la, ld) = alloc.lreg[&owner(k, value)];
-                    let dtype = storage(k.dtype(a));
-                    // `exp2` is the one transcendental no IR op spells: its
-                    // exponent assembly is `SFPEXEXP`/`SFPSETEXP`, so it is a body
-                    // here rather than a line in `src/unfold.rs`.
-                    if op == UOp::Exp2 {
-                        let mut body = Vec::new();
-                        exp2_body(&mut body, src, out, &rows, la, dtype);
-                        for op in body {
-                            m.push(Core::Math, op);
-                        }
-                        break 'arm;
-                    }
-                    if op == UOp::Rsqrt {
-                        let mut body = Vec::new();
-                        rsqrt_body(&mut body, src, out, &rows, la, dtype)?;
-                        for op in body {
-                            m.push(Core::Math, op);
-                        }
-                        break 'arm;
-                    }
-                    if op == UOp::Log2 {
-                        let mut body = Vec::new();
-                        log2_body(&mut body, src, out, &rows, la, dtype);
-                        for op in body {
-                            m.push(Core::Math, op);
-                        }
-                        break 'arm;
-                    }
-                    if op == UOp::Sin || op == UOp::Cos {
-                        let mut body = Vec::new();
-                        sin_cos_body(&mut body, src, out, &rows, la, op == UOp::Cos, dtype)?;
-                        for op in body {
-                            m.push(Core::Math, op);
-                        }
-                        break 'arm;
-                    }
-                    if op == UOp::Reciprocal {
-                        // One Newton step per element width: a bf16 value carries
-                        // seven mantissa bits, so the quadratic estimate needs one.
-                        let steps = usize::from(k.dtype(a) != crate::dtype::DType::Bf16) + 1;
-                        let mut body = Vec::new();
-                        reciprocal_body(&mut body, src, out, &rows, la, steps, dtype);
-                        for op in body {
-                            m.push(Core::Math, op);
-                        }
-                        break 'arm;
-                    }
-                    let sfp = unary(op, at)?;
-                    for row in rows {
-                        m.push(Core::Math, Op::sfpload(la, src, row, dtype));
-                        m.push(Core::Math, Op::unary_sfp(sfp, la, ld));
-                        m.push(Core::Math, Op::sfpstore(ld, out, row, dtype));
-                    }
-                }
-                Op::AccBinary { op, acc, x } => {
-                    // tt-metal's `binary_max_tile(reg, prev, reg)` in place: the
-                    // accumulator's own `DstId` rows are read, maxed and written
-                    // (`compute_common.hpp:255-303`,
-                    // `binary_max_min.h:126` → `calculate_binary_max_min`).
-                    if k.shape(acc) != k.shape(x) {
-                        eprintln!("libskamandros: in-place {op:?} of {acc}:{:?} and {x}:{:?} needs the same shape", k.shape(acc), k.shape(x));
-                        return Err(ttStatus::TT_ERROR_BINARY_OPERANDS);
-                    }
-                    if !matches!(k.dtype(acc), DType::F32 | DType::Bf16) || !matches!(k.dtype(x), DType::F32 | DType::Bf16) {
-                        eprintln!("libskamandros: in-place {op:?} takes f32/bf16 lanes, got {:?}/{:?}", k.dtype(acc), k.dtype(x));
-                        return Err(ttStatus::TT_ERROR_DATAPATH_DTYPE);
-                    }
-                    let rows = sfp_rows(k.shape(acc), at)?;
-                    let out = dst_reg(alloc, owner(k, acc))?;
-                    let src = dst_reg(alloc, owner(k, x))?;
-                    let (la, ld) = alloc.lreg[&owner(k, acc)];
-                    let lb = LRegId(2);
-                    let dtype = storage(k.dtype(acc));
-                    for row in rows {
-                        m.push(Core::Math, Op::sfpload(la, out, row, dtype));
-                        m.push(Core::Math, Op::sfpload(lb, src, row, dtype));
-                        let mut body = Vec::new();
-                        if op == BOp::Max {
-                            sfp_max(&mut body, la, lb, ld);
-                        } else {
-                            sfp_min(&mut body, la, lb, ld);
-                        }
-                        for op in body {
-                            m.push(Core::Math, op);
-                        }
-                        m.push(Core::Math, Op::sfpstore(ld, out, row, dtype));
-                    }
-                }
-                Op::Binary { op, a, b } if k.shape(value) != RegShape::Scalar => {
-                    // A scalar constant operand is a lane immediate, not a tile:
-                    // every coefficient and mask `src/unfold.rs` writes is a
-                    // literal, and a lane load is two instructions where a filled
-                    // tile would be a `DstId` slot and a sweep. Any other scalar
-                    // (an index expression) still has no lane and is refused.
-                    let ca = scalar_const(k, a);
-                    let cb = scalar_const(k, b);
-                    // A scalar launch argument has no immediate: it is a page the
-                    // reader filled, staged in `DstId`, so it takes the lane path
-                    // like any other scalar operand -- every row reads the same
-                    // `DstId` element, which is the broadcast. A staged computed scalar
-                    // is staged per trip instead of once, but reads the same way.
-                    let ra = plan.scalar_page.contains_key(&a) || plan.staged_scalar.contains_key(&a);
-                    let rb = plan.scalar_page.contains_key(&b) || plan.staged_scalar.contains_key(&b);
-                    if k.shape(a) != k.shape(b)
-                        && !(k.shape(a) == RegShape::Scalar && (ca.is_some() || ra))
-                        && !(k.shape(b) == RegShape::Scalar && (cb.is_some() || rb))
-                    {
-                        // A broadcast is an FPU op, and the FPU's `Src` path takes
-                        // `f32` and `bf16` only. Anything else (`i32`, `bool`) needs
-                        // the SFPU route, which is not lowered: say so rather than
-                        // report the FPU form as merely pending.
-                        if !matches!(k.dtype(a), DType::F32 | DType::Tf32 | DType::Bf16) || !matches!(k.dtype(b), DType::F32 | DType::Tf32 | DType::Bf16) {
-                            let _ = (k.dtype(a), k.dtype(b));
-                            eprintln!(
-                                "libskamandros: {}: binary {op:?} of {a}:{:?} and {b}:{:?} needs an FPU broadcast, which takes f32/bf16 only",
-                                ttStatus::TT_TODO_BROADCAST_SFPU,
-                                k.dtype(a),
-                                k.dtype(b)
-                            );
-                            return Err(ttStatus::TT_TODO_BROADCAST_SFPU);
-                        }
-                        // The FPU's `ELWADD`/`ELWSUB`/`ELWMUL` broadcast `SrcB`:
-                        // one operand is the tile, the other its row, column or
-                        // scalar. Both come from pages, so each is a `load`'s page
-                        // or the compiler's staged one.
-                        if !matches!(op, BOp::Add | BOp::Sub | BOp::Mul) {
-                            let _ = (op, k.shape(a), k.shape(b));
-                            eprintln!(
-                                "libskamandros: {}: binary {op:?} between {:?} and {:?} operands: only add/sub/mul have a SrcB broadcast",
+                                "libskamandros: {}: binary {op:?} between {:?} and {:?} operands: neither is a tile to broadcast from",
                                 ttStatus::TT_TODO_BROADCAST,
                                 k.shape(a),
                                 k.shape(b)
                             );
                             return Err(ttStatus::TT_TODO_BROADCAST);
                         }
-                        let (tile, narrow) = match (k.shape(a), k.shape(b)) {
-                            (RegShape::Tile, _) => (a, b),
-                            (_, RegShape::Tile) => (b, a),
-                            _ => {
-                                let _ = (k.shape(a), k.shape(b));
-                                eprintln!(
-                                    "libskamandros: {}: binary {op:?} between {:?} and {:?} operands: neither is a tile to broadcast from",
-                                    ttStatus::TT_TODO_BROADCAST,
-                                    k.shape(a),
-                                    k.shape(b)
-                                );
-                                return Err(ttStatus::TT_TODO_BROADCAST);
-                            }
-                        };
-                        // The instruction is `SrcA op SrcB` and the tile is the
-                        // one that can be `SrcA`, so a difference with the narrow
-                        // value on the left has no lowering.
-                        if op == BOp::Sub && tile != a {
-                            let _ = (a, b);
-                            eprintln!(
-                                "libskamandros: {}: sub {a} - {b}: the narrow operand is on the left, but the instruction is SrcA - SrcB with the tile in SrcA",
-                                ttStatus::TT_TODO_BROADCAST
-                            );
-                            return Err(ttStatus::TT_TODO_BROADCAST);
-                        }
-                        let bcast = match k.shape(narrow) {
-                            RegShape::Row => Bcast::Row,
-                            RegShape::Column => Bcast::Col,
-                            RegShape::Scalar => Bcast::Scalar,
-                            // `broadcast_pair` admits only one row/column/scalar
-                            // against a tile; a run is a copy unit with no Src page.
-                            RegShape::RowRun { .. } => {
-                                let _ = at;
-                                eprintln!("libskamandros: {}: a broadcast with a row-run operand has no Src page", ttStatus::TT_TODO_ACCESS_SHAPE);
-                                return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-                            }
-                            RegShape::Tile | RegShape::Block { .. } => {
-                                return Err(crate::status::internal_bug("lower: a broadcast with two tile operands"));
-                            }
-                        };
-                        let target = m.target;
-                        fpu_broadcast(&mut m, k, plan, alloc, &acc_mask, param, &loops, value, op, tile, narrow, bcast, at, target)?;
-                        // A page whose last reader this broadcast was is released
-                        // here; `continue` skips the common block below.
-                        break 'arm;
-                    }
-                    let shape = if k.shape(a) == RegShape::Scalar { k.shape(b) } else { k.shape(a) };
-                    let dtype = match k.dtype(a) {
-                        // bf16 runs the same lane ops as f32: in 16-bit mode the
-                        // SFPU widens on load and the store truncates, so each op
-                        // lands at bf16 precision; in 32-bit mode the value is the
-                        // f32 it widens to and the packer rounds at the buffer.
-                        crate::dtype::DType::F32 | crate::dtype::DType::Bf16 => storage(k.dtype(a)),
-                        // The bit and shift ops are raw 32-bit words, and the
-                        // comparisons order sign-magnitude, which an `i32` lane is
-                        // only where its element is non-negative (the integer-
-                        // comparison gap (`TODO.md` records). The unfold's
-                        // `!= 0` tests a masked 0/1, so that is exact.
-                        crate::dtype::DType::I32
-                            if matches!(
-                                op,
-                                BOp::Add
-                                | BOp::Sub
-                                | BOp::BitAnd
-                                | BOp::BitOr
-                                | BOp::BitXor
-                                | BOp::BitShiftLeft
-                                | BOp::BitShiftRight
-                                | BOp::Mod
-                                // `SFPMUL` is a float multiply; an `i32` product
-                                // is `mul_int32`'s 24-bit decomposition
-                                // (`ckernel_sfpu_mul_int32.h`), spelled below.
-                                | BOp::Mul
-                                | BOp::Cmplt
-                                | BOp::Cmpgt
-                                | BOp::Cmpge
-                                | BOp::Eq
-                                | BOp::NotEq
-                            ) =>
-                        {
-                            crate::dtype::DType::I32
-                        }
-                        // A bool lane is `-1`/`0`, so the bitwise and/or *is* the
-                        // logical one (this is what zyx's `tt_sfp_integer` does for
-                        // `BOp::And`/`Or` too).
-                        crate::dtype::DType::Bool if matches!(op, BOp::And | BOp::Or) => crate::dtype::DType::Bool,
-                        other => {
-                            let _ = (op, other);
-                            eprintln!("libskamandros: {}: binary {op:?} on {other:?} has no lane dtype", ttStatus::TT_TODO_BINARY_DTYPE);
-                            return Err(ttStatus::TT_TODO_BINARY_DTYPE);
-                        }
                     };
-                    let rows = sfp_rows(shape, at)?;
-                    let out = dst_reg(alloc, owner(k, value))?;
-                    let (la, ld) = alloc.lreg[&owner(k, value)];
-                    let lb = LRegId(2);
-                    // A comparison writes `-1`/`0` lanes, so its result is stored in
-                    // the integer format; everything else keeps the operands'.
-                    let out_dtype = if matches!(op, BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq) {
-                        storage(crate::dtype::DType::Bool)
-                    } else {
-                        dtype
-                    };
-                    // `mod` on `i32` is an exact integer remainder, not a float
-                    // shortcut: it is tt-metal's `fmod_int32`, whose body `mod_body`
-                    // spells out instruction by instruction. It keeps its operands
-                    // in lanes 0 and 1 and leaves the result in lane 3, so the
-                    // constant hoisting below does not apply: both operands are
-                    // loaded per row. A staged scalar's only valid row is row 0
-                    // (see `stage_computed_scalar`), so its per-row load reads row
-                    // 0 while a `DstId`-homed operand reads its own row.
-                    let staged_a = plan.staged_scalar.contains_key(&a);
-                    let staged_b = plan.staged_scalar.contains_key(&b);
-                    if op == BOp::Mod {
-                        for &row in &rows {
-                            match ca {
-                                Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(0), bits)),
-                                None => m.push(Core::Math, Op::sfpload(LRegId(0), dst_reg(alloc, owner(k, a))?, if staged_a { 0 } else { row }, dtype)),
-                            }
-                            match cb {
-                                Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(1), bits)),
-                                None => m.push(Core::Math, Op::sfpload(LRegId(1), dst_reg(alloc, owner(k, b))?, if staged_b { 0 } else { row }, dtype)),
-                            }
-                            let mut body = Vec::new();
-                            mod_body(&mut body, m.target);
-                            for op in body {
-                                m.push(Core::Math, op);
-                            }
-                            m.push(Core::Math, Op::sfpstore(LRegId(3), out, row, out_dtype));
-                        }
-                        break 'arm;
-                    }
-                    // `i32` multiply: tt-metal's `mul_int32`
-                    // (`ckernel_sfpu_mul_int32.h`, the `DISABLE_SFPLOADMACRO`
-                    // arm), whose comment gives the decomposition: the low and
-                    // high 23-bit products plus the two cross terms with the
-                    // operands' `>> 23`, assembled at bit 23.
-                    if op == BOp::Mul && k.dtype(a) == crate::dtype::DType::I32 {
-                        for &row in &rows {
-                            match ca {
-                                Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(0), bits)),
-                                None => m.push(Core::Math, Op::sfpload(LRegId(0), dst_reg(alloc, owner(k, a))?, if staged_a { 0 } else { row }, dtype)),
-                            }
-                            match cb {
-                                Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(2), bits)),
-                                None => m.push(Core::Math, Op::sfpload(LRegId(2), dst_reg(alloc, owner(k, b))?, if staged_b { 0 } else { row }, dtype)),
-                            }
-                            let mut body = Vec::new();
-                            mul_int_body(&mut body);
-                            for op in body {
-                                m.push(Core::Math, op);
-                            }
-                            m.push(Core::Math, Op::sfpstore(LRegId(4), out, row, out_dtype));
-                        }
-                        break 'arm;
-                    }
-                    // The constant lanes live for the whole sweep, so they are set
-                    // once, before the first row. The one exception is a right
-                    // shift's amount: its encoding negates the amount in its own
-                    // lane (there is no other way to ask `SFPSHFT` for the other
-                    // direction), so a constant amount is re-loaded per row. A
-                    // staged scalar's only valid row is row 0: a non-shift use
-                    // hoists its load with the constants (the lane bodies keep
-                    // their operand lanes, as the constant hoist already assumes),
-                    // while a shift amount is re-loaded per row from row 0 like a
-                    // constant, because the encoding would otherwise negate the
-                    // hoisted lane on the first row.
-                    let reload_amount = matches!(op, BOp::BitShiftRight);
-                    if let Some(bits) = ca {
-                        m.push(Core::Math, Op::LaneConst { lreg: la, bits });
-                    }
-                    if staged_a {
-                        m.push(Core::Math, Op::sfpload(la, dst_reg(alloc, owner(k, a))?, 0, dtype));
-                    }
-                    if let Some(bits) = cb
-                        && !reload_amount
-                    {
-                        m.push(Core::Math, Op::LaneConst { lreg: lb, bits });
-                    }
-                    if staged_b && !reload_amount {
-                        m.push(Core::Math, Op::sfpload(lb, dst_reg(alloc, owner(k, b))?, 0, dtype));
-                    }
-                    for row in rows {
-                        if ca.is_none() && !staged_a {
-                            m.push(Core::Math, Op::sfpload(la, dst_reg(alloc, owner(k, a))?, row, dtype));
-                        }
-                        if cb.is_none() && (!staged_b || reload_amount) {
-                            m.push(Core::Math, Op::sfpload(lb, dst_reg(alloc, owner(k, b))?, if staged_b { 0 } else { row }, dtype));
-                        } else if reload_amount {
-                            m.push(
-                                Core::Math,
-                                Op::lane_const(
-                                    lb,
-                                    match cb {
-                                        Some(bits) => bits,
-                                        None => {
-                                            return Err(crate::status::internal_bug("lower: a re-loaded shift amount is not a constant"));
-                                        }
-                                    },
-                                ),
-                            );
-                        }
-                        match op {
-                            BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge => {
-                                let mut cmp = Vec::new();
-                                match op {
-                                    BOp::Cmplt => sfp_lt(&mut cmp, la, lb, ld),
-                                    BOp::Cmpgt => sfp_gt(&mut cmp, la, lb, ld),
-                                    _ => sfp_ge(&mut cmp, la, lb, ld),
-                                }
-                                for op in cmp {
-                                    m.push(Core::Math, op);
-                                }
-                            }
-                            // `a == b` is `!(a > b || a < b)`, two of the ordered
-                            // tests this compiler already has, combined as
-                            // sign-magnitude `-1`/`0` lanes. This is zyx's
-                            // `tt_sfp_compare` shape without its NaN and `-0`
-                            // specials, which the ordered tests do not carry either.
-                            BOp::Eq | BOp::NotEq => {
-                                let mut cmp = Vec::new();
-                                sfp_gt(&mut cmp, la, lb, LRegId(3));
-                                sfp_lt(&mut cmp, la, lb, LRegId(4));
-                                for op in cmp {
-                                    m.push(Core::Math, op);
-                                }
-                                m.push(Core::Math, Op::binary_sfp(BinarySfpOp::BitOr, LRegId(3), LRegId(4), ld));
-                                if matches!(op, BOp::Eq) {
-                                    m.push(Core::Math, Op::unary_sfp(UnarySfpOp::BitNot, ld, ld));
-                                }
-                            }
-                            BOp::Max | BOp::Min => {
-                                let mut m_ops = Vec::new();
-                                if matches!(op, BOp::Max) {
-                                    sfp_max(&mut m_ops, la, lb, ld);
-                                } else {
-                                    sfp_min(&mut m_ops, la, lb, ld);
-                                }
-                                for op in m_ops {
-                                    m.push(Core::Math, op);
-                                }
-                            }
-                            _ => m.push(
-                                Core::Math,
-                                Op::BinarySfp {
-                                    // An `i32` lane is a raw 32-bit word, so its add and
-                                    // subtract are the integer instruction rather than
-                                    // `SFPMAD`'s float ones.
-                                    op: if k.dtype(a) == crate::dtype::DType::I32 {
-                                        match op {
-                                            BOp::Add => BinarySfpOp::IAdd,
-                                            BOp::Sub => BinarySfpOp::ISub,
-                                            other => binary(other, at)?,
-                                        }
-                                    } else {
-                                        binary(op, at)?
-                                    },
-                                    a: la,
-                                    b: lb,
-                                    d: ld,
-                                },
-                            ),
-                        }
-                        m.push(Core::Math, Op::sfpstore(ld, out, row, out_dtype));
-                    }
-                }
-                // `%y = transpose %x`: tt-metal's `transpose_dest_32b<true>`. The
-                // tile is first moved into the destination `DstId` slot (the transpose
-                // works in place), then the math thread runs tt-metal's hi/lo
-                // half sequence: each 16-bit half is moved from `DstId` into `SrcB`,
-                // transposed there by `TRNSPSRCB`, and written back into its
-                // transposed face. The SrcA format/FP32 switches are the ones
-                // tt-metal uses to keep the two halves apart (Blackhole issue #449).
-                Op::Select { cond, if_true, if_false } if k.shape(value) != RegShape::Scalar => {
-                    let shape = k.shape(if_true);
-                    let rows = sfp_rows(shape, at)?;
-                    let sc = dst_reg(alloc, owner(k, cond))?;
-                    let st = dst_reg(alloc, owner(k, if_true))?;
-                    let sf = dst_reg(alloc, owner(k, if_false))?;
-                    let out = dst_reg(alloc, owner(k, value))?;
-                    let ld = alloc.lreg[&owner(k, value)].1;
-                    let lc = LRegId(3);
-                    let lt = LRegId(0);
-                    let lf = LRegId(2);
-                    if k.dtype(cond) != crate::dtype::DType::Bool {
-                        let _ = at;
+                    // The instruction is `SrcA op SrcB` and the tile is the
+                    // one that can be `SrcA`, so a difference with the narrow
+                    // value on the left has no lowering.
+                    if op == BOp::Sub && tile != a {
+                        let _ = (a, b);
                         eprintln!(
-                            "libskamandros: {}: select {value} has condition {cond} of {:?}, not bool",
-                            ttStatus::TT_ERROR_CONDITION_NOT_BOOL,
-                            k.dtype(cond)
+                            "libskamandros: {}: sub {a} - {b}: the narrow operand is on the left, but the instruction is SrcA - SrcB with the tile in SrcA",
+                            ttStatus::TT_TODO_BROADCAST
                         );
-                        return Err(ttStatus::TT_ERROR_CONDITION_NOT_BOOL);
+                        return Err(ttStatus::TT_TODO_BROADCAST);
                     }
-                    for row in rows {
-                        m.push(Core::Math, Op::sfpload(lc, sc, row, storage(crate::dtype::DType::Bool)));
-                        m.push(Core::Math, Op::sfpload(lt, st, row, storage(k.dtype(if_true))));
-                        m.push(Core::Math, Op::sfpload(lf, sf, row, storage(k.dtype(if_false))));
-                        let mut pick = Vec::new();
-                        sfp_select(&mut pick, lc, lt, lf, ld);
-                        for op in pick {
+                    let bcast = match k.shape(narrow) {
+                        RegShape::Row => Bcast::Row,
+                        RegShape::Column => Bcast::Col,
+                        RegShape::Scalar => Bcast::Scalar,
+                        // `broadcast_pair` admits only one row/column/scalar
+                        // against a tile; a run is a copy unit with no Src page.
+                        RegShape::RowRun { .. } => {
+                            let _ = at;
+                            eprintln!("libskamandros: {}: a broadcast with a row-run operand has no Src page", ttStatus::TT_TODO_ACCESS_SHAPE);
+                            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+                        }
+                        RegShape::Tile | RegShape::Block { .. } => {
+                            return Err(crate::status::internal_bug("lower: a broadcast with two tile operands"));
+                        }
+                    };
+                    let target = m.target;
+                    fpu_broadcast(m, k, plan, alloc, acc_mask, param, loops, value, op, tile, narrow, bcast, at, target)?;
+                    // A page whose last reader this broadcast was is released
+                    // here; `continue` skips the common block below.
+                    break 'arm;
+                }
+                let shape = if k.shape(a) == RegShape::Scalar { k.shape(b) } else { k.shape(a) };
+                let dtype = match k.dtype(a) {
+                    // bf16 runs the same lane ops as f32: in 16-bit mode the
+                    // SFPU widens on load and the store truncates, so each op
+                    // lands at bf16 precision; in 32-bit mode the value is the
+                    // f32 it widens to and the packer rounds at the buffer.
+                    crate::dtype::DType::F32 | crate::dtype::DType::Bf16 => storage(k.dtype(a)),
+                    // The bit and shift ops are raw 32-bit words, and the
+                    // comparisons order sign-magnitude, which an `i32` lane is
+                    // only where its element is non-negative (the integer-
+                    // comparison gap (`TODO.md` records). The unfold's
+                    // `!= 0` tests a masked 0/1, so that is exact.
+                    crate::dtype::DType::I32
+                        if matches!(
+                            op,
+                            BOp::Add
+                            | BOp::Sub
+                            | BOp::BitAnd
+                            | BOp::BitOr
+                            | BOp::BitXor
+                            | BOp::BitShiftLeft
+                            | BOp::BitShiftRight
+                            | BOp::Mod
+                            // `SFPMUL` is a float multiply; an `i32` product
+                            // is `mul_int32`'s 24-bit decomposition
+                            // (`ckernel_sfpu_mul_int32.h`), spelled below.
+                            | BOp::Mul
+                            | BOp::Cmplt
+                            | BOp::Cmpgt
+                            | BOp::Cmpge
+                            | BOp::Eq
+                            | BOp::NotEq
+                        ) =>
+                    {
+                        crate::dtype::DType::I32
+                    }
+                    // A bool lane is `-1`/`0`, so the bitwise and/or *is* the
+                    // logical one (this is what zyx's `tt_sfp_integer` does for
+                    // `BOp::And`/`Or` too).
+                    crate::dtype::DType::Bool if matches!(op, BOp::And | BOp::Or) => crate::dtype::DType::Bool,
+                    other => {
+                        let _ = (op, other);
+                        eprintln!("libskamandros: {}: binary {op:?} on {other:?} has no lane dtype", ttStatus::TT_TODO_BINARY_DTYPE);
+                        return Err(ttStatus::TT_TODO_BINARY_DTYPE);
+                    }
+                };
+                let rows = sfp_rows(shape, at)?;
+                let out = dst_reg(alloc, owner(k, value))?;
+                let (la, ld) = alloc.lreg[&owner(k, value)];
+                let lb = LRegId(2);
+                // A comparison writes `-1`/`0` lanes, so its result is stored in
+                // the integer format; everything else keeps the operands'.
+                let out_dtype = if matches!(op, BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq) {
+                    storage(crate::dtype::DType::Bool)
+                } else {
+                    dtype
+                };
+                // `mod` on `i32` is an exact integer remainder, not a float
+                // shortcut: it is tt-metal's `fmod_int32`, whose body `mod_body`
+                // spells out instruction by instruction. It keeps its operands
+                // in lanes 0 and 1 and leaves the result in lane 3, so the
+                // constant hoisting below does not apply: both operands are
+                // loaded per row. A staged scalar's only valid row is row 0
+                // (see `stage_computed_scalar`), so its per-row load reads row
+                // 0 while a `DstId`-homed operand reads its own row.
+                let staged_a = plan.staged_scalar.contains_key(&a);
+                let staged_b = plan.staged_scalar.contains_key(&b);
+                if op == BOp::Mod {
+                    for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                        match ca {
+                            Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(0), bits)),
+                            None => m.push(Core::Math, Op::sfpload(LRegId(0), dst_reg(alloc, owner(k, a))?, if staged_a { 0 } else { row }, dtype)),
+                        }
+                        match cb {
+                            Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(1), bits)),
+                            None => m.push(Core::Math, Op::sfpload(LRegId(1), dst_reg(alloc, owner(k, b))?, if staged_b { 0 } else { row }, dtype)),
+                        }
+                        let mut body = Vec::new();
+                        mod_body(&mut body, m.target);
+                        for op in body {
                             m.push(Core::Math, op);
                         }
-                        m.push(Core::Math, Op::sfpstore(ld, out, row, storage(k.dtype(value))));
-                    }
+                        m.push(Core::Math, Op::sfpstore(LRegId(3), out, row, out_dtype));
+                        Ok(())
+                    })?;
+                    break 'arm;
                 }
-                // `sum row` is the Matrix Unit's `x @ scaler`: tt-metal's
-                // `ReduceDim::ROW` with `PoolType::SUM` is a matmul against the
-                // scaler's column of ones, not a pool instruction, so it shares
-                // this sequence.
-                _ => {}
+                // `i32` multiply: tt-metal's `mul_int32`
+                // (`ckernel_sfpu_mul_int32.h`, the `DISABLE_SFPLOADMACRO`
+                // arm), whose comment gives the decomposition: the low and
+                // high 23-bit products plus the two cross terms with the
+                // operands' `>> 23`, assembled at bit 23.
+                if op == BOp::Mul && k.dtype(a) == crate::dtype::DType::I32 {
+                    for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                        match ca {
+                            Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(0), bits)),
+                            None => m.push(Core::Math, Op::sfpload(LRegId(0), dst_reg(alloc, owner(k, a))?, if staged_a { 0 } else { row }, dtype)),
+                        }
+                        match cb {
+                            Some(bits) => m.push(Core::Math, Op::lane_const(LRegId(2), bits)),
+                            None => m.push(Core::Math, Op::sfpload(LRegId(2), dst_reg(alloc, owner(k, b))?, if staged_b { 0 } else { row }, dtype)),
+                        }
+                        let mut body = Vec::new();
+                        mul_int_body(&mut body);
+                        for op in body {
+                            m.push(Core::Math, op);
+                        }
+                        m.push(Core::Math, Op::sfpstore(LRegId(4), out, row, out_dtype));
+                        Ok(())
+                    })?;
+                    break 'arm;
+                }
+                // The constant lanes live for the whole sweep, so they are set
+                // once, before the first row. The one exception is a right
+                // shift's amount: its encoding negates the amount in its own
+                // lane (there is no other way to ask `SFPSHFT` for the other
+                // direction), so a constant amount is re-loaded per row. A
+                // staged scalar's only valid row is row 0: a non-shift use
+                // hoists its load with the constants (the lane bodies keep
+                // their operand lanes, as the constant hoist already assumes),
+                // while a shift amount is re-loaded per row from row 0 like a
+                // constant, because the encoding would otherwise negate the
+                // hoisted lane on the first row.
+                let reload_amount = matches!(op, BOp::BitShiftRight);
+                if let Some(bits) = ca {
+                    m.push(Core::Math, Op::LaneConst { lreg: la, bits });
+                }
+                if staged_a {
+                    m.push(Core::Math, Op::sfpload(la, dst_reg(alloc, owner(k, a))?, 0, dtype));
+                }
+                if let Some(bits) = cb
+                    && !reload_amount
+                {
+                    m.push(Core::Math, Op::LaneConst { lreg: lb, bits });
+                }
+                if staged_b && !reload_amount {
+                    m.push(Core::Math, Op::sfpload(lb, dst_reg(alloc, owner(k, b))?, 0, dtype));
+                }
+                for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                    if ca.is_none() && !staged_a {
+                        m.push(Core::Math, Op::sfpload(la, dst_reg(alloc, owner(k, a))?, row, dtype));
+                    }
+                    if cb.is_none() && (!staged_b || reload_amount) {
+                        m.push(Core::Math, Op::sfpload(lb, dst_reg(alloc, owner(k, b))?, if staged_b { 0 } else { row }, dtype));
+                    } else if reload_amount {
+                        m.push(
+                            Core::Math,
+                            Op::lane_const(
+                                lb,
+                                match cb {
+                                    Some(bits) => bits,
+                                    None => {
+                                        return Err(crate::status::internal_bug("lower: a re-loaded shift amount is not a constant"));
+                                    }
+                                },
+                            ),
+                        );
+                    }
+                    match op {
+                        BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge => {
+                            let mut cmp = Vec::new();
+                            match op {
+                                BOp::Cmplt => sfp_lt(&mut cmp, la, lb, ld),
+                                BOp::Cmpgt => sfp_gt(&mut cmp, la, lb, ld),
+                                _ => sfp_ge(&mut cmp, la, lb, ld),
+                            }
+                            for op in cmp {
+                                m.push(Core::Math, op);
+                            }
+                        }
+                        // `a == b` is `!(a > b || a < b)`, two of the ordered
+                        // tests this compiler already has, combined as
+                        // sign-magnitude `-1`/`0` lanes. This is zyx's
+                        // `tt_sfp_compare` shape without its NaN and `-0`
+                        // specials, which the ordered tests do not carry either.
+                        BOp::Eq | BOp::NotEq => {
+                            let mut cmp = Vec::new();
+                            sfp_gt(&mut cmp, la, lb, LRegId(3));
+                            sfp_lt(&mut cmp, la, lb, LRegId(4));
+                            for op in cmp {
+                                m.push(Core::Math, op);
+                            }
+                            m.push(Core::Math, Op::binary_sfp(BinarySfpOp::BitOr, LRegId(3), LRegId(4), ld));
+                            if matches!(op, BOp::Eq) {
+                                m.push(Core::Math, Op::unary_sfp(UnarySfpOp::BitNot, ld, ld));
+                            }
+                        }
+                        BOp::Max | BOp::Min => {
+                            let mut m_ops = Vec::new();
+                            if matches!(op, BOp::Max) {
+                                sfp_max(&mut m_ops, la, lb, ld);
+                            } else {
+                                sfp_min(&mut m_ops, la, lb, ld);
+                            }
+                            for op in m_ops {
+                                m.push(Core::Math, op);
+                            }
+                        }
+                        _ => m.push(
+                            Core::Math,
+                            Op::BinarySfp {
+                                // An `i32` lane is a raw 32-bit word, so its add and
+                                // subtract are the integer instruction rather than
+                                // `SFPMAD`'s float ones.
+                                op: if k.dtype(a) == crate::dtype::DType::I32 {
+                                    match op {
+                                        BOp::Add => BinarySfpOp::IAdd,
+                                        BOp::Sub => BinarySfpOp::ISub,
+                                        other => binary(other, at)?,
+                                    }
+                                } else {
+                                    binary(op, at)?
+                                },
+                                a: la,
+                                b: lb,
+                                d: ld,
+                            },
+                        ),
+                    }
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, out_dtype));
+                    Ok(())
+                })?;
             }
-            break 'arm;
+            // `%y = transpose %x`: tt-metal's `transpose_dest_32b<true>`. The
+            // tile is first moved into the destination `DstId` slot (the transpose
+            // works in place), then the math thread runs tt-metal's hi/lo
+            // half sequence: each 16-bit half is moved from `DstId` into `SrcB`,
+            // transposed there by `TRNSPSRCB`, and written back into its
+            // transposed face. The SrcA format/FP32 switches are the ones
+            // tt-metal uses to keep the two halves apart (Blackhole issue #449).
+            Op::Select { cond, if_true, if_false } if k.shape(value) != RegShape::Scalar => {
+                let shape = k.shape(if_true);
+                let rows = sfp_rows(shape, at)?;
+                let sc = dst_reg(alloc, owner(k, cond))?;
+                let st = dst_reg(alloc, owner(k, if_true))?;
+                let sf = dst_reg(alloc, owner(k, if_false))?;
+                let out = dst_reg(alloc, owner(k, value))?;
+                let ld = alloc.lreg[&owner(k, value)].1;
+                let lc = LRegId(3);
+                let lt = LRegId(0);
+                let lf = LRegId(2);
+                if k.dtype(cond) != crate::dtype::DType::Bool {
+                    let _ = at;
+                    eprintln!("libskamandros: {}: select {value} has condition {cond} of {:?}, not bool", ttStatus::TT_ERROR_CONDITION_NOT_BOOL, k.dtype(cond));
+                    return Err(ttStatus::TT_ERROR_CONDITION_NOT_BOOL);
+                }
+                for_rows(m, loops.len(), rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+                    m.push(Core::Math, Op::sfpload(lc, sc, row, storage(crate::dtype::DType::Bool)));
+                    m.push(Core::Math, Op::sfpload(lt, st, row, storage(k.dtype(if_true))));
+                    m.push(Core::Math, Op::sfpload(lf, sf, row, storage(k.dtype(if_false))));
+                    let mut pick = Vec::new();
+                    sfp_select(&mut pick, lc, lt, lf, ld);
+                    for op in pick {
+                        m.push(Core::Math, op);
+                    }
+                    m.push(Core::Math, Op::sfpstore(ld, out, row, storage(k.dtype(value))));
+                    Ok(())
+                })?;
+            }
+            // `sum row` is the Matrix Unit's `x @ scaler`: tt-metal's
+            // `ReduceDim::ROW` with `PoolType::SUM` is a matmul against the
+            // scaler's column of ones, not a pool instruction, so it shares
+            // this sequence.
+            _ => {}
         }
-        for (core, op) in m.drain_from(start) {
-            k.attach_after_virtual(at, core, op);
-        }
+        break 'arm;
     }
     Ok(())
 }
