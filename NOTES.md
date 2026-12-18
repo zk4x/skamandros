@@ -15359,3 +15359,11 @@ sweeps and fpu broadcast zero-fill sweeps.
   cloning a full `snapshot()`; the read-only helpers take `&[(Core, &Op)]`.
 - Nibble-block compile: `check_deadlock` ~205ms -> ~144ms, `strength_reduce`
   ~240ms -> ~120ms; full BH-sim e2e 145/0/49 in 11.84s.
+
+### alloc dst_segments dense state (2026-12-18)
+
+- `dst_segments` uses dense `Vec` state for current segments/read-since-write
+  (indexed by `DstId`), a `Vec<Segment>` with positional `slot_of`, and flat
+  `refs` with per-op offsets instead of per-op `Vec<DstRef>` allocations and
+  `BTreeMap`/`BTreeSet` lookups.
+- fmt/clippy clean; focused fused e2e 1.20s.
