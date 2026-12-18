@@ -43,12 +43,7 @@ pub(super) fn lower_scalar_page(
     // split into the page's two halves, which is not written.
     if info.dtype.bytes() != 4 {
         let _ = info.dtype;
-        eprintln!(
-            "libskamandros: {}: scalar parameter {value} in cb {cb:?} is {:?}; only a 32-bit word is written",
-            ttStatus::TT_TODO_SCALAR_PARAMETER,
-            info.dtype
-        );
-        return Err(ttStatus::TT_TODO_SCALAR_PARAMETER);
+        fail!(ttStatus::TT_TODO_SCALAR_PARAMETER, "scalar parameter {value} in cb {cb:?} is {:?}; only a 32-bit word is written", info.dtype);
     }
     let index = *param.get(&value).ok_or(ttStatus::TT_TODO_SCALAR_PARAMETER)?;
     let arg = *plan.arg_block.get(index as usize).ok_or(ttStatus::TT_TODO_SCALAR_PARAMETER)?;
@@ -139,27 +134,10 @@ pub(super) fn bound_const(k: &Kernel, bound: OpId) -> Option<u32> {
     }
 }
 
-/// Emit `dim` into `dest` as role RISC-V integer ops: a literal, or an index
-/// expression over literals, scalar parameters, grid coordinates, enclosing
-/// loop indices and ordinary arithmetic.
-pub(super) fn scalar_with(
-    k: &Kernel,
-    role: &mut Vec<Op>,
-    param: &BTreeMap<OpId, u32>,
-    loops: &[crate::kernel::OpId],
-    dim: OpId,
-    dest: u8,
-    scratch: &mut Pool,
-    counters: &[u8],
-    plan: &Plan,
-    cbs: &crate::slab::Slab<CbId, crate::kernel::Cb>,
-) -> Result<(), ttStatus> {
-    eval(k, role, param, loops, dim, dest, scratch, counters, plan, cbs)
-}
-
 /// Emit the value `value` into `dest`; `scratch` supplies the temporaries a
-/// right-hand operand needs.
-pub(super) fn eval(
+/// right-hand operand needs. `dim` may be a literal, a scalar parameter, grid
+/// coordinates, enclosing loop indices and ordinary arithmetic.
+pub(super) fn scalar_with(
     k: &Kernel,
     role: &mut Vec<Op>,
     param: &BTreeMap<OpId, u32>,
@@ -197,9 +175,9 @@ pub(super) fn eval(
         // which is `1`/`0` in a GPR (a datapath lane is `-1`/`0`), so the
         // cast to an index is a rename and the branch is a plain `beq`.
         Op::Binary { op, a, b, .. } if op.returns_bool() => {
-            eval(k, role, param, loops, a, dest, scratch, counters, plan, cbs)?;
+            scalar_with(k, role, param, loops, a, dest, scratch, counters, plan, cbs)?;
             let right = scratch.take()?;
-            eval(k, role, param, loops, b, right, scratch, counters, plan, cbs)?;
+            scalar_with(k, role, param, loops, b, right, scratch, counters, plan, cbs)?;
             match op {
                 BOp::Cmplt => role.push(Op::i_arith(IOp::Slt, dest, dest, right)),
                 BOp::Cmpgt => role.push(Op::i_arith(IOp::Slt, dest, right, dest)),
@@ -212,8 +190,7 @@ pub(super) fn eval(
                 BOp::NotEq => role.push(Op::i_arith(IOp::Ne, dest, dest, right)),
                 other => {
                     let _ = other;
-                    eprintln!("libskamandros: {}: index expression {value}: comparison {other:?} has no RISC-V form", ttStatus::TT_TODO_LOOP_ADDRESS);
-                    return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
+                    fail!(ttStatus::TT_TODO_LOOP_ADDRESS, "index expression {value}: comparison {other:?} has no RISC-V form");
                 }
             }
             scratch.give(right);
@@ -221,15 +198,15 @@ pub(super) fn eval(
         }
         Op::Binary { op, a, b, .. } => {
             let op = int_op(op).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
-            eval(k, role, param, loops, a, dest, scratch, counters, plan, cbs)?;
+            scalar_with(k, role, param, loops, a, dest, scratch, counters, plan, cbs)?;
             let right = scratch.take()?;
-            eval(k, role, param, loops, b, right, scratch, counters, plan, cbs)?;
+            scalar_with(k, role, param, loops, b, right, scratch, counters, plan, cbs)?;
             role.push(Op::i_arith(op, dest, dest, right));
             scratch.give(right);
             Ok(())
         }
         Op::Cast { src, dtype } => {
-            eval(k, role, param, loops, src, dest, scratch, counters, plan, cbs)?;
+            scalar_with(k, role, param, loops, src, dest, scratch, counters, plan, cbs)?;
             match (k.dtype(src), dtype) {
                 // A bool scalar is already `1`/`0`.
                 (DType::Bool, DType::Bool) | (DType::Bool, DType::I32) => {}
@@ -238,18 +215,17 @@ pub(super) fn eval(
                 (DType::I32, DType::I32) => {}
                 (from, to) => {
                     let _ = (from, to);
-                    eprintln!("libskamandros: {}: index cast {src} from {from:?} to {to:?} has no RISC-V form", ttStatus::TT_TODO_LOOP_ADDRESS);
-                    return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
+                    fail!(ttStatus::TT_TODO_LOOP_ADDRESS, "index cast {src} from {from:?} to {to:?} has no RISC-V form");
                 }
             }
             Ok(())
         }
         Op::Select { cond, if_true, if_false } => {
             let c = scratch.take()?;
-            eval(k, role, param, loops, cond, c, scratch, counters, plan, cbs)?;
+            scalar_with(k, role, param, loops, cond, c, scratch, counters, plan, cbs)?;
             let f = scratch.take()?;
-            eval(k, role, param, loops, if_false, f, scratch, counters, plan, cbs)?;
-            eval(k, role, param, loops, if_true, dest, scratch, counters, plan, cbs)?;
+            scalar_with(k, role, param, loops, if_false, f, scratch, counters, plan, cbs)?;
+            scalar_with(k, role, param, loops, if_true, dest, scratch, counters, plan, cbs)?;
             role.push(Op::bne(c, reg::ZERO, 12));
             role.push(Op::addi(dest, f, 0));
             role.push(Op::jal(reg::ZERO, 8));
@@ -267,17 +243,11 @@ pub(super) fn eval(
                 Op::CbId { dtype, len, .. } => (dtype, len),
                 _ => {
                     let _ = buffer;
-                    eprintln!("libskamandros: {}: index load of buffer {buffer}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
-                    return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+                    fail!(ttStatus::TT_ERROR_NOT_A_BUFFER, "index load of buffer {buffer}: {:?} is not a cb", k.at(buffer));
                 }
             };
             if len != 1 {
-                let _ = (at_len(len), buffer);
-                eprintln!(
-                    "libskamandros: {}: index load of buffer {buffer} names a cb of {len} pages; the movers read one-page cbs",
-                    ttStatus::TT_TODO_LOOP_ADDRESS
-                );
-                return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
+                fail!(ttStatus::TT_TODO_LOOP_ADDRESS, "index load of buffer {buffer} names a cb of {len} pages; the movers read one-page cbs");
             }
             let cb = *plan.cb.get(&buffer).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
             let cb = cbs.get(cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
@@ -290,7 +260,7 @@ pub(super) fn eval(
                 _ => {
                     let off = scratch.take()?;
                     role.push(Op::li(dest, cb.base));
-                    eval(k, role, param, loops, offset, off, scratch, counters, plan, cbs)?;
+                    scalar_with(k, role, param, loops, offset, off, scratch, counters, plan, cbs)?;
                     if el != 1 {
                         let scale = scratch.take()?;
                         role.push(Op::li(scale, el));

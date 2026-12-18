@@ -27,7 +27,7 @@ pub(crate) fn reg_write(op: &Op) -> Option<u8> {
     }
 }
 
-fn each_reg_read(op: &Op, mut f: impl FnMut(u8)) {
+pub(crate) fn each_reg_read(op: &Op, mut f: impl FnMut(u8)) {
     match op {
         Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => f(*bound),
         Op::Sw { value, base, .. } => {

@@ -71,20 +71,16 @@ fn plan(k: &Kernel) -> Vec<Resident> {
     let mut generations: BTreeMap<OpId, Vec<OpId>> = BTreeMap::new();
     let mut stack: Vec<OpId> = Vec::new();
     for (id, op) in k.ops() {
-        match *op {
-            Op::VirtLoop { bound, .. } => {
-                generations.insert(id, stack.clone());
-                stack.push(bound);
-            }
-            Op::VirtEndLoop => {
-                generations.insert(id, stack.clone());
-                stack.pop();
-            }
-            _ => {
-                generations.insert(id, stack.clone());
-            }
+        generations.insert(id, stack.clone());
+        if let Op::VirtLoop { bound, .. } = *op {
+            stack.push(bound);
+        } else if matches!(op, Op::VirtEndLoop) {
+            stack.pop();
         }
     }
+    // The program position of every op, read by the store-before-load test and
+    // the final sort below.
+    let order: BTreeMap<OpId, usize> = k.ops().enumerate().map(|(i, (id, _))| (id, i)).collect();
     // The accesses per buffer, in program order.
     struct Access {
         id: OpId,
@@ -168,22 +164,12 @@ fn plan(k: &Kernel) -> Vec<Resident> {
             continue;
         }
         // Program order: the store publishes before every consumer reads.
-        let mut order: BTreeMap<OpId, usize> = BTreeMap::new();
-        for (i, (id, _)) in k.ops().enumerate() {
-            order.insert(id, i);
-        }
         if loads.iter().any(|load| order[load] < order[&store]) {
             continue;
         }
         out.push(Resident { buffer: *buffer, slot, store, loads });
     }
-    out.sort_by_key(|r| {
-        let mut order: BTreeMap<OpId, usize> = BTreeMap::new();
-        for (i, (id, _)) in k.ops().enumerate() {
-            order.insert(id, i);
-        }
-        order[&r.store]
-    });
+    out.sort_by_key(|r| order[&r.store]);
     out
 }
 

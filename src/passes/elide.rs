@@ -111,11 +111,10 @@ impl Kernel {
             let (from, to) = (position[store], position[load]);
             let inside: BTreeSet<OpId> = order[from + 1..=to].iter().copied().collect();
             let mut used_outside = false;
-            for (at, (id, op)) in self.ops().enumerate() {
+            for (id, op) in self.ops() {
                 if inside.contains(&id) || id == *store {
                     continue;
                 }
-                let _ = at;
                 for param in op.parameters() {
                     // The load's own result is what the aliasing rewrites; only an
                     // interior value read from outside the span makes it private.

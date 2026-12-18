@@ -140,10 +140,6 @@ fn loop_spans(m: &Kernel) -> Result<Vec<(usize, usize)>, ttStatus> {
 /// The slab is rebuilt so that its ids *are* the physical registers; `alloc` is
 /// the only step that makes a `DstId` id mean a hardware register.
 fn alloc_dsts(m: &mut Kernel) -> Result<(), ttStatus> {
-    alloc_dsts_inner(m)
-}
-
-fn alloc_dsts_inner(m: &mut Kernel) -> Result<(), ttStatus> {
     let recorded = m.replay_mask()?;
     let (mut segments, refs, ref_offsets) = dst_segments(m, &recorded);
     let ids: Vec<OpId> = m.ops().map(|(id, _)| id).collect();
@@ -448,22 +444,11 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (Vec<Segment>, Vec<DstRef>, Ve
         touches.clear();
         match *op {
             Op::ZeroaccSpecific { reg, .. } => touches.push((reg, true)),
-            Op::ZeroaccHalf { reg } => {
-                // The clear owns the whole section of its named slot, not only
-                // the first register the op names.
-                let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0);
-                if section != 0 {
-                    touches.extend(m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)));
-                } else {
-                    touches.push((reg, true));
-                }
-            }
-            Op::ZeroaccAll { reg } => {
-                // `CLR_ALL` writes every bank slot; for liveness only the
-                // filled region's section matters — touching every sectioned
-                // register would stretch unrelated values' live ranges back
-                // to the clear and exhaust the bank (measured on the spill
-                // program: a second accumulator's slots occupied from op 0).
+            Op::ZeroaccHalf { reg } | Op::ZeroaccAll { reg } => {
+                // `CLR_HALF`/`CLR_ALL` own the whole section of the named slot;
+                // for liveness only the filled region's section matters —
+                // touching every sectioned register would stretch unrelated
+                // values' live ranges back to the clear and exhaust the bank.
                 let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0);
                 if section != 0 {
                     touches.extend(m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)));
@@ -607,7 +592,6 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
     let mut at = data_base;
     let mut infos: Vec<(CbId, Cb)> = m.cbs.iter().map(|(id, info)| (id, *info)).collect();
     infos.sort_by_key(|(id, _)| *id);
-    let count = infos.len() as u32;
     for (_, info) in infos.iter_mut() {
         let bytes = info.page_bytes.checked_mul(info.len).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
         let base = at.div_ceil(ALIGN) * ALIGN;
@@ -685,7 +669,6 @@ fn plan_cbs_of(m: &mut Kernel, data_base: u32) -> Result<(), ttStatus> {
         let stride = u32::try_from(k).ok().and_then(|k| crate::riscv::cb::STRIDE.checked_mul(k)).ok_or(ttStatus::TT_ERROR_TOO_MANY_PARAMETERS)?;
         info.iface_entry = iface.checked_add(stride).ok_or(ttStatus::TT_ERROR_L1_OVERFLOW)?;
     }
-    let _ = count;
     for (id, info) in infos {
         m.cbs[id] = info;
     }

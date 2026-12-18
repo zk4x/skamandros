@@ -60,6 +60,27 @@ pub(crate) fn listing() -> bool {
 
 /// A pass has run for longer than this; `SKAM_DEBUG=1` marks its end line
 /// `SLOW`, so a stuck or quadratic pass is visible without a rebuild.
+/// The loop spans of every role, by the role stream's global op position:
+/// `(role, top position, back-edge position)`. A `VirtJal` back to an anchor
+/// `addi x0,x0,0` is a counted loop's back edge, and depth counts the loops
+/// of the op's own role.
+fn role_loops(m: &Kernel) -> Vec<(crate::kernel::Core, usize, usize)> {
+    let ids: Vec<crate::kernel::OpId> = m.ops().map(|(id, _)| id).collect();
+    let pos: std::collections::HashMap<crate::kernel::OpId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let mut loops = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        if let crate::kernel::Op::VirtJal { target, .. } = *m.at(*id)
+            && let Some(&top_at) = pos.get(&target)
+            && top_at < i
+            && m.core_of(ids[top_at]) == m.core_of(*id)
+            && matches!(m.at(ids[top_at]), crate::kernel::Op::Addi { d: 0, s: 0, imm: 0 })
+        {
+            loops.push((m.core_of(*id), top_at, i));
+        }
+    }
+    loops
+}
+
 const SLOW_STAGE: core::time::Duration = core::time::Duration::from_secs(1);
 
 /// One timed compile stage. At `SKAM_DEBUG=1` its construction prints the
@@ -286,24 +307,8 @@ impl Kernel {
 impl Kernel {
     pub fn print_sems(&self) {
         use crate::kernel::{Core, Op, OpId};
-        use std::collections::BTreeMap;
-        let entries = self.snapshot();
-        // As [`cb_accesses`]: a `VirtJal` back to an anchor op is a loop's back
-        // edge, and depth counts the loops of the access's own role.
-        let mut pos = BTreeMap::<OpId, usize>::new();
-        for (i, (id, _)) in self.ops().enumerate() {
-            pos.insert(id, i);
-        }
-        let mut loops: Vec<(Core, usize, usize)> = Vec::new();
-        for (i, (core, op)) in entries.iter().enumerate() {
-            if let Op::VirtJal { target, .. } = op {
-                if let Some(&top_at) = pos.get(target) {
-                    if top_at < i && entries[top_at].0 == *core && matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
-                        loops.push((*core, top_at, i));
-                    }
-                }
-            }
-        }
+        let ids: Vec<OpId> = self.ops().map(|(id, _)| id).collect();
+        let loops = role_loops(self);
         let mut nth = [0usize; 5];
         // (sem, role, kind, index, depth, per-trip?)
         struct Use {
@@ -313,11 +318,13 @@ impl Kernel {
             depth: usize,
         }
         let mut uses: Vec<(u8, Use)> = Vec::new();
-        for (i, (core, op)) in entries.iter().enumerate() {
+        for (i, id) in ids.iter().enumerate() {
+            let core = self.core_of(*id);
+            let op = self.at(*id);
             let slot = core.slot();
             let n = nth[slot];
             nth[slot] += 1;
-            let depth = loops.iter().filter(|l| l.0 == *core && l.1 <= i && i <= l.2).count();
+            let depth = loops.iter().filter(|l| l.0 == core && l.1 <= i && i <= l.2).count();
             let (kind, sem) = match *op {
                 Op::SemWait { sem, .. } => ("take", sem),
                 Op::SemGet { sem } => ("get", sem),
@@ -540,8 +547,7 @@ pub(crate) type McastPairing = (Vec<[usize; 8]>, Vec<Option<usize>>, Vec<Option<
 /// construction.
 impl Kernel {
     pub(crate) fn mcast_walk(&self) -> McastPairing {
-        use crate::kernel::{Core, IOp, Op, OpId};
-        use std::collections::BTreeMap;
+        use crate::kernel::{IOp, Op, OpId};
         if self.mcast.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
@@ -579,28 +585,17 @@ impl Kernel {
         // a depth mismatch is the classic arrival placed at the wrong nest.
         // As [`cb_accesses`]: a `VirtJal` back to an anchor op is a loop's
         // back edge, and depth counts the loops of the signal's own role.
-        let entries = self.snapshot();
-        let mut pos = BTreeMap::<OpId, usize>::new();
-        for (i, (id, _)) in self.ops().enumerate() {
-            pos.insert(id, i);
-        }
-        let mut loops: Vec<(Core, usize, usize)> = Vec::new();
-        for (i, (core, op)) in entries.iter().enumerate() {
-            if let Op::VirtJal { target, .. } = op {
-                if let Some(&top_at) = pos.get(target) {
-                    if top_at < i && entries[top_at].0 == *core && matches!(entries[top_at].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
-                        loops.push((*core, top_at, i));
-                    }
-                }
-            }
-        }
+        let ids: Vec<OpId> = self.ops().map(|(id, _)| id).collect();
+        let loops = role_loops(self);
         let mut got_wait_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
         let mut done_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
         let mut arrive_depth: Vec<Option<usize>> = vec![None; self.mcast.len()];
-        for (i, (core, op)) in entries.iter().enumerate() {
+        for (i, id) in ids.iter().enumerate() {
+            let core = self.core_of(*id);
+            let op = self.at(*id);
             let slot = core.slot();
             let regs = &mut regval[slot];
-            let depth = loops.iter().filter(|l| l.0 == *core && l.1 <= i && i <= l.2).count();
+            let depth = loops.iter().filter(|l| l.0 == core && l.1 <= i && i <= l.2).count();
             match *op {
                 Op::Li { reg, value } => regs[reg as usize] = Some(Sym::Abs(value)),
                 Op::LoadArg { reg, arg } => {
@@ -834,40 +829,7 @@ struct Shadow {
 impl Default for Shadow {
     fn default() -> Self {
         Self {
-            gpr: [
-                Some(0),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ],
+            gpr: [None; 32],
             dma_half: [None; 64],
             cfg: Default::default(),
             thr: Default::default(),
@@ -878,13 +840,13 @@ impl Default for Shadow {
             cfg_at: Default::default(),
             dst_zeroed: [false; 16],
             dst_zeroed_at: [None; 16],
-            lane_zero: [false; 32],
-            saved_regs: Vec::new(),
             record: 0,
             rec_idx: 0,
             rec_mvmuls: Default::default(),
             findings: Vec::new(),
             finding_keys: Default::default(),
+            lane_zero: [false; 32],
+            saved_regs: Vec::new(),
         }
     }
 }
@@ -1046,7 +1008,7 @@ impl Shadow {
         if matches!(opcode, 0x37 | 0x17 | 0x13 | 0x03 | 0x33 | 0x6f | 0x67) && matches!(rd, 8 | 9 | 18..=27) && !self.saved_regs.contains(&(rd as u8)) {
             self.finding(format!("callee{rd}"), format!("AUDIT #{at}: writes callee-saved x{rd} without saving it (executor frame clobber)"));
         }
-        let known = |regs: &[Option<i64>; 32], r: usize| regs[r];
+        let known = |regs: &[Option<i64>; 32], r: usize| if r == 0 { Some(0) } else { regs[r] };
         match opcode {
             0x37 => {
                 self.gpr[rd] = Some(i64::from((word & 0xffff_f000) as i32));

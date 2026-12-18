@@ -19,29 +19,27 @@ impl Kernel {
         for role in [Core::Unpack, Core::Math, Core::Pack] {
             let kind = OpKind::from(role);
             let ids: Vec<OpId> = self.ops_with_kind().filter(|(_, k, _)| *k == kind).map(|(id, _, _)| id).collect();
-            let ops: Vec<Op> = ids.iter().map(|&id| self.at(id).clone()).collect();
-            let index_of: BTreeMap<OpId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            let index_of: BTreeMap<OpId, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
             let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (i, op) in ops.iter().enumerate() {
-                if let Op::VirtJal { target, .. } = *op {
-                    if let Some(&top) = index_of.get(&target) {
-                        if top < i {
-                            spans.push((top, i));
-                        }
-                    }
+            for (i, &id) in ids.iter().enumerate() {
+                if let Op::VirtJal { target, .. } = *self.at(id)
+                    && let Some(&top) = index_of.get(&target)
+                    && top < i
+                {
+                    spans.push((top, i));
                 }
             }
             let depth_at = |p: usize| spans.iter().filter(|(top, end)| *top <= p && p <= *end).count();
             let mut i = 0usize;
-            while i < ops.len() {
-                let Some(body) = triple(&ops, i) else {
+            while i < ids.len() {
+                let Some(body) = triple(self, &ids, i) else {
                     i += 1;
                     continue;
                 };
                 let mut count = 1u16;
                 let mut next = i + 3;
                 let mut prev = body;
-                while let Some(following) = triple(&ops, next) {
+                while let Some(following) = triple(self, &ids, next) {
                     if !same_shifted(&prev, &following) {
                         break;
                     }
@@ -100,11 +98,11 @@ impl Kernel {
     }
 }
 
-/// The three ops at `at` if they are a lane-register row body.
-fn triple(ops: &[Op], at: usize) -> Option<[Op; 3]> {
-    let a = ops.get(at)?.clone();
-    let b = ops.get(at + 1)?.clone();
-    let c = ops.get(at + 2)?.clone();
+/// The three ops at role position `at` if they are a lane-register row body.
+fn triple(k: &Kernel, ids: &[OpId], at: usize) -> Option<[Op; 3]> {
+    let a = k.at(*ids.get(at)?).clone();
+    let b = k.at(*ids.get(at + 1)?).clone();
+    let c = k.at(*ids.get(at + 2)?).clone();
     match (&a, &b, &c) {
         (Op::Sfpload { .. }, Op::UnarySfp { .. } | Op::BinarySfp { .. }, Op::Sfpstore { .. }) => Some([a, b, c]),
         _ => None,

@@ -30,34 +30,41 @@ fn coalesce_copy_loops_of(k: &mut crate::kernel::Kernel) -> Result<(), ttStatus>
     use crate::dtype::{DType, Dim};
     use crate::kernel::OpId;
     use crate::op::Op;
-    let ops: Vec<(OpId, Op)> = k.ops().map(|(id, op)| (id, op.clone())).collect();
     let adds_var = |k: &crate::kernel::Kernel, offset: OpId, var: OpId| matches!(*k.at(offset), Op::Binary { op: BOp::Add, a, b } if (a == var) != (b == var));
-    for (i, (id, op)) in ops.iter().enumerate() {
-        let Op::VirtLoop { bound, unroll: false } = op else {
-            continue;
-        };
-        let Some(count) = k.const_i32(*bound).and_then(|n| u32::try_from(n).ok()) else {
-            continue;
-        };
-        if count < 2 {
-            continue;
+    let mut at = k.head;
+    while !at.is_null() {
+        let next = k.ops[at].next;
+        if let Op::VirtLoop { bound, unroll: false } = *k.at(at)
+            && let Some(count) = k.const_i32(bound).filter(|&n| n >= 2).and_then(|n| u32::try_from(n).ok())
+        {
+            let copy_id = k.ops[at].next;
+            if copy_id.is_null() {
+                at = next;
+                continue;
+            }
+            let Op::Copy { dst, src, dst_offset, src_offset, shape, ref span } = *k.at(copy_id) else {
+                at = next;
+                continue;
+            };
+            let end_id = k.ops[copy_id].next;
+            if end_id.is_null() || !matches!(k.at(end_id), Op::VirtEndLoop) {
+                at = next;
+                continue;
+            }
+            let span = span.clone();
+            if !adds_var(k, src_offset, at) || !adds_var(k, dst_offset, at) {
+                at = next;
+                continue;
+            }
+            let Some(wide) = Dim::from(shape[1]).checked_mul(Dim::from(count)) else {
+                at = next;
+                continue;
+            };
+            let one = k.push_id(OpKind::Virtual, Op::const_op(DType::I32, 1));
+            *k.at_mut(at) = Op::virt_loop(one, false);
+            *k.at_mut(copy_id) = Op::copy(dst, src, dst_offset, src_offset, [shape[0], wide], span);
         }
-        let (Some((copy_id, Op::Copy { .. })), Some((_, Op::VirtEndLoop))) = (ops.get(i + 1), ops.get(i + 2)) else {
-            continue;
-        };
-        let Op::Copy { dst, src, dst_offset, src_offset, shape, ref span } = *k.at(*copy_id) else {
-            continue;
-        };
-        let span = span.clone();
-        if !adds_var(k, src_offset, *id) || !adds_var(k, dst_offset, *id) {
-            continue;
-        }
-        let Some(wide) = Dim::from(shape[1]).checked_mul(Dim::from(count)) else {
-            continue;
-        };
-        let one = k.push_id(OpKind::Virtual, Op::const_op(DType::I32, 1));
-        *k.at_mut(*id) = Op::virt_loop(one, false);
-        *k.at_mut(*copy_id) = Op::copy(dst, src, dst_offset, src_offset, [shape[0], wide], span);
+        at = next;
     }
     Ok(())
 }

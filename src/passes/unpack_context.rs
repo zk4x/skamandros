@@ -27,6 +27,10 @@ use crate::kernel::{Core, Kernel, Op, Target};
 ///
 /// [`crate::encode`] programs both contexts of the unpack config words, so the
 /// format a tile's `UNPACR` reads is present whichever context it lands in.
+///
+/// The pass reads the live list (`self.at`/`core_of` over the program's ids)
+/// and edits in place — switch and drain ops are inserted before the ops they
+/// precede, and a base write is rewritten through `at_mut`.
 impl Kernel {
     pub fn unpack_context(&mut self) {
         // Test-only control (2026-12-15): SKAM_NO_CTXALT=1 runs every tile in
@@ -41,9 +45,8 @@ impl Kernel {
             Target::Blackhole => {
                 let bases = [thcon::THCON_SEC0_REG3_Base_address.addr32(), thcon::THCON_SEC1_REG3_Base_address.addr32()];
                 let cfg_base = <tt_isa::arch::blackhole::Blackhole as tt_isa::arch::Arch>::TENSIX_CFG_BASE;
-                // (region start, identity op, region end, cfg word, stored?, core)
-                let mut writes: Vec<(usize, usize, usize, u16, bool, Core)> = Vec::new();
-                let mut region_start = 0usize;
+                // (identity op, region end, cfg word, stored?, core)
+                let mut writes: Vec<(usize, usize, u16, bool, Core)> = Vec::new();
                 // A base write is one of the lowering's two forms for the unpack role: the
                 // scalar store the two-operand matmul path uses (`Li` of the `Config`
                 // word's byte address, `Sw` into it — tt-metal's `cfg[...] = address`,
@@ -62,101 +65,99 @@ impl Kernel {
                     bases.contains(&cfg).then_some(cfg)
                 };
                 let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
-                let entries = self.snapshot();
-                let op_at = |i: usize| -> &Op { &entries[i].1 };
-                let entry_at = |i: usize| -> Option<(Core, &Op)> { entries.get(i).map(|(c, o)| (*c, o)) };
                 // Unpack-role counted loops, oriented from the lowering's concrete
                 // close sequence: the three consecutive ops `addi index, index, 1;
                 // virtbgeu index, limit, end; virtjal zero, top`, whose branch targets
                 // name the loop's top and end anchor ops (`addi x0, x0, 0`) in this
-                // same unpack stream. As (top anchor index, end anchor index, body
-                // start index): the body begins at the top anchor the back edge jumps
-                // to, so the head reset lands there.
-                let mut unpack_loops: Vec<(usize, usize, usize)> = Vec::new();
+                // same unpack stream. As (top anchor index, end anchor index): the body
+                // begins at the top anchor the back edge jumps to, so the head reset
+                // lands there.
+                let mut unpack_loops: Vec<(usize, usize)> = Vec::new();
                 let mut unpack_pos: BTreeMap<crate::kernel::OpId, usize> = BTreeMap::new();
-                for (i, (core, _)) in entries.iter().enumerate() {
-                    if *core == Core::Unpack {
-                        unpack_pos.insert(ids[i], i);
+                for (i, &id) in ids.iter().enumerate() {
+                    if self.core_of(id) == Core::Unpack {
+                        unpack_pos.insert(id, i);
                     }
                 }
-                for (i, (entry_core, _)) in entries.iter().enumerate() {
-                    if *entry_core != Core::Unpack {
+                for (i, &id) in ids.iter().enumerate() {
+                    if self.core_of(id) != Core::Unpack {
                         continue;
                     }
-                    let Op::Addi { d, s, imm } = op_at(i) else {
+                    let Op::Addi { d, s, imm } = *self.at(id) else {
                         continue;
                     };
-                    let (Some(Op::VirtBgeu { a, target: end_id, .. }), Some(Op::VirtJal { d: link, target: top_id })) =
-                        (entry_at(i + 1).map(|e| e.1), entry_at(i + 2).map(|e| e.1))
-                    else {
+                    let (Some(next_bgeu), Some(next_jal)) = (ids.get(i + 1).map(|&n| self.at(n)), ids.get(i + 2).map(|&n| self.at(n))) else {
+                        continue;
+                    };
+                    let Op::VirtBgeu { a, target: end_id, .. } = *next_bgeu else {
+                        continue;
+                    };
+                    let Op::VirtJal { d: link, target: top_id } = *next_jal else {
                         continue;
                     };
                     // The close's increment names the index the exit branch tests, and
                     // the back edge discards its link register: the counted loop's
                     // close, the one shape `lower::loops` spells it and nothing else
                     // in the stream does.
-                    if *s != *d || *imm != 1 || *a != *d || *link != crate::riscv::reg::ZERO {
+                    if s != d || imm != 1 || a != d || link != crate::riscv::reg::ZERO {
                         continue;
                     }
-                    let (Some(&top_at), Some(&end_at)) = (unpack_pos.get(top_id), unpack_pos.get(end_id)) else {
+                    let (Some(&top_at), Some(&end_at)) = (unpack_pos.get(&top_id), unpack_pos.get(&end_id)) else {
                         continue;
                     };
                     // Both targets are the loop's anchors: the no-op add the open's
                     // skip and the back edge name, in this same stream.
-                    if !matches!(op_at(top_at), Op::Addi { d: 0, s: 0, imm: 0 }) || !matches!(op_at(end_at), Op::Addi { d: 0, s: 0, imm: 0 }) {
+                    if !matches!(*self.at(ids[top_at]), Op::Addi { d: 0, s: 0, imm: 0 }) || !matches!(*self.at(ids[end_at]), Op::Addi { d: 0, s: 0, imm: 0 }) {
                         continue;
                     }
-                    unpack_loops.push((top_at, end_at, top_at));
+                    unpack_loops.push((top_at, end_at));
                 }
-                for k in 3..entries.len() {
-                    if let Op::Sw { base, at: 0, .. } = op_at(k) {
-                        let Op::Li { reg, .. } = op_at(k - 1) else {
+                for k in 3..ids.len() {
+                    if let Op::Sw { base, at: 0, .. } = *self.at(ids[k]) {
+                        let Op::Li { reg, .. } = *self.at(ids[k - 1]) else {
                             continue;
                         };
                         if reg != base {
                             continue;
                         }
-                        let Some(cfg) = word_of(op_at(k - 1)) else {
+                        let Some(cfg) = word_of(self.at(ids[k - 1])) else {
                             continue;
                         };
-                        let end = match entry_at(k + 1).map(|e| e.1) {
+                        let end = match ids.get(k + 1).map(|&n| self.at(n)) {
                             Some(Op::Stallwait { block: b, cond: c }) if *b == block::UNPACKER && *c == 1 << 10 => k + 2,
                             _ => k + 1,
                         };
-                        writes.push((region_start, k - 1, end, cfg, true, entries[k - 1].0));
-                        region_start = end;
+                        writes.push((k - 1, end, cfg, true, self.core_of(ids[k - 1])));
                         continue;
                     }
-                    let Op::Wrcfg { input, cfg } = op_at(k) else {
+                    let Op::Wrcfg { input, cfg } = *self.at(ids[k]) else {
                         continue;
                     };
-                    if !matches!(entry_at(k + 1).map(|e| e.1), Some(Op::Nop)) {
+                    if !matches!(ids.get(k + 1).map(|&n| self.at(n)), Some(Op::Nop)) {
                         continue;
                     }
-                    let (input, cfg) = (*input, *cfg);
                     if input != crate::passes::encode::BASE_GPR as u8 || !bases.contains(&cfg) {
                         continue;
                     }
-                    let staged = matches!(entry_at(k - 3).map(|e| e.1), Some(Op::SetDmaReg { high: false, .. }))
-                        && matches!(entry_at(k - 2).map(|e| e.1), Some(Op::SetDmaReg { high: true, .. }))
+                    let staged = matches!(ids.get(k - 3).map(|&n| self.at(n)), Some(Op::SetDmaReg { high: false, .. }))
+                        && matches!(ids.get(k - 2).map(|&n| self.at(n)), Some(Op::SetDmaReg { high: true, .. }))
                         && matches!(
-                            entry_at(k - 1).map(|e| e.1),
+                            ids.get(k - 1).map(|&n| self.at(n)),
                             Some(Op::Stallwait { block: b, cond: c })
                                 if *b == block::CONFIG && *c == cond::SCALAR_OUTSTANDING
                         );
                     if !staged {
                         continue;
                     }
-                    let end = match entry_at(k + 2).map(|e| e.1) {
+                    let end = match ids.get(k + 2).map(|&n| self.at(n)) {
                         Some(Op::Stallwait { block: b, cond: c }) if *b == (block::UNPACKER | block::CONFIG) && *c == cond::CONFIG_BUSY => k + 3,
                         _ => k + 2,
                     };
-                    writes.push((region_start, k, end, cfg, false, entries[k].0));
-                    region_start = end;
+                    writes.push((k, end, cfg, false, self.core_of(ids[k])));
                 }
-                let Some(&(_, _, _, _, _, _)) = writes.first() else {
+                if writes.is_empty() {
                     return;
-                };
+                }
                 // Assign each write a context in program order: a unit-1 write followed
                 // by a unit-0 write starts a new tile, which flips the ping-pong context
                 // (`TT_MOP(..., unp_cfg_context ? 0xff : 0)`, tt-metal
@@ -169,7 +170,7 @@ impl Kernel {
                 let mut write_ctx: Vec<u16> = vec![0; writes.len()];
                 let mut next_context = 0u16;
                 let mut previous_cfg: Option<u16> = None;
-                for (i, &(_, _, _, cfg, _, _)) in writes.iter().enumerate() {
+                for (i, &(_, _, cfg, _, _)) in writes.iter().enumerate() {
                     if previous_cfg.is_some_and(|previous| previous == bases[1] && cfg == bases[0]) {
                         next_context ^= 1;
                     }
@@ -186,19 +187,19 @@ impl Kernel {
                 // and `sum_row_of_a_nested_fold_packs_every_key` both went red.)
                 let mut loop_start: BTreeMap<usize, u16> = BTreeMap::new();
                 let mut reset_write = vec![false; writes.len()];
-                for &(loop_at, end_at, body_start) in &unpack_loops {
-                    if let Some((wi, _)) = writes.iter().enumerate().find(|(_, w)| loop_at < w.1 && w.1 < end_at) {
-                        loop_start.insert(body_start, write_ctx[wi]);
+                for &(loop_at, end_at) in &unpack_loops {
+                    if let Some((wi, _)) = writes.iter().enumerate().find(|(_, w)| loop_at < w.0 && w.0 < end_at) {
+                        loop_start.insert(loop_at, write_ctx[wi]);
                         reset_write[wi] = true;
                     }
                 }
                 let mut cursor = 0usize;
                 let address_op = |op: &Op| matches!(op, Op::Lw { .. } | Op::Li { .. } | Op::IArith { .. });
                 let mut previous: Option<(u16, usize)> = None;
-                for (wi, &(_, identity, end, cfg, stored, core)) in writes.iter().enumerate() {
+                for (wi, &(identity, end, cfg, stored, core)) in writes.iter().enumerate() {
                     let previous_end = previous.map_or(0, |(_, end)| end);
                     let mut build_start = if stored { identity } else { identity - 3 };
-                    while build_start > previous_end && address_op(op_at(build_start - 1)) {
+                    while build_start > previous_end && address_op(self.at(ids[build_start - 1])) {
                         build_start -= 1;
                     }
                     let this_context = write_ctx[wi];
@@ -210,7 +211,7 @@ impl Kernel {
                     // core as the base write, because that call's `SEMGET` is in that
                     // core's stream.
                     let switch_at = if new_tile && !reset_write[wi] {
-                        (previous_end..build_start).rev().find(|&i| matches!(op_at(i), Op::SemGet { .. })).map_or(build_start, |i| i + 1)
+                        (previous_end..build_start).rev().find(|&i| matches!(*self.at(ids[i]), Op::SemGet { .. })).map_or(build_start, |i| i + 1)
                     } else {
                         usize::MAX
                     };
@@ -232,7 +233,7 @@ impl Kernel {
                             // pages, card datum 2026-12-15).
                             self.insert_op_before(anchor, core, Op::stallwait(block::UNPACKER, 1 << 10));
                         }
-                        let (op_core, op) = (entries[cursor].0, entries[cursor].1.clone());
+                        let (op_core, op) = (self.core_of(anchor), self.at(anchor).clone());
                         let is_unpack_loop = op_core == Core::Unpack && loop_start.contains_key(&cursor);
                         if cursor == identity {
                             let new_op = if stored {
@@ -287,14 +288,10 @@ impl Kernel {
                     let op = self.at_mut(id);
                     match *op {
                         Op::Li { value, .. } => {
-                            if let Some(at) = u64::from(value).checked_sub(cfg_base) {
-                                if at % 4 == 0 {
-                                    if let Ok(cfg) = u16::try_from(at / 4) {
-                                        if cfg == bases[0] || cfg == bases[0] + 1 {
-                                            writing = cfg - bases[0];
-                                        }
-                                    }
-                                }
+                            if let Some(cfg) = u64::from(value).checked_sub(cfg_base).filter(|at| at % 4 == 0).and_then(|at| u16::try_from(at / 4).ok())
+                                && (cfg == bases[0] || cfg == bases[0] + 1)
+                            {
+                                writing = cfg - bases[0];
                             }
                         }
                         Op::Wrcfg { cfg, .. } => {

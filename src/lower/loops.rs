@@ -11,7 +11,7 @@ use crate::riscv::reg;
 /// Whether a loop bound is a comparison cast to i32: a zero-or-one-trip body,
 /// the program's branch. One trip at most, so it lowers to a conditional body
 /// (which the deadlock model may skip) instead of a counted loop.
-pub(super) fn branch_bound(k: &Kernel, bound: OpId) -> bool {
+pub(crate) fn branch_bound(k: &Kernel, bound: OpId) -> bool {
     if let Op::Cast { src, .. } = *k.at(bound) {
         return matches!(*k.at(src), Op::Binary { op: BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge | BOp::Eq | BOp::NotEq, .. });
     }

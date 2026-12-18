@@ -23,7 +23,7 @@
 //! instruction is removed as a no-op.
 
 use crate::kernel::{Core, IOp, Kernel, Op, OpId};
-use crate::passes::strength_reduce::{rbit, reads_mask, reg_write};
+use crate::passes::strength_reduce::{rbit, reads_mask, reg_write, writes_mask};
 use crate::riscv::reg;
 use crate::status::ttStatus;
 
@@ -44,56 +44,11 @@ fn implicit_reads_mask(op: &Op) -> u32 {
 }
 
 fn full_reads_mask(op: &Op) -> u32 {
-    let mut m = 0u32;
-    match op {
-        Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => m |= rbit(*bound),
-        Op::Sw { value, base, .. } => m |= rbit(*value) | rbit(*base),
-        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => {
-            m |= rbit(*a) | rbit(*b)
-        }
-        Op::NiuReadsFlushed { issued, .. } => m |= rbit(*issued),
-        Op::NiuWritesFlushed { issued, .. } => m |= rbit(*issued),
-        Op::Increment { reg } => m |= rbit(*reg),
-        Op::RoccPoll { .. } => {}
-        Op::Addi { s, .. } => m |= rbit(*s),
-        Op::CmdbufWrReg { value, .. } => m |= rbit(*value),
-        Op::L1PollNonZero { base, .. } => m |= rbit(*base),
-        Op::L1PollBelow { base, bound, .. } => m |= rbit(*base) | rbit(*bound),
-        Op::Lw { base, .. } => m |= rbit(*base),
-        Op::IArith { a, b, .. } => m |= rbit(*a) | rbit(*b),
-        Op::SetDmaReg { value, .. } => m |= rbit(*value),
-        Op::QuasarUnpackBase { extra: Some(r), .. } | Op::QuasarPackBase { extra: Some(r), .. } => m |= rbit(*r),
-        _ => {}
-    }
-    m | implicit_reads_mask(op)
+    reads_mask(op) | implicit_reads_mask(op)
 }
 
 fn full_writes_mask(op: &Op) -> u32 {
-    let mut m = match op {
-        Op::Li { reg, .. }
-        | Op::LoadArg { reg, .. }
-        | Op::Lw { reg, .. }
-        | Op::Increment { reg }
-        | Op::LoadCoord { reg, .. }
-        | Op::RoccPoll { reg, .. }
-        | Op::L1PollNonZero { reg, .. }
-        | Op::L1PollBelow { reg, .. } => rbit(*reg),
-        Op::Addi { d, .. } | Op::IArith { d, .. } | Op::Lui { d, .. } => rbit(*d),
-        Op::Jal { d, .. } | Op::VirtJal { d, .. } if *d != 0 => rbit(*d),
-        _ => 0,
-    };
-    match op {
-        Op::CbWait { .. } | Op::CbPop { .. } | Op::CbReserve { .. } | Op::CbPush { .. } => m |= rbit(reg::T0) | rbit(reg::T1) | rbit(reg::T2) | rbit(reg::T6),
-        Op::NiuReadsFlushed { .. } | Op::NiuWritesFlushed { .. } => m |= rbit(reg::T4),
-        Op::L1Post { .. } | Op::L1WaitFree { .. } | Op::L1Wait { .. } => m |= rbit(reg::T0) | rbit(reg::T1),
-        Op::SemPollBelow { .. } => m |= rbit(reg::T0) | rbit(reg::T1) | rbit(reg::T2),
-        Op::SemPostBare { .. } => m |= rbit(reg::T0),
-        Op::SetDmaReg { .. } => m |= rbit(reg::T1) | rbit(reg::T2),
-        Op::MopSync | Op::TensixSync => m |= rbit(reg::T0) | rbit(reg::T1),
-        Op::QuasarUnpackBase { .. } | Op::QuasarPackBase { .. } => m |= rbit(reg::T0) | rbit(reg::T1) | rbit(reg::T2),
-        _ => {}
-    }
-    m
+    writes_mask(op)
 }
 
 fn scalar_pure(op: &Op) -> bool {
@@ -185,8 +140,7 @@ fn op_words(op: &Op, fence: bool) -> Result<usize, ttStatus> {
         Op::CmdbufWrReg { .. } | Op::CmdbufIssue { .. } => 1,
         Op::RoccPoll { .. } => 2,
         other => {
-            eprintln!("libskamandros: {}: machine_peephole has no word length for {other:?}", ttStatus::TT_ERROR_MOVER_PROGRAM);
-            return Err(ttStatus::TT_ERROR_MOVER_PROGRAM);
+            fail!(ttStatus::TT_ERROR_MOVER_PROGRAM, "machine_peephole has no word length for {other:?}");
         }
     };
     Ok(n)

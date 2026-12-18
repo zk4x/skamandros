@@ -504,12 +504,6 @@ impl Kernel {
         Ok(mask)
     }
 
-    /// A copy of the program as `(core, op)` pairs, for a pass that reads it
-    /// positionally while it edits something else.
-    pub fn snapshot(&self) -> Vec<(Core, Op)> {
-        self.positional().map(|(core, op)| (core, op.clone())).collect()
-    }
-
     /// Cut the op `id` out of the list, keeping its slab entry: ids stay names.
     pub(crate) fn unlink(&mut self, id: OpId) {
         let (prev, next) = (self.ops[id].prev, self.ops[id].next);

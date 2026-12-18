@@ -177,7 +177,6 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     }
     // `module.hash` is the one `render` computed: nothing above mutates a field
     // the hash folds (`written` and `param_bytes` are not among them).
-    log_program(&module);
     Ok(module)
 }
 
@@ -346,51 +345,7 @@ fn module_params_words(params: &[ParamKind]) -> u32 {
 
 /// A hash of everything a launch stages on a tile, apart from the resolved
 /// grid (`Module::hash`).
-/// Print the module's launch fingerprint (`runtime.rs`'s install identity) when
-/// `SKAM_LOG_PROGRAM` is set, so a wedge marker's `program <hash>` can be
-/// matched to the program text that produced it without a card run.
-///
-/// The fingerprint is `hash.rotate_left(17) ^ (gy << 32) ^ gx`; a grid term
-/// that is a scalar parameter is not known at compile, so the line says so
-/// rather than printing a fingerprint that could not match.
-fn log_program(module: &Module) {
-    if std::env::var_os("SKAM_LOG_PROGRAM").is_none() {
-        return;
-    }
-    let grid: Vec<String> = module
-        .grid
-        .iter()
-        .map(|term| match term {
-            GridTerm::Const(n) => n.to_string(),
-            other => format!("{other:?}"),
-        })
-        .collect();
-    match (&module.grid[0], &module.grid[1]) {
-        (GridTerm::Const(gx), GridTerm::Const(gy)) => {
-            let fingerprint = module.hash.rotate_left(17) ^ (u64::from(*gy) << 32) ^ u64::from(*gx);
-            eprintln!("libskamandros: program {fingerprint:#x} hash {:#x} grid {},{}", module.hash, gx, gy);
-        }
-        _ => eprintln!("libskamandros: program hash {:#x} grid {} (resolved at launch)", module.hash, grid.join(",")),
-    }
-}
-
 fn module_hash(module: &Module) -> u64 {
-    // `SKAM_LOG_MODULE_INPUTS=1` prints the seven fields the hash folds before
-    // the encoded programs, so a hash that differs between builds of identical
-    // content names its own input instead of being compared by guesswork.
-    if std::env::var_os("SKAM_LOG_MODULE_INPUTS").is_some() {
-        eprintln!(
-            "libskamandros: module inputs program_end {:#x} staging_at {:#x} staging_bytes {:#x} iface {:#x} params {} mcast_base {:#x} mcast_sites {} coords {:#x}",
-            module.program_end,
-            module.staging_at,
-            module.staging_bytes,
-            module.iface,
-            module.params.len(),
-            module.mcast_base,
-            module.mcast_sites,
-            module.coords,
-        );
-    }
     let mut words: Vec<u32> = vec![
         module.program_end,
         module.staging_at,
@@ -710,7 +665,6 @@ impl Kernel {
             deps: Deps,
         }
 
-        let report = std::env::var_os("SKAM_LOG_WRITE_READ").is_some();
         let mut accesses: Vec<Access> = Vec::new();
         let mut vals: std::collections::BTreeMap<OpId, Deps> = std::collections::BTreeMap::new();
         let mut locs: std::collections::BTreeMap<(OpId, Page), Deps> = std::collections::BTreeMap::new();
@@ -879,9 +833,6 @@ impl Kernel {
                     continue;
                 }
                 if let Some(loop_op) = read_after_write(w, r) {
-                    if report {
-                        eprintln!("libskamandros: write@{} read@{} param {} page {:?} loop {loop_op:?}", w.at, r.at, w.param, w.page);
-                    }
                     let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
                     eprintln!(
                         "libskamandros: {status}: parameter {} ({}, {:?}) is written at op {w:?} and read back at op {r:?} in the same launch on the same page{}; no fence or circular-buffer operation separates the writer mover's write from the reader mover's read. Split the write and the read into two launches.",
@@ -902,9 +853,6 @@ impl Kernel {
                 // that read, i.e. the cb circular-buffer operation chain orders them.
                 if w.at > r.at {
                     let sourced = w.deps.iter().any(|&(param, page, read_at)| param == r.param && (same_page(self, page, r.page) || read_at >= r.at));
-                    if report {
-                        eprintln!("libskamandros: read@{} write@{} param {} page {:?} sourced {sourced}", r.at, w.at, w.param, w.page);
-                    }
                     if !sourced {
                         let status = ttStatus::TT_ERROR_PARAM_WRITE_READ;
                         eprintln!(

@@ -302,35 +302,31 @@ fn transparent(op: &Op) -> bool {
 impl Kernel {
     pub fn licm(&mut self) -> Result<(), ttStatus> {
         hoist_pack_config(self);
-        let original = self.snapshot();
-        let ids: Vec<OpId> = self.ops_with_kind().map(|(id, _, _)| id).collect();
-
         for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
             let pairs: &[(u8, u8)] = match core {
                 Core::Reader | Core::Writer => &crate::lower::MOVER_PAIRS,
                 Core::Unpack | Core::Math | Core::Pack => &crate::lower::COMPUTE_PAIRS,
             };
-            let mut stream: Vec<(OpId, &Op)> = Vec::new();
-            for (at, (c, op)) in original.iter().enumerate() {
-                if *c == core && !matches!(op, Op::Semset { .. }) {
-                    stream.push((ids[at], op));
-                }
-            }
+            // The core's stream, in program order: its own ids, read live. A
+            // hoist moves an op inside this stream only, so no other core's
+            // stream changes under the scan below.
+            let kind = OpKind::from(core);
+            let stream: Vec<OpId> =
+                self.ops_with_kind().filter(|(_, k, _)| *k == kind).filter(|(_, _, op)| !matches!(op, Op::Semset { .. })).map(|(id, _, _)| id).collect();
             if stream.is_empty() {
                 continue;
             }
             let mut index_of: HashMap<OpId, usize> = HashMap::new();
-            for (i, (id, _)) in stream.iter().enumerate() {
-                index_of.insert(*id, i);
+            for (i, &id) in stream.iter().enumerate() {
+                index_of.insert(id, i);
             }
             let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (i, (_, op)) in stream.iter().enumerate() {
-                if let Op::VirtJal { target, .. } = **op {
-                    if let Some(&top) = index_of.get(&target) {
-                        if top < i {
-                            spans.push((top, i));
-                        }
-                    }
+            for (i, &id) in stream.iter().enumerate() {
+                if let Op::VirtJal { target, .. } = *self.at(id)
+                    && let Some(&top) = index_of.get(&target)
+                    && top < i
+                {
+                    spans.push((top, i));
                 }
             }
             // Innermost loops first: an inner hoist can then be seen by the
@@ -338,23 +334,24 @@ impl Kernel {
             let mut ordered = spans.clone();
             ordered.sort_unstable_by_key(|(top, _)| std::cmp::Reverse(*top));
             for &(top, back) in &ordered {
-                if back >= 3 && matches!(*stream[back - 3].1, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }) {
+                if back >= 3 && matches!(*self.at(stream[back - 3]), Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }) {
                     continue;
                 }
                 let v = top.saturating_sub(2);
-                if v >= stream.len() || !matches!(*stream[v].1, Op::VirtBne { .. }) || back < 2 {
+                if v >= stream.len() || !matches!(*self.at(stream[v]), Op::VirtBne { .. }) || back < 2 {
                     continue;
                 }
                 let depth = spans.iter().filter(|(t, b)| *t < top && top <= *b).count();
                 let Some(&(index, limit)) = pairs.get(depth) else {
                     continue;
                 };
-                let is_const =
-                    v >= 2 && matches!(stream[v - 2].1, Op::Li { reg, .. } if *reg == index) && matches!(stream[v - 1].1, Op::Li { reg, .. } if *reg == limit);
+                let is_const = v >= 2
+                    && matches!(*self.at(stream[v - 2]), Op::Li { reg, .. } if reg == index)
+                    && matches!(*self.at(stream[v - 1]), Op::Li { reg, .. } if reg == limit);
                 if !is_const {
                     continue;
                 }
-                let count = match *stream[v - 1].1 {
+                let count = match *self.at(stream[v - 1]) {
                     Op::Li { value, .. } => value,
                     _ => 0,
                 };
@@ -366,13 +363,12 @@ impl Kernel {
                 if top + 1 >= close_start {
                     continue;
                 }
-                let body_slice = &stream[top + 1..close_start];
                 // A nested loop or conditional would need its own structural
                 // boundary; skip this level and let the inner loop hoist its
                 // own prefix.
-                if body_slice.iter().any(|(_, op)| {
+                if (top + 1..close_start).any(|at| {
                     matches!(
-                        op,
+                        *self.at(stream[at]),
                         Op::VirtBne { .. }
                             | Op::VirtBgeu { .. }
                             | Op::VirtJal { .. }
@@ -386,14 +382,16 @@ impl Kernel {
                 }) {
                     continue;
                 }
-                let mut body: Vec<Item> = body_slice.iter().enumerate().map(|(k, (_, op))| Item { at: top + 1 + k, op }).collect();
+                let mut body: Vec<Item> = (top + 1..close_start).map(|at| Item { at, op: self.at(stream[at]) }).collect();
                 let hoisted = take_prefix(&mut body, Some((index, limit)));
                 if hoisted.is_empty() {
                     continue;
                 }
-                let anchor = stream[open_start].0;
-                for item in hoisted {
-                    let id = stream[item.at].0;
+                // The ids are collected before the move: the hoisted items
+                // borrow the ops, and the move edits the list.
+                let move_ids: Vec<OpId> = hoisted.iter().map(|item| stream[item.at]).collect();
+                let anchor = stream[open_start];
+                for id in move_ids {
                     self.move_op_before(id, anchor);
                 }
             }
@@ -447,26 +445,7 @@ pub(super) fn hoist_pack_config(m: &mut Kernel) {
 // Helper functions for peephole pass (extracted from 4a6c implementation)
 
 pub(crate) fn reg_reads(op: &Op, out: &mut Vec<u8>) {
-    match op {
-        Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => out.push(*bound),
-        Op::Sw { value, base, .. } => out.extend([*value, *base]),
-        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => {
-            out.extend([*a, *b])
-        }
-        Op::NiuReadsFlushed { issued, .. } => out.push(*issued),
-        Op::NiuWritesFlushed { issued, .. } => out.push(*issued),
-        Op::Increment { reg } => out.push(*reg),
-        Op::RoccPoll { .. } => {}
-        Op::Addi { s, .. } => out.push(*s),
-        Op::CmdbufWrReg { value, .. } => out.push(*value),
-        Op::L1PollNonZero { base, .. } => out.push(*base),
-        Op::L1PollBelow { base, bound, .. } => out.extend([*base, *bound]),
-        Op::Lw { base, .. } => out.push(*base),
-        Op::IArith { a, b, .. } => out.extend([*a, *b]),
-        Op::SetDmaReg { value, .. } => out.push(*value),
-        Op::QuasarUnpackBase { extra: Some(r), .. } | Op::QuasarPackBase { extra: Some(r), .. } => out.push(*r),
-        _ => {}
-    }
+    crate::passes::strength_reduce::each_reg_read(op, |r| out.push(r));
 }
 
 pub(crate) fn subst_reads(op: &Op, from: u8, to: u8) -> Option<Op> {

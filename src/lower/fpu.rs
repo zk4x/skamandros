@@ -11,6 +11,18 @@ use super::scalar::*;
 /// calling op reports when the value has neither.
 use super::*;
 
+pub(super) fn storage(dtype: DType, wide: bool) -> DType {
+    if dtype == DType::Tf32 {
+        DType::F32
+    } else if !wide {
+        DType::Bf16
+    } else if dtype == DType::Bf16 {
+        DType::F32
+    } else {
+        dtype
+    }
+}
+
 pub(super) fn fpu_page(
     m: &mut Kernel,
     k: &Kernel,
@@ -28,10 +40,10 @@ pub(super) fn fpu_page(
         return Err(err);
     }
     if let Some(Op::Load { buffer, .. }) = k.op(id) {
-        let cb = cb_id(plan.cb.get(buffer).copied().ok_or_else(|| {
+        let cb = plan.cb.get(buffer).copied().ok_or_else(|| {
             let _ = buffer;
             ttStatus::TT_ERROR_BUFFER_NOT_PLACED
-        })?);
+        })?;
         let (buffer, page, access) = match *k.at(id) {
             Op::Load { buffer, offset, shape, .. } => (buffer, offset, shape),
             _ => {
@@ -51,11 +63,75 @@ pub(super) fn fpu_page(
     // the compiler packs it into a page it owns. The verifier admits only
     // f32/bf16 operands, which is also what a staging `Pack` takes.
     let _ = at;
-    let cb = cb_id(plan.staged.get(&id).copied().ok_or_else(|| {
+    let cb = plan.staged.get(&id).copied().ok_or_else(|| {
         let _ = (id, value);
         err
-    })?);
+    })?;
     Ok((cb, true, 0, None))
+}
+
+fn elw_op(op: BOp) -> Result<ElwOp, ttStatus> {
+    match op {
+        BOp::Add => Ok(ElwOp::Add),
+        BOp::Sub => Ok(ElwOp::Sub),
+        BOp::Mul => Ok(ElwOp::Mul),
+        other => Err(crate::status::internal_bug(format_args!("lower: an SFPU broadcast of {other:?}"))),
+    }
+}
+
+fn clear_dst(m: &mut Kernel, out: DstId, depth: usize) -> Result<(), ttStatus> {
+    m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
+    let fill_rows = SFP_TILE_ROWS;
+    let fill_dtype = if m.dst_is_16_bit {
+        crate::dtype::DType::Bf16
+    } else {
+        crate::dtype::DType::F32
+    };
+    for_rows(m, depth, &fill_rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
+        m.push(Core::Math, Op::sfpstore(LRegId(0), out, row, fill_dtype));
+        Ok(())
+    })
+}
+
+fn wait_staged(m: &mut Kernel, cb_a: CbId, stage_a: bool, cb_b: CbId, stage_b: bool) {
+    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
+        if staged {
+            m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
+        }
+    }
+}
+
+fn pop_staged(m: &mut Kernel, cb_a: CbId, stage_a: bool, cb_b: CbId, stage_b: bool) {
+    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
+        if staged {
+            m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
+        }
+    }
+}
+
+fn open_unpack_units(m: &mut Kernel) {
+    m.push(Core::Unpack, Op::setadczw(true, true, Some(0), Some(0), Some(0), Some(0)));
+    for unit in [0u8, 1u8] {
+        m.push(Core::Unpack, Op::setadcx_word(unit, 0, TILE_ELEMENTS));
+    }
+}
+
+fn program_mop_template(m: &mut Kernel, core: Core, words: &[u32], skip: usize) {
+    m.push(core, Op::MopSync);
+    m.push(core, Op::li(reg::T4, MOP_CFG_BASE));
+    for (i, word) in words.iter().enumerate().skip(skip) {
+        m.push(core, Op::li(reg::T5, *word));
+        m.push(core, Op::sw(reg::T5, reg::T4, 4 * i as i32));
+    }
+    m.push(core, Op::Fence);
+}
+
+pub(super) fn dst_walk_word(incr: u16) -> Result<Op, ttStatus> {
+    thread_word(&[
+        (thread::ADDR_MOD_DST_SEC0_DestIncr, incr),
+        (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
+        (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
+    ])
 }
 
 // (The GPR `ADDDMAREG` page walk that used to advance the packer's base
@@ -77,8 +153,7 @@ pub(super) fn page_offset(
     let (dtype, page) = match *k.at(buffer) {
         Op::CbId { dtype, page, .. } => (dtype, page),
         _ => {
-            eprintln!("libskamandros: {}: page offset of buffer {buffer}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
-            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+            fail!(ttStatus::TT_ERROR_NOT_A_BUFFER, "page offset of buffer {buffer}: {:?} is not a cb", k.at(buffer));
         }
     };
     let (page_unit, page_elems, page_bytes) = crate::dtype::unit_of(page, dtype)?;
@@ -104,11 +179,7 @@ pub(super) fn page_offset(
     };
     let _ = page_elems;
     if page_bytes % 16 != 0 {
-        eprintln!(
-            "libskamandros: {}: buffer {buffer} page {page:?} of {dtype:?} is {page_bytes} bytes, not a multiple of 16",
-            ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW
-        );
-        return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
+        fail!(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW, "buffer {buffer} page {page:?} of {dtype:?} is {page_bytes} bytes, not a multiple of 16");
     }
     // The page's base is the buffer's own base (`emit_cb_base` reads
     // `LIMIT - SIZE`), and the index is an page of the buffer, in
@@ -153,12 +224,11 @@ pub(super) fn page_offset(
             // offset they cannot express is not a page at all: element 1 of a
             // 4-byte page row is 4 bytes, and the hardware would read element 0.
             if (scalar || column) && bytes % 16 != 0 {
-                eprintln!(
-                    "libskamandros: {}: a {} access names {n} of a {dtype:?} page, byte {bytes}, which is not a multiple of the 16-byte unit the unpacker addresses; the element is not placeable",
+                fail!(
                     ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW,
-                    if scalar { "scalar" } else { "column" },
+                    "a {} access names {n} of a {dtype:?} page, byte {bytes}, which is not a multiple of the 16-byte unit the unpacker addresses; the element is not placeable",
+                    if scalar { "scalar" } else { "column" }
                 );
-                return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
             }
             Ok((bytes, None))
         }
@@ -213,11 +283,10 @@ pub(super) fn page_offset(
                 // refuses a bare induction variable.
                 let stride = k.alignment(offset).saturating_mul(el);
                 if stride % 16 != 0 {
-                    eprintln!(
-                        "libskamandros: {}: a scalar access names an element of a {dtype:?} page whose byte offset is a multiple of only {stride}, not the 16 bytes the unpacker addresses; the element is not placeable",
+                    fail!(
                         ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW,
+                        "a scalar access names an element of a {dtype:?} page whose byte offset is a multiple of only {stride}, not the 16 bytes the unpacker addresses; the element is not placeable"
                     );
-                    return Err(ttStatus::TT_ERROR_BUFFER_OFFSET_OVERFLOW);
                 }
                 ops.push(Op::li(scale, el));
                 ops.push(Op::i_arith(IOp::Mul, index, index, scale));
@@ -226,12 +295,11 @@ pub(super) fn page_offset(
             } else if scalar || column && page_unit == crate::dtype::RegShape::Tile {
                 // An element or column inside a tile page sits at the tiled
                 // order's byte; nothing names one at a run-time index yet.
-                eprintln!(
-                    "libskamandros: {}: a run-time {} index into a tile page has no byte placement yet",
+                fail!(
                     ttStatus::TT_TODO_ACCESS_SHAPE,
-                    if scalar { "scalar" } else { "column" },
+                    "a run-time {} index into a tile page has no byte placement yet",
+                    if scalar { "scalar" } else { "column" }
                 );
-                return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
             } else {
                 ops.push(Op::li(scale, page_bytes / 16));
                 ops.push(Op::i_arith(IOp::Mul, index, index, scale));
@@ -283,11 +351,7 @@ pub(super) fn fpu_broadcast(
     let dt_b = k.dtype(narrow);
     let out = dst_reg(alloc, owner(k, value))?;
     // The `Src` banks are filled from the pages the unpacker owns.
-    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-        if staged {
-            m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
-        }
-    }
+    wait_staged(m, cb_a, stage_a, cb_b, stage_b);
     // One face is two instructions of eight rows. `ELWMUL` is the Matrix
     // Unit's *sliced* multiply: one pass takes the top four mantissa bits of
     // each operand and each further phase adds the next slice into the same
@@ -451,17 +515,7 @@ pub(super) fn fpu_broadcast(
             // That is also how the four fidelity phases add up, so the result section is
             // zeroed first and the phases accumulate onto nothing.
             if matches!(op, BOp::Mul) {
-                m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
-                let fill_rows = SFP_TILE_ROWS;
-                let fill_dtype = if m.dst_is_16_bit {
-                    crate::dtype::DType::Bf16
-                } else {
-                    crate::dtype::DType::F32
-                };
-                for_rows(&mut *m, loops.len(), &fill_rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
-                    m.push(Core::Math, Op::sfpstore(LRegId(0), out, row, fill_dtype));
-                    Ok(())
-                })?;
+                clear_dst(m, out, loops.len())?;
             }
             // `SrcA`: one face per turn, inside the same face loop as `SrcB`, which
             // is tt-metal blackhole's row-broadcast MOP: its inner-loop body is
@@ -591,14 +645,7 @@ pub(super) fn fpu_broadcast(
                         m.push(
                             Core::Math,
                             Op::Elw {
-                                op: match op {
-                                    BOp::Add => ElwOp::Add,
-                                    BOp::Sub => ElwOp::Sub,
-                                    BOp::Mul => ElwOp::Mul,
-                                    other => {
-                                        return Err(crate::status::internal_bug(format_args!("lower: an SFPU broadcast of {other:?}")));
-                                    }
-                                },
+                                op: elw_op(op)?,
                                 bcast,
                                 addr_mod,
                                 clear,
@@ -694,17 +741,7 @@ pub(super) fn fpu_broadcast(
             // That is also how the four fidelity phases add up, so the result section is
             // zeroed first and the phases accumulate onto nothing.
             if matches!(op, BOp::Mul) {
-                m.push(Core::Math, Op::lane_const(LRegId(0), 0.0f32.to_bits()));
-                let fill_rows = SFP_TILE_ROWS;
-                let fill_dtype = if m.dst_is_16_bit {
-                    crate::dtype::DType::Bf16
-                } else {
-                    crate::dtype::DType::F32
-                };
-                for_rows(&mut *m, loops.len(), &fill_rows, |m: &mut Kernel, row: u32| -> Result<(), ttStatus> {
-                    m.push(Core::Math, Op::sfpstore(LRegId(0), out, row, fill_dtype));
-                    Ok(())
-                })?;
+                clear_dst(m, out, loops.len())?;
             }
             for face in 0..4u32 {
                 m.push(Core::Unpack, Op::setadczw(true, false, Some(face), None, None, None));
@@ -762,14 +799,7 @@ pub(super) fn fpu_broadcast(
                         m.push(
                             Core::Math,
                             Op::Elw {
-                                op: match op {
-                                    BOp::Add => ElwOp::Add,
-                                    BOp::Sub => ElwOp::Sub,
-                                    BOp::Mul => ElwOp::Mul,
-                                    other => {
-                                        return Err(crate::status::internal_bug(format_args!("lower: an SFPU broadcast of {other:?}")));
-                                    }
-                                },
+                                op: elw_op(op)?,
                                 bcast,
                                 addr_mod,
                                 clear,
@@ -795,11 +825,7 @@ pub(super) fn fpu_broadcast(
     // The counters are back to 0 for the `SFPU`, which addresses `DstId` relative
     // to them.
     m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
-    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-        if staged {
-            m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
-        }
-    }
+    pop_staged(m, cb_a, stage_a, cb_b, stage_b);
     Ok(())
 }
 
@@ -845,24 +871,15 @@ pub(super) fn sfp_rows(shape: RegShape, at: OpId) -> Result<&'static [u32], ttSt
         RegShape::Row => &SFP_ROW_ROWS,
         RegShape::Column => {
             let _ = at;
-            eprintln!(
-                "libskamandros: {}: lane body at {at} over {shape:?}: a column has no row walk (its 32 elements are one lane column)",
-                ttStatus::TT_TODO_ACCESS_SHAPE
-            );
-            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+            fail!(ttStatus::TT_TODO_ACCESS_SHAPE, "lane body at {at} over {shape:?}: a column has no row walk (its 32 elements are one lane column)");
         }
         RegShape::Scalar => {
             let _ = at;
-            eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a scalar has no DstId row", ttStatus::TT_ERROR_SCALAR_NO_ROWS);
-            return Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS);
+            fail!(ttStatus::TT_ERROR_SCALAR_NO_ROWS, "lane body at {at} over {shape:?}: a scalar has no DstId row");
         }
         RegShape::RowRun { .. } | RegShape::Block { .. } => {
             let _ = at;
-            eprintln!(
-                "libskamandros: {}: lane body at {at} over {shape:?}: a block is one tile body per caller, a run one row pair per row",
-                ttStatus::TT_TODO_ACCESS_SHAPE
-            );
-            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
+            fail!(ttStatus::TT_TODO_ACCESS_SHAPE, "lane body at {at} over {shape:?}: a block is one tile body per caller, a run one row pair per row");
         }
     })
 }
@@ -939,12 +956,6 @@ pub(super) fn dst_reg(alloc: &Alloc, value: OpId) -> Result<DstId, ttStatus> {
     }
 }
 
-/// The machine IR's id of a cb. The cb ids were minted by `prepare`, which
-/// also bounds their count by the interface table's.
-pub(super) fn cb_id(cb: CbId) -> CbId {
-    cb
-}
-
 /// The L1 address of the page a lane index reads its bases out of, and the width
 /// of one element there: the page the `load` names, on a one-page cb. A deeper
 /// cb's pointer moves at run time, so its page is refused rather than read
@@ -953,21 +964,18 @@ pub(super) fn index_page(k: &Kernel, plan: &Plan, cbs: &crate::slab::Slab<CbId, 
     let (buffer, offset) = match *k.at(value) {
         Op::Load { buffer, offset, .. } => (buffer, offset),
         _ => {
-            eprintln!("libskamandros: {}: lane base page of {value}: {:?} is not a load", ttStatus::TT_TODO_MULTI_LANE, k.at(value));
-            return Err(ttStatus::TT_TODO_MULTI_LANE);
+            fail!(ttStatus::TT_TODO_MULTI_LANE, "lane base page of {value}: {:?} is not a load", k.at(value));
         }
     };
     let (dtype, len) = match *k.at(buffer) {
         Op::CbId { dtype, len, .. } => (dtype, len),
         _ => {
-            eprintln!("libskamandros: {}: lane base page {value} loads from {buffer}, which is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
-            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
+            fail!(ttStatus::TT_ERROR_NOT_A_BUFFER, "lane base page {value} loads from {buffer}, which is {:?}, not a cb", k.at(buffer));
         }
     };
     if len != 1 {
         let _ = (value, len);
-        eprintln!("libskamandros: {}: lane base page {value} names a cb of {len} pages; a mover reads a one-page cb", ttStatus::TT_TODO_LOOP_ADDRESS);
-        return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
+        fail!(ttStatus::TT_TODO_LOOP_ADDRESS, "lane base page {value} names a cb of {len} pages; a mover reads a one-page cb");
     }
     let cb = *plan.cb.get(&buffer).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
     let cb = cbs.get(cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
@@ -1258,13 +1266,7 @@ pub(super) fn matmul_configure_unpack_mop(m: &mut Kernel, tile_units: u32) -> Re
     // (`ckernel_template.h:393`): this template is reprogrammed inside the
     // program (once per matmul op), and the write must not overtake an
     // expansion still in flight.
-    m.push(Core::Unpack, Op::MopSync);
-    m.push(Core::Unpack, Op::li(reg::T4, MOP_CFG_BASE));
-    for (i, word) in words.iter().enumerate().skip(1) {
-        m.push(Core::Unpack, Op::li(reg::T5, *word));
-        m.push(Core::Unpack, Op::sw(reg::T5, reg::T4, 4 * i as i32));
-    }
-    m.push(Core::Unpack, Op::Fence);
+    program_mop_template(m, Core::Unpack, &words, 1);
     Ok(())
 }
 
@@ -1314,16 +1316,10 @@ pub(super) fn matmul_configure_mop(m: &mut Kernel, b_transpose: bool, lofi: bool
     // not optional: without it the mapping lands while the previous tile's
     // expansion is still in flight.
     let words = crate::passes::encode::mop_template_words(inner, end0, replay);
-    m.push(Core::Math, Op::MopSync);
-    m.push(Core::Math, Op::li(reg::T4, MOP_CFG_BASE));
-    for (i, word) in words.iter().enumerate() {
-        m.push(Core::Math, Op::li(reg::T5, *word));
-        m.push(Core::Math, Op::sw(reg::T5, reg::T4, 4 * i as i32));
-    }
     // The stores must be visible to the expander before the `MOP` that reads
     // them reaches it (`tt-firmware`'s `load_mop_config`: the nine stores and
     // then its `publish()`, a bare `fence`).
-    m.push(Core::Math, Op::Fence);
+    program_mop_template(m, Core::Math, &words, 0);
 
     // `math::reset_counters(p_setrwc::SET_ABD_F)` (`llk_math_matmul.h:866`):
     // the counters and the fidelity phase start at zero, once per program.
@@ -1533,7 +1529,6 @@ pub(super) fn matmul_tile_mop(
     // product (a `bf16` activation by an `bf8` weight) is not that row: the
     // single phase would truncate the wider operand's mantissa, so it keeps
     // HiFi4.
-    let _lofi = dt_a.is_packed() && dt_b.is_packed();
     // The Matrix Unit's row counters are this thread's RWC state, and the
     // source counters start a tile at 0 (tt-metal's `reset_counters`,
     // `llk_math_matmul.h:898`). The destination is carried by each
@@ -1549,11 +1544,7 @@ pub(super) fn matmul_tile_mop(
     m.push(Core::Math, Op::SetDstTarget { reg: acc_reg });
     // A staged operand's page is published by the packer (T2) before the
     // unpacker reads it, and released after the last face.
-    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-        if staged {
-            m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
-        }
-    }
+    wait_staged(m, cb_a, stage_a, cb_b, stage_b);
     // tt-metal's execute side for the tile, `reuse_a` arm
     // (`llk_unpack_AB_matmul.h:399-414`): one `UNPACR` of the streamed operand
     // into `SrcB` (unpacker 1), then `TT_MOP(0, ct_dim - 1, unp_cfg_context ?
@@ -1561,10 +1552,7 @@ pub(super) fn matmul_tile_mop(
     // from the replay. One output tile is `ct_dim = rt_dim = 1`, so the count
     // field is 0 and the context `0` mask runs the first replay half.
     if first {
-        m.push(Core::Unpack, Op::setadczw(true, true, Some(0), Some(0), Some(0), Some(0)));
-        for unit in [0u8, 1u8] {
-            m.push(Core::Unpack, Op::setadcx_word(unit, 0, TILE_ELEMENTS));
-        }
+        open_unpack_units(m);
         for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
             // `configure_unpack_AB` (`cunpack_common.h:799-812`), as the block
             // path above: the ch1 destination counter on unpacker 0 only and
@@ -1625,14 +1613,7 @@ pub(super) fn matmul_tile_mop(
     // clearing it here froze the counter for every following tile of a
     // multi-tile statement routed through this path (measured: products
     // pile onto row 0, 2x accumulation on sim).
-    m.push(
-        Core::Math,
-        thread_word(&[
-            (thread::ADDR_MOD_DST_SEC0_DestIncr, 8u16),
-            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
-            (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
-        ])?,
-    );
+    m.push(Core::Math, dst_walk_word(8)?);
     if finish {
         matmul_finish(m, cb_a, stage_a, cb_b, stage_b);
     }
@@ -1804,11 +1785,7 @@ pub(super) fn matmul_tile_quasar(
     m.push(Core::Math, Op::SetDstTarget { reg: acc_reg });
     // A staged operand's page is published by the packer (T2) before the
     // unpacker reads it, and released after the last face.
-    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-        if staged {
-            m.push(Core::Unpack, Op::CbWait { cb, n: 1 });
-        }
-    }
+    wait_staged(m, cb_a, stage_a, cb_b, stage_b);
     // `_llk_unpack_matmul_` (`llk_unpack_matmul.h:299-328`) for one tile: the
     // page is the tile index the base op carries (`get_tile_l1_byte_address`,
     // `cb_api.h:143-151`), and the two whole-tile unpacks publish both banks.
@@ -1949,10 +1926,7 @@ pub(super) fn matmul_block_mop(
         // a fresh unpacker is `ch0_x = ch1_x = 0`: a single datum, delivered as
         // a valid bank, so the Matrix Unit consumes a one-element operand for
         // the first half of the block.
-        m.push(Core::Unpack, Op::setadczw(true, true, Some(0), Some(0), Some(0), Some(0)));
-        for unit in [0u8, 1u8] {
-            m.push(Core::Unpack, Op::setadcx_word(unit, 0, TILE_ELEMENTS));
-        }
+        open_unpack_units(m);
         // `_llk_math_matmul_init_` ends by resetting every counter
         // (`math::reset_counters(p_setrwc::SET_ABD_F)`, `llk_math_matmul.h:898`),
         // so the block's first `MVMUL` writes the Dest rows its `DstId` operand
@@ -2052,14 +2026,7 @@ pub(super) fn matmul_block_mop(
     m.push(Core::Math, Op::thread_word(DEST_TARGET_REG_CFG_MATH_OFFSET, 0));
     // The block MOP also steps `dest` by 8 on `ADDR_MOD_0`; the SFPU rows that
     // follow are absolute and must not inherit that increment.
-    m.push(
-        Core::Math,
-        thread_word(&[
-            (thread::ADDR_MOD_DST_SEC0_DestIncr, 0u16),
-            (thread::ADDR_MOD_DST_SEC0_DestCR, 0),
-            (thread::ADDR_MOD_DST_SEC0_DestClear, 0),
-        ])?,
-    );
+    m.push(Core::Math, dst_walk_word(0)?);
     Ok(())
 }
 
@@ -2101,11 +2068,7 @@ pub(super) fn matmul_tile(
 /// T2) until the unit drains.
 pub(super) fn matmul_finish(m: &mut Kernel, cb_a: CbId, stage_a: bool, cb_b: CbId, stage_b: bool) {
     m.push(Core::Math, Op::WaitMatrix);
-    for (cb, staged) in [(cb_a, stage_a), (cb_b, stage_b)] {
-        if staged {
-            m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
-        }
-    }
+    pop_staged(m, cb_a, stage_a, cb_b, stage_b);
     m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
 }
 
@@ -2152,8 +2115,7 @@ pub(super) fn lower_one(
                 let shape = k.shape(src);
                 if shape != RegShape::Tile {
                     let _ = (at, shape);
-                    eprintln!("libskamandros: {}: transpose {src} has shape {shape:?}, but only a tile transposes", ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
-                    return Err(ttStatus::TT_ERROR_TRANSPOSE_OPERAND);
+                    fail!(ttStatus::TT_ERROR_TRANSPOSE_OPERAND, "transpose {src} has shape {shape:?}, but only a tile transposes");
                 }
                 let dtype = k.dtype(src);
                 let out = dst_reg(alloc, owner(k, value))?;
@@ -2215,10 +2177,6 @@ pub(super) fn lower_one(
                             }
                         }
                     }
-                    // `_llk_unpack_set_srcb_dummy_valid_`
-                    // (`llk_unpack_common.h:339`): both banks are published
-                    // valid (zerosrc), because `transpose_dst` reads `SrcB`
-                    // and `SrcA` and no unpack filled either.
                     // `_llk_unpack_set_srcb_dummy_valid_`
                     // (`llk_unpack_common.h:339`): both banks are published
                     // valid (zerosrc) on Blackhole, because `transpose_dst`
@@ -2289,11 +2247,10 @@ pub(super) fn lower_one(
                     // it stays loud rather than taking a path that reads the
                     // bits as one of the two formats above.
                     let _ = (at, dtype);
-                    eprintln!(
-                        "libskamandros: {}: transpose {src} of {dtype:?} has no path; only f32 (TransposeDest) and bf16 (TransposeSrcB) are written",
-                        ttStatus::TT_TODO_TRANSPOSE
+                    fail!(
+                        ttStatus::TT_TODO_TRANSPOSE,
+                        "transpose {src} of {dtype:?} has no path; only f32 (TransposeDest) and bf16 (TransposeSrcB) are written"
                     );
-                    return Err(ttStatus::TT_TODO_TRANSPOSE);
                 }
                 if staged {
                     m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
@@ -2309,8 +2266,7 @@ pub(super) fn lower_one(
                 };
                 if !k.is_acc(acc) {
                     let _ = at;
-                    eprintln!("libskamandros: {}: matmul accumulator {acc} is {:?}, not an acc", ttStatus::TT_ERROR_MATMUL_ACC, k.kind_name(acc));
-                    return Err(ttStatus::TT_ERROR_MATMUL_ACC);
+                    fail!(ttStatus::TT_ERROR_MATMUL_ACC, "matmul accumulator {acc} is {:?}, not an acc", k.kind_name(acc));
                 }
                 let dt_a = k.dtype(a);
                 let dt_b = k.dtype(b);
@@ -2324,21 +2280,16 @@ pub(super) fn lower_one(
                     || ((dt_a == crate::dtype::DType::Tf32 || dt_b == crate::dtype::DType::Tf32) && dtype == crate::dtype::DType::Bf16)
                 {
                     let _ = (at, dt_a, dt_b, dtype);
-                    eprintln!(
-                        "libskamandros: {}: matmul {a}:{dt_a:?} x {b}:{dt_b:?} into {acc}:{dtype:?}: operands must be floats and a tf32 operand needs a 32-bit accumulator",
-                        ttStatus::TT_ERROR_MATMUL_DTYPE
+                    fail!(
+                        ttStatus::TT_ERROR_MATMUL_DTYPE,
+                        "matmul {a}:{dt_a:?} x {b}:{dt_b:?} into {acc}:{dtype:?}: operands must be floats and a tf32 operand needs a 32-bit accumulator"
                     );
-                    return Err(ttStatus::TT_ERROR_MATMUL_DTYPE);
                 }
                 // The accumulator is the `DstId` width; a `bf16` accumulator in a
                 // module whose bank is 32-bit would accumulate in FP32 instead.
                 if dtype == crate::dtype::DType::Bf16 && wide {
                     let _ = at;
-                    eprintln!(
-                        "libskamandros: {}: matmul accumulator {acc} is bf16 in a module whose DstId bank is 32-bit",
-                        ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE
-                    );
-                    return Err(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
+                    fail!(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE, "matmul accumulator {acc} is bf16 in a module whose DstId bank is 32-bit");
                 }
                 // Both operands' run-time page indices are live together, so
                 // they come from one pool and land in distinct registers.
@@ -2366,11 +2317,10 @@ pub(super) fn lower_one(
                 let (b_k, b_n) = k.shape(b).tiles();
                 if a_m != m_tiles || b_n != n_tiles || a_k != b_k {
                     let _ = (a_m, a_k, b_k, b_n);
-                    eprintln!(
-                        "libskamandros: {}: matmul {a} {a_m}x{a_k} by {b} {b_k}x{b_n} does not tile the accumulator {acc} {m_tiles}x{n_tiles}",
-                        ttStatus::TT_ERROR_MATMUL_OPERAND
+                    fail!(
+                        ttStatus::TT_ERROR_MATMUL_OPERAND,
+                        "matmul {a} {a_m}x{a_k} by {b} {b_k}x{b_n} does not tile the accumulator {acc} {m_tiles}x{n_tiles}"
                     );
-                    return Err(ttStatus::TT_ERROR_MATMUL_OPERAND);
                 }
                 // `matmulT` is one 32x32 page the unpacker reads transposed.
                 // A block's tile grid would have to be transposed too (its
@@ -2380,18 +2330,16 @@ pub(super) fn lower_one(
                 // rather than lowered as a per-tile transpose.
                 if b_transpose && (b_k > 1 || b_n > 1) {
                     let _ = (b_k, b_n);
-                    eprintln!("libskamandros: {}: matmulT {b} is a {b_k}x{b_n} block; only a single-tile transpose is written", ttStatus::TT_TODO_MATMUL);
-                    return Err(ttStatus::TT_TODO_MATMUL);
+                    fail!(ttStatus::TT_TODO_MATMUL, "matmulT {b} is a {b_k}x{b_n} block; only a single-tile transpose is written");
                 }
                 // A computed block operand would have to be staged once per
                 // tile; the staging path packs one page.
                 if (stage_a && (a_m > 1 || a_k > 1)) || (stage_b && (b_k > 1 || b_n > 1)) {
                     let _ = (stage_a, stage_b);
-                    eprintln!(
-                        "libskamandros: {}: matmul with a computed block operand: a {a_m}x{a_k} staged {stage_a}, b {b_k}x{b_n} staged {stage_b}, and staging packs one page",
-                        ttStatus::TT_TODO_ACCESS_SHAPE
+                    fail!(
+                        ttStatus::TT_TODO_ACCESS_SHAPE,
+                        "matmul with a computed block operand: a {a_m}x{a_k} staged {stage_a}, b {b_k}x{b_n} staged {stage_b}, and staging packs one page"
                     );
-                    return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
                 }
                 // The Matrix Unit's address modifiers, fidelity state and
                 // `DstId` counters are one per program, not per tile: tt-metal
@@ -2400,7 +2348,6 @@ pub(super) fn lower_one(
                 // its unpacks and its products.
                 // The per-face path writes its own address modifiers inside
                 // the tile; the MOP's are tt-metal's init-time table.
-                let programmed = false;
                 // The address modifiers are a per-block state, written here
                 // and not at the program's head: an eltwise or lane op between
                 // the head and this matmul programs the same `ADDR_MOD`
@@ -2419,27 +2366,22 @@ pub(super) fn lower_one(
                 // bodies emit the recorded sequences directly (see
                 // `matmul_tile_mop`), so the Blackhole configurators — pure
                 // `Replay` recording against BH template words — never run.
-                match m.target {
-                    Target::Blackhole => {
-                        if !programmed {
-                            // The two templates are programmed once, at the head of
-                            // the program, and never inside a loop again: `MopCfg` is
-                            // write-only state the expander samples during an
-                            // expansion, and a write that lands inside a loop can
-                            // arrive while the previous tile's `MOP` is expanding
-                            // (`MOPExpander.md`, "Configuration"). tt-metal's own init
-                            // is per block, before the k loop
-                            // (`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`).
-                            let lofi = dt_a.is_packed() && dt_b.is_packed();
-                            let phases = matmul_fidelity_phases(dt_a, dt_b);
-                            let mut cfg = Kernel { target: m.target, ..Default::default() };
-                            matmul_configure_mop(&mut cfg, b_transpose, lofi, phases)?;
-                            let tile_units = cb_page_bytes(m, cb_b)? / 16;
-                            matmul_configure_unpack_mop(&mut cfg, tile_units)?;
-                            matmul_prelude.extend(cfg.snapshot());
-                        }
-                    }
-                    Target::Quasar => {}
+                if m.target == Target::Blackhole {
+                    // The two templates are programmed once, at the head of
+                    // the program, and never inside a loop again: `MopCfg` is
+                    // write-only state the expander samples during an
+                    // expansion, and a write that lands inside a loop can
+                    // arrive while the previous tile's `MOP` is expanding
+                    // (`MOPExpander.md`, "Configuration"). tt-metal's own init
+                    // is per block, before the k loop
+                    // (`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`).
+                    let lofi = dt_a.is_packed() && dt_b.is_packed();
+                    let phases = matmul_fidelity_phases(dt_a, dt_b);
+                    let mut cfg = Kernel { target: m.target, ..Default::default() };
+                    matmul_configure_mop(&mut cfg, b_transpose, lofi, phases)?;
+                    let tile_units = cb_page_bytes(m, cb_b)? / 16;
+                    matmul_configure_unpack_mop(&mut cfg, tile_units)?;
+                    matmul_prelude.extend(cfg.positional().map(|(core, op)| (core, op.clone())));
                 }
                 let page_bytes_a = cb_page_bytes(m, cb_a)?;
                 let page_bytes_b = cb_page_bytes(m, cb_b)?;
@@ -2572,8 +2514,7 @@ pub(super) fn lower_one(
                 };
                 if dim == crate::dtype::ReduceDim::Scalar {
                     let _ = dim;
-                    eprintln!("libskamandros: {}: reduce {acc} of {x} over {dim:?} has no pool instruction", ttStatus::TT_TODO_REDUCE);
-                    return Err(ttStatus::TT_TODO_REDUCE);
+                    fail!(ttStatus::TT_TODO_REDUCE, "reduce {acc} of {x} over {dim:?} has no pool instruction");
                 }
                 // `max` needs a `SrcB` row of exactly 1.0 (`GMPOOL` scales by
                 // the exponent). It names no scaler, so the compiler's own
@@ -2582,11 +2523,7 @@ pub(super) fn lower_one(
                 let dtype = k.dtype(acc);
                 if dtype == crate::dtype::DType::Bf16 && wide {
                     let _ = at;
-                    eprintln!(
-                        "libskamandros: {}: reduce accumulator {acc} is bf16 in a module whose DstId bank is 32-bit",
-                        ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE
-                    );
-                    return Err(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE);
+                    fail!(ttStatus::TT_ERROR_MATMUL_ACCUM_WIDE, "reduce accumulator {acc} is bf16 in a module whose DstId bank is 32-bit");
                 }
                 let mut scratch = Pool::new(&SCRATCH);
                 let (cb_x, stage_x, page_x, extra_x) = fpu_page(m, k, plan, param, loops, x, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?;
@@ -2595,8 +2532,7 @@ pub(super) fn lower_one(
                         let dt_s = k.dtype(scaler);
                         if dt_s != dt_x {
                             let _ = (dt_s, dt_x);
-                            eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} scales by {scaler}:{dt_s:?}", ttStatus::TT_ERROR_REDUCE_DTYPE);
-                            return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
+                            fail!(ttStatus::TT_ERROR_REDUCE_DTYPE, "reduce {acc} of {x}:{dt_x:?} scales by {scaler}:{dt_s:?}");
                         }
                         let (cb, staged, page, extra) = fpu_page(m, k, plan, param, loops, scaler, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?;
                         (cb, staged, page, extra, dt_s)
@@ -2606,8 +2542,7 @@ pub(super) fn lower_one(
                         // mints a 1.0 page and its `fill`, so there is no
                         // compiler-supplied one to fall back on.
                         let _ = dt_x;
-                        eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} names no scaler, and the pool reads one in SrcB", ttStatus::TT_TODO_REDUCE);
-                        return Err(ttStatus::TT_TODO_REDUCE);
+                        fail!(ttStatus::TT_TODO_REDUCE, "reduce {acc} of {x}:{dt_x:?} names no scaler, and the pool reads one in SrcB");
                     }
                 };
                 // A computed operand has no page: the compiler stages it, and
@@ -2624,8 +2559,7 @@ pub(super) fn lower_one(
                 }
                 if !k.is_acc(acc) {
                     let _ = at;
-                    eprintln!("libskamandros: {}: reduce destination {acc} is {:?}, not an acc", ttStatus::TT_ERROR_REDUCE_ACC, k.kind_name(acc));
-                    return Err(ttStatus::TT_ERROR_REDUCE_ACC);
+                    fail!(ttStatus::TT_ERROR_REDUCE_ACC, "reduce destination {acc} is {:?}, not an acc", k.kind_name(acc));
                 }
                 let base = dst_reg(alloc, acc)?;
                 // The accumulator's rows are written; `reg_sync` places the
@@ -2949,11 +2883,7 @@ pub(super) fn lower_one(
                 }
                 // A staged operand's page is the compiler's: release it once
                 // the fold has drained it.
-                for (cb, staged) in [(cb_x, stage_x), (cb_b, stage_b)] {
-                    if staged {
-                        m.push(Core::Unpack, Op::CbPop { cb, n: 1 });
-                    }
-                }
+                pop_staged(m, cb_x, stage_x, cb_b, stage_b);
             }
             // Diagnostic dump op (parser `movb2d`): already a machine op,
             // emitted as-is into the math stream.

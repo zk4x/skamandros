@@ -596,179 +596,6 @@ impl Pace {
     }
 }
 
-/// What a blocked role's current op needs another role to do.
-#[derive(Clone, Copy)]
-enum Waits {
-    /// A `cb_push_back` publishes the page a `cb_wait_front`/`cb_reserve_back`
-    /// needs.
-    Push(u16),
-    /// A `cb_pop_front` frees the page a `cb_reserve_back` needs.
-    Pop(u16),
-    /// A `sem_post` gives the token a `sem_wait`/`sem_wait_no_get` needs.
-    Post(u8),
-    /// A `sem_wait`/`sem_get` frees the slot a `sem_wait_free`/`sem_post`
-    /// needs.
-    Take(u8),
-}
-
-impl Waits {
-    fn name(self) -> String {
-        match self {
-            Waits::Push(cb) => format!("cb{cb} push"),
-            Waits::Pop(cb) => format!("cb{cb} pop"),
-            Waits::Post(sem) => format!("sem{sem} post"),
-            Waits::Take(sem) => format!("sem{sem} take"),
-        }
-    }
-}
-
-/// What the op is waiting for, if it is a blocking circular-buffer operation.
-fn waits(op: &Op) -> Option<Waits> {
-    match *op {
-        Op::CbReserve { cb, .. } => Some(Waits::Pop(cb.0)),
-        Op::CbWait { cb, .. } => Some(Waits::Push(cb.0)),
-        Op::SemWait { sem, .. } | Op::SemWaitNoGet { sem, .. } => Some(Waits::Post(sem)),
-        Op::SemWaitFree { sem } | Op::SemPost { sem } => Some(Waits::Take(sem)),
-        _ => None,
-    }
-}
-
-/// Would `op` give the blocked role what `waits` names?
-fn provides(waits: Waits, op: &Op) -> bool {
-    match (waits, op) {
-        (Waits::Push(cb), Op::CbPush { cb: at, .. }) => cb == at.0,
-        (Waits::Pop(cb), Op::CbPop { cb: at, .. }) => cb == at.0,
-        (Waits::Post(sem), Op::SemPost { sem: at }) => sem == *at,
-        (Waits::Take(sem), Op::SemWait { sem: at, .. } | Op::SemGet { sem: at }) => sem == *at,
-        _ => false,
-    }
-}
-
-/// The next op in `role`'s stream that provides `waits`, wrapping through the
-/// role's loops: `(index, wrapped)`.
-fn next_provider(role: &Role, from: usize, waits: Waits) -> Option<(usize, bool)> {
-    for step in 0..role.ids.len() {
-        let at = (from + step) % role.ids.len();
-        if provides(waits, role.op(at)) {
-            return Some((at, at < from));
-        }
-    }
-    None
-}
-
-/// One edge of the wait graph: the blocked role and op, the resource, and the
-/// role and op that would provide it.
-type WaitEdge = (usize, usize, usize, bool, Waits);
-
-fn walk_cycle(current: usize, start: usize, edges: &[WaitEdge], path: &mut Vec<WaitEdge>, on_path: &mut Vec<usize>, out: &mut Vec<Vec<WaitEdge>>) {
-    for &edge in edges.iter().filter(|edge| edge.0 == current) {
-        let next = edge.1;
-        if next == start {
-            let mut cycle = path.clone();
-            cycle.push(edge);
-            out.push(cycle);
-        } else if !on_path.contains(&next) && path.len() < edges.len() {
-            on_path.push(next);
-            path.push(edge);
-            walk_cycle(next, start, edges, path, on_path, out);
-            path.pop();
-            on_path.pop();
-        }
-    }
-}
-
-/// Print the blocked roles, the op that would unblock each, and every cycle in
-/// that graph. `verify` names the pass that refused; this names the roles and
-/// stream ops that close the wait loop.
-fn report_waits(roles: &[Role]) {
-    let mut edges: Vec<WaitEdge> = Vec::new();
-    for (waiter, role) in roles.iter().enumerate() {
-        if role.done {
-            continue;
-        }
-        let Some(op) = role.current() else {
-            continue;
-        };
-        let Some(want) = waits(&op) else {
-            continue;
-        };
-        for (provider, other) in roles.iter().enumerate() {
-            if provider == waiter || other.done {
-                continue;
-            }
-            if let Some((at, wrapped)) = next_provider(other, other.pc, want) {
-                edges.push((waiter, provider, at, wrapped, want));
-            }
-        }
-    }
-    eprintln!("deadlock: the roles' waits, and the op that would satisfy each:");
-    for (waiter, role) in roles.iter().enumerate() {
-        if role.done {
-            continue;
-        }
-        let Some(op) = role.current() else {
-            continue;
-        };
-        let Some(want) = waits(&op) else {
-            eprintln!("  {:?}[{}] {op:?} is not a circular-buffer operation wait", role.core, role.pc);
-            continue;
-        };
-        let mut any = false;
-        for &(_, provider, at, wrapped, want) in edges.iter().filter(|e| e.0 == waiter) {
-            any = true;
-            eprintln!(
-                "  {core:?}[{pc}] {op:?} needs {provcore:?}[{at}] {prov:?} ({want}{wrapped}, but it is blocked)",
-                core = role.core,
-                pc = role.pc,
-                op = op,
-                provcore = roles[provider].core,
-                at = at,
-                prov = roles[provider].op(at),
-                want = want.name(),
-                wrapped = if wrapped { " (next iteration)" } else { "" },
-            );
-        }
-        if !any {
-            eprintln!("  {:?}[{}] {op:?} needs {} but no other role provides it", role.core, role.pc, want.name());
-        }
-    }
-    let mut cycles: Vec<Vec<WaitEdge>> = Vec::new();
-    for start in 0..roles.len() {
-        let mut path = Vec::new();
-        let mut on_path = vec![start];
-        walk_cycle(start, start, &edges, &mut path, &mut on_path, &mut cycles);
-    }
-    let mut seen: Vec<Vec<usize>> = Vec::new();
-    for cycle in &cycles {
-        let mut key: Vec<usize> = cycle.iter().map(|edge| edge.0).collect();
-        // Rotate the smallest role to the front so the same loop found at
-        // different starts prints once.
-        let min = key.iter().enumerate().min_by_key(|(_, role)| **role).map(|(at, _)| at).unwrap_or(0);
-        key.rotate_left(min);
-        if seen.contains(&key) {
-            continue;
-        }
-        seen.push(key);
-        eprintln!("deadlock cycle ({} edges):", cycle.len());
-        for &(waiter, provider, at, wrapped, want) in cycle {
-            eprintln!(
-                "  {wcore:?}[{wpc}] {wop:?} --needs {want}--> {pcore:?}[{at}] {prov:?}{wrapped}",
-                wcore = roles[waiter].core,
-                wpc = roles[waiter].pc,
-                wop = roles[waiter].current().unwrap_or(Op::Nop),
-                want = want.name(),
-                pcore = roles[provider].core,
-                at = at,
-                prov = roles[provider].op(at),
-                wrapped = if wrapped { " (next iteration)" } else { "" },
-            );
-        }
-    }
-    if cycles.is_empty() {
-        eprintln!("deadlock: no cycle: a role waits for an op that is not ahead of it");
-    }
-}
-
 /// Step every role until all are done (the launch finishes) or a whole pass
 /// makes no progress (no schedule can finish it).
 ///
@@ -776,29 +603,12 @@ fn report_waits(roles: &[Role]) {
 /// Pack, Writer]` order; a role that finished reports `None`.
 impl Kernel {
     pub fn stalled(&self) -> Result<(), Vec<(Core, Option<Op>)>> {
-        stalled_of(self)
+        drive(self, symbolic_trips(self))
     }
-}
-fn stalled_of(m: &Kernel) -> Result<(), Vec<(Core, Option<Op>)>> {
-    let result = drive(m, symbolic_trips(m));
-    if result.finished {
-        return Ok(());
-    }
-    report_waits(&result.roles);
-    Err(result.blocked)
-}
-
-/// What one role simulation run ended in: whether every role ran to its end,
-/// each unfinished role's current op, and the stalled role programs (the pc every role stopped at, which is what [`report_waits`]
-/// must read — a fresh [`Role::new`] sits at pc 0 and names the wrong ops).
-struct Drive<'a> {
-    finished: bool,
-    blocked: Vec<(Core, Option<Op>)>,
-    roles: Vec<Role<'a>>,
 }
 
 /// Step the roles to completion or to a no-progress pass.
-fn drive(m: &Kernel, reg_trips: u32) -> Drive<'_> {
+fn drive(m: &Kernel, reg_trips: u32) -> Result<(), Vec<(Core, Option<Op>)>> {
     let cores = [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer];
     let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c, reg_trips)).collect();
     let mut pace = Pace::new(m);
@@ -821,7 +631,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive<'_> {
             }
         }
         if roles.iter().all(|r| r.done) {
-            return Drive { finished: true, blocked: Vec::new(), roles };
+            return Ok(());
         }
         if !progress {
             let blocked: Vec<(Core, Option<Op>)> = roles.iter().map(|r| (r.core, if r.done { None } else { r.current() })).collect();
@@ -836,15 +646,14 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive<'_> {
                     }
                 }
             }
-            return Drive { finished: false, blocked, roles };
+            return Err(blocked);
         }
     }
     eprintln!(
         "skamandros: the deadlock model used its whole {budget}-pass budget without reaching every \
          role's end; this is the model's bound, not a program that stalls"
     );
-    let blocked: Vec<(Core, Option<Op>)> = roles.iter().map(|r| (r.core, r.current())).collect();
-    Drive { finished: false, blocked, roles }
+    Err(roles.iter().map(|r| (r.core, r.current())).collect())
 }
 
 /// Trips the model gives one runtime-bound loop.

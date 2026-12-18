@@ -15411,3 +15411,29 @@ sweeps and fpu broadcast zero-fill sweeps.
   target/listing/timeline preamble via `begin_op`.
 - Focused fused e2e 1.11s; fmt/clippy checked before commit with remaining
   qwen4 edits excluded from staging.
+
+### Structural pass cleanup: remove info state, dedup shared models (2026-12-18)
+
+- Removed pass-owned diagnostic/instrumentation state instead of line-packing:
+  the `Waits`/`WaitEdge` wait-graph and `Drive` struct in `deadlock` (drive now
+  returns `Result<(), Vec<(Core, Option<Op>)>>` directly); timeline probes,
+  `SKAM_COUNT` and runtime trip-stats decoding from `encode`/`runtime`; the
+  ad hoc `SKAM_LOG_SYNC`, `DEBUG_SYNC` imbalance, `DEBUG_SYNC` section and
+  `DEBUG_KERNEL` handshake/edge dumps in `sync_cbs`/`reg_sync`; and the unread
+  `Access::unit` field left behind.
+- Generalized duplicated models/emitters: one register-read model
+  (`strength_reduce::each_reg_read`/`reads_mask`/`writes_mask`) shared by
+  `licm` and `peephole`; one Quasar semaphore/TensixSync helper
+  (`quasar_sem_sync`) for the three compute encoders; one Quasar command-buffer
+  staging helper; `store_addr_pair` reused in `emit_request`; shared
+  `lower::fpu::storage`; paired refusal print-and-return sites in lowering
+  converted to the existing `fail!` macro.
+- qwen4 rewrites kept the same thread: `unfold`, `fuse_matmul_transpose`,
+  `licm`, `unpack_context`, `residency`, `fuse`, `elide`, `coalesce_copy_loops`
+  walk/edit live ids instead of snapshots/owned streams.
+- `loc src`: 30,963 -> 29,963 Rust code lines (gate < 30,000).
+- Gates: fmt/clippy clean; full Blackhole sim `cargo test --tests` green
+  (e2e 145 passed / 0 failed / 49 ignored in 13.22s); Quasar e2e 145/0/49 in
+  7.43s; `ONLY=quasar FILTER=e2e ./run_ci.sh` all suites/examples passed and
+  `loc` gate green. (Full Quasar suite's pre-existing `pull_vs_push` timeout
+  was not rerun; card untouched.)

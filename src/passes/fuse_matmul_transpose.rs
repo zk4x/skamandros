@@ -48,11 +48,16 @@
 //! The rewrite fires only when the operand value (the cast, when present) and
 //! the transpose both have exactly one reader: a second use of either is left
 //! alone (`matmul %acc %t %t` counts two).
+//!
+//! The pass runs on the virtual kernel, before the movers and before the
+//! lowering stages a computed operand: a fused operand must not have a staging
+//! page minted for it. The rewrite is in place — the matmul and the alias cast
+//! are rewritten through `at_mut` and the dead transpose is unlinked — so every
+//! surviving value keeps its id.
 
-use crate::dtype;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use crate::kernel::{Kernel, OpId, OpKind};
+use crate::kernel::{Kernel, OpId};
 use crate::op::Op;
 use crate::status::ttStatus;
 
@@ -70,91 +75,70 @@ use crate::status::ttStatus;
 /// page minted for it.
 impl Kernel {
     pub fn fuse_matmul_transpose(&mut self) -> Result<(), ttStatus> {
-        let out = fuse_matmul_transpose_of(self)?;
-        *self = out;
+        // Every parameter occurrence, so "the transpose has no other use" is one
+        // count over the whole program and not a walk that can miss an operand.
+        let mut uses: BTreeMap<OpId, u32> = BTreeMap::new();
+        for (_, op) in self.ops() {
+            for value in op.parameters() {
+                *uses.entry(value).or_insert(0) += 1;
+            }
+        }
+        let mut at = self.head;
+        while !at.is_null() {
+            let next = self.ops[at].next;
+            if let Op::Matmul { b, b_transpose: false, .. } = *self.at(at) {
+                self.fuse_matmul(at, b, &uses)?;
+            }
+            at = next;
+        }
         Ok(())
     }
-}
-fn fuse_matmul_transpose_of(k: &Kernel) -> Result<Kernel, ttStatus> {
-    // Every parameter occurrence, so "the transpose has no other use" is one
-    // count over the whole program and not a walk that can miss an operand.
-    let mut uses: BTreeMap<OpId, u32> = BTreeMap::new();
-    for (_, op) in k.ops() {
-        for value in op.parameters() {
-            *uses.entry(value).or_insert(0) += 1;
-        }
-    }
-    // The matmul to rewrite and the operand it should name: a direct transpose
-    // renames `b` to the transpose's source, while a transpose behind a `tf32`
-    // alias keeps the cast as `b` (retargeted at the source) so the matmul's
-    // operand stays typed `tf32`. One entry per transposed occurrence; `drop`
-    // is the transposes that no longer have a reader.
-    let mut fused: BTreeMap<OpId, OpId> = BTreeMap::new();
-    let mut drop: BTreeSet<OpId> = BTreeSet::new();
-    let mut retarget: BTreeMap<OpId, OpId> = BTreeMap::new();
-    for (id, op) in k.ops() {
-        let Op::Matmul { b, b_transpose: false, .. } = *op else {
-            continue;
-        };
+
+    /// One matmul whose `b` is a single-use transpose — or a single-use `tf32`
+    /// alias of one: the matmul names the transpose's source (or the alias cast
+    /// is retargeted at it), `b_transpose` is set, and the dead transpose is
+    /// unlinked. Any transpose with another reader is left alone.
+    fn fuse_matmul(&mut self, at: OpId, b: OpId, uses: &BTreeMap<OpId, u32>) -> Result<(), ttStatus> {
         // `b = transpose %x`: the matmul names `%x` itself.
-        if let Op::Transpose { src } = *k.at(b) {
+        if let Op::Transpose { src } = *self.at(b) {
             // The one occurrence must be this matmul's `b`; a second reader (the
             // same op reading `%t` twice included) leaves the transpose alone.
             if uses.get(&b).copied() != Some(1) {
-                continue;
+                return Ok(());
             }
-            fused.insert(id, src);
-            drop.insert(b);
-            continue;
+            let Op::Matmul { b: named, b_transpose, .. } = self.at_mut(at) else {
+                return Err(crate::status::internal_bug("fuse_matmul_transpose: a rewritten value is not a matmul"));
+            };
+            *named = src;
+            *b_transpose = true;
+            self.unlink(b);
+            return Ok(());
         }
         // `b = cast (transpose %x) to tf32`: the cast is a type-level alias, so
         // the transposed value is the source's page. The cast stays `b` — the
         // matmul's operand must parse as `tf32` — and is pointed at `%x`.
-        let Op::Cast { src: t, dtype } = *k.at(b) else {
-            continue;
+        let Op::Cast { src: t, dtype } = *self.at(b) else {
+            return Ok(());
         };
-        if !crate::dtype::tf32_cast_is_alias(k.dtype(t), dtype) {
-            continue;
+        if !crate::dtype::tf32_cast_is_alias(self.dtype(t), dtype) {
+            return Ok(());
         }
-        let Op::Transpose { src } = *k.at(t) else {
-            continue;
+        let Op::Transpose { src } = *self.at(t) else {
+            return Ok(());
         };
         // Both the operand and the transpose must have this one reader each.
         if uses.get(&b).copied() != Some(1) || uses.get(&t).copied() != Some(1) {
-            continue;
+            return Ok(());
         }
-        fused.insert(id, b);
-        drop.insert(t);
-        retarget.insert(b, src);
+        let Op::Cast { src: cast_src, .. } = self.at_mut(b) else {
+            return Err(crate::status::internal_bug("fuse_matmul_transpose: a retargeted value is not a cast"));
+        };
+        *cast_src = src;
+        let Op::Matmul { b_transpose, .. } = self.at_mut(at) else {
+            return Err(crate::status::internal_bug("fuse_matmul_transpose: a rewritten value is not a matmul"));
+        };
+        *b_transpose = true;
+        self.unlink(t);
+        Ok(())
     }
-    if fused.is_empty() {
-        return Ok(k.clone());
-    }
-    let mut out = Kernel::default();
-    let mut map: BTreeMap<OpId, OpId> = BTreeMap::new();
-    for (id, op) in k.ops() {
-        if drop.contains(&id) {
-            // Its only reader is the cast or the matmul rewritten below, which
-            // now names the transpose's source directly.
-            continue;
-        }
-        let mut op = op.clone();
-        if let Some(src) = retarget.get(&id) {
-            let Op::Cast { src: at, .. } = &mut op else {
-                return Err(crate::status::internal_bug("fuse_matmul_transpose: a retargeted value is not a cast"));
-            };
-            *at = *src;
-        }
-        if let Some(b) = fused.get(&id) {
-            let Op::Matmul { b: named, b_transpose, .. } = &mut op else {
-                return Err(crate::status::internal_bug("fuse_matmul_transpose: a rewritten value is not a matmul"));
-            };
-            *named = *b;
-            *b_transpose = true;
-        }
-        dtype::renumber(&mut op, &map)?;
-        let new = out.push_id(OpKind::Virtual, op);
-        map.insert(id, new);
-    }
-    Ok(out)
 }

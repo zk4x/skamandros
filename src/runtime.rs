@@ -193,39 +193,6 @@ fn dump_trace(device: &mut Device, tile: NocCoord) -> Result<(), ttStatus> {
         };
         eprintln!("[trace]   phase {:<9} {:>7} ticks  {tag}", phase(ev), dt);
     }
-    // Per-role loop-trip stats (`SKAM_TIMELINE`): deltas between two probes of
-    // the same site are one trip's cycles. A role with no probe is silent.
-    let role_name = |src: u32| match src {
-        6 => "reader",
-        7 => "unpack",
-        8 => "math",
-        9 => "pack",
-        10 => "writer",
-        _ => "",
-    };
-    for src in 6..=10u32 {
-        let mut trips: Vec<u64> = Vec::new();
-        let mut last: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
-        for &(tok, cyc) in &events {
-            let (s, ev) = mailbox::trace::split(tok);
-            if s != src || ev != crate::passes::encode::TIMELINE_EVENT {
-                continue;
-            }
-            if let Some(prev) = last.insert(mailbox::trace::detail(tok), cyc) {
-                trips.push(cyc.saturating_sub(prev));
-            }
-        }
-        if trips.is_empty() {
-            continue;
-        }
-        let (mut mn, mut mx, mut tot) = (u64::MAX, 0u64, 0u64);
-        for &t in &trips {
-            mn = mn.min(t);
-            mx = mx.max(t);
-            tot += t;
-        }
-        eprintln!("[trace]   trips {:<7} n={:<3} min={mn} mean={} max={mx} per trip", role_name(src), trips.len(), tot / trips.len() as u64);
-    }
     if level >= 2 {
         for &(tok, cyc) in events.iter() {
             let (src, ev) = mailbox::trace::split(tok);
