@@ -15466,3 +15466,46 @@ sweeps and fpu broadcast zero-fill sweeps.
   `pull_vs_push` timeout; Quasar `a_tt_metal_mcast_kernel_matmuls_a_band`
   passes; all C examples pass on both sims; `loc src` 29,785 code lines
   (< 30,000). Card untouched.
+
+### bf8 stall chain named by traced-sim ledger: reader at receiver arrival polls (2026-12-18)
+
+Tool: ttsim `c46ba3c` adds blocked-cause attribution and a multi-hart
+per-pc step/stall profile. `TTSIM_RV32_PROFILE=0:all TTSIM_RV32_LIST=1`
+(with `SKAM_DEBUG=5` listing + `scripts/pc_op.sh`) was run on
+`bf8_matmul_tflops` (debug sim); output in `/tmp/opencode/bf8_perf2.txt`,
+`/tmp/opencode/bf8_rv32prof.txt`, `/tmp/opencode/bf8_listing.out`.
+
+Cumulative ledger snapshot (first print, 120 tiles): math 144000 instr,
+**blocked 658431, all on MVMUL**, cause `src_a_bank_invalid 0,
+src_b_bank_invalid 0, both 658431`; pack 7440 instr, **blocked 478792 on
+SEMWAIT sem0** (`pending 0xa6ff8005 sem_sel=0x1 cond=1`); unp 85080 instr,
+blocked 0, starved 721317 (empty FIFO). Spin table (in-kernel ticks):
+trisc0 unpack sits at word 210 `CbWait cb1` (0x4e6d8.., ~59940 ticks/pc);
+trisc1 math sits at word 152 `TTI MOP 0x01800000` (0x4ed40, 653751 ticks;
+math pipe head is the Src-invalid MVMUL above); trisc2 pack at word 317
+`TTI STALLWAIT 0xa2ff8008` (0x4f2b4, 466792); ncrisc writer at word 16
+`CbWait cb2` (0x4d930.., ~82505); brisc reader's top 8 pcs are the two
+receiver arrival-flag polls, words 413-416 `#346 L1PollNonZero` for the
+`%ba` expand (`0x4cf74..`, 27553/pc) and words 860-863 `#721 L1PollNonZero`
+for the `%bb` expand (`0x4d670..`, 61233/pc): 4*(27553+61233) = 355144 of
+658431 brisc in-kernel ticks = **54% of kernel stall ticks at the arrival
+polls**.
+
+Chain: reader (brisc) waits for the leader's arrival-flag multicast on
+receivers; only then does it `CbPush cb1` (B); unpack (trisc0) waits
+`CbWait cb1`; unpack's FIFO is empty (unp starved), so math's MVMULs see
+both SrcA and SrcB invalid; math waits; pack waits sem0 (SEMWAIT). The two
+expands per outer block are serial in program order; a B-leader at y=0,x>0
+is an A receiver, so its B send also waits for A arrival, and A/B leaders
+wait on receiver credits (credited after unpack's DONE of trip-2). Reader
+also executes ~1014 dynamic instr/block (recorded §14722), copy request
+address lowering being the bulk.
+
+Correction to §"bf8 datum at f56402d32": `Op::Beq` and `Op::Jal` do exist
+now (`src/op.rs:595,601`; `src/passes/encode.rs:328,331`; handled in
+alloc/algebraics/deadlock/verify), so the `Bne {0,0}` units==1 skip needs no
+new MirOp — a Jal emission or a lowering guard using existing ops suffices.
+The remaining big reader levers (compile-time bank divisor / shorter
+address sequence, expand-handshake overlap or restructure) are still
+lowering-plan/design changes; no perf code changed this turn and the card
+was untouched. CI not run (NOTES-only commit; ttsim commit is its own repo).
