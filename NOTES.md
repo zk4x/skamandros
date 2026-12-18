@@ -15348,3 +15348,14 @@ sweeps and fpu broadcast zero-fill sweeps.
   liveness, blocks, and max-loop analysis instead of rebuilding maps and
   rescanning raw branches three times.
 - fmt/clippy clean; focused fused e2e 1.26s; full BH-sim e2e 145/0/49 in 13.82s.
+
+### deadlock and reg_sync speedups (2026-12-18)
+
+- `deadlock::Role::step` borrows the current op and matches `*op` (copied
+  fields) with register/PC/target helpers over disjoint fields, removing the
+  per-step `Op` clone; `stream_budget` replaces the per-position span scan with
+  a sorted boundary sweep multiplied by segment lengths.
+- `reg_sync` analyzes borrowed live ops via `self.positional()` instead of
+  cloning a full `snapshot()`; the read-only helpers take `&[(Core, &Op)]`.
+- Nibble-block compile: `check_deadlock` ~205ms -> ~144ms, `strength_reduce`
+  ~240ms -> ~120ms; full BH-sim e2e 145/0/49 in 11.84s.

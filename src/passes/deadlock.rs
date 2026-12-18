@@ -113,20 +113,119 @@ fn stream_budget(stream: &[(OpId, Op)]) -> u64 {
         };
         spans.push((start, end, count));
     }
+    let mut events: Vec<(usize, bool, u64)> = Vec::new();
+    for &(start, end, count) in &spans {
+        events.push((start, true, count));
+        events.push((end + 1, false, count));
+    }
+    events.sort_unstable_by_key(|(pos, add, _)| (*pos, !*add));
+    let mut active: Vec<u64> = Vec::new();
     let mut budget = 0u64;
-    for p in 0..stream.len() {
-        let mut trips = 1u64;
-        for &(start, end, count) in &spans {
-            if start <= p && p <= end {
-                trips = trips.saturating_mul(count);
-            }
+    let mut product = 1u64;
+    let mut prev = 0usize;
+    let mut i = 0usize;
+    while i < events.len() {
+        let pos = events[i].0;
+        if pos > prev {
+            budget = budget.saturating_add(product.saturating_mul((pos - prev) as u64));
+            prev = pos;
         }
-        budget = budget.saturating_add(trips);
+        while i < events.len() && events[i].0 == pos {
+            let (_, add, count) = events[i];
+            if add {
+                active.push(count);
+            } else {
+                let slot = active.iter().position(|&n| n == count).expect("deadlock: loop span removal without active span");
+                active.swap_remove(slot);
+            }
+            i += 1;
+        }
+        product = active.iter().fold(1u64, |n, &count| n.saturating_mul(count));
+    }
+    if prev < stream.len() {
+        budget = budget.saturating_add(product.saturating_mul((stream.len() - prev) as u64));
     }
     budget
 }
 
+/// A register's value; `x0` is always zero.
+fn reg_of(regs: &[Option<u32>; 32], reg: u8) -> Option<u32> {
+    if reg == 0 { Some(0) } else { regs[usize::from(reg)] }
+}
+
+/// Write a register; `x0` discards the write.
+fn set_reg_of(regs: &mut [Option<u32>; 32], reg: u8, value: Option<u32>) {
+    if reg != 0 {
+        regs[usize::from(reg)] = value;
+    }
+}
+
+/// Target role-stream position of a symbolic branch, or the next op when
+/// the target is somehow absent (verify refuses that before launch).
+fn target_of(targets: &HashMap<OpId, usize>, pc: usize, target: OpId) -> usize {
+    targets.get(&target).copied().unwrap_or(pc + 1)
+}
+
+/// RISC-V byte-displacement branch/jump target: PC-relative bytes measured
+/// from the branch instruction itself.
+fn pc_offset_of(pc: usize, imm: i32) -> usize {
+    (pc as isize + (imm as isize) / 4) as usize
+}
+
+/// The value of `d = a op b` in RISC-V, or `None` when either operand is
+/// unknown.
+fn iarith_of(regs: &[Option<u32>; 32], op: crate::kernel::IOp, a: u8, b: u8) -> Option<u32> {
+    use crate::kernel::IOp;
+    let a = reg_of(regs, a)?;
+    let b = reg_of(regs, b)?;
+    Some(match op {
+        IOp::Add => a.wrapping_add(b),
+        IOp::Sub => a.wrapping_sub(b),
+        IOp::Mul => a.wrapping_mul(b),
+        IOp::Mulh => ((a as i64 * b as i64) >> 32) as u32,
+        IOp::Mulhsu => (((a as i32 as i64) * b as i64) >> 32) as u32,
+        IOp::Mulhu => ((a as u64 * b as u64) >> 32) as u32,
+        IOp::Divu => a.checked_div(b).unwrap_or(u32::MAX),
+        IOp::Remu => {
+            if b == 0 {
+                a
+            } else {
+                a % b
+            }
+        }
+        IOp::Div => {
+            if b == 0 {
+                u32::MAX
+            } else {
+                (a as i32).wrapping_div(b as i32) as u32
+            }
+        }
+        IOp::Rem => {
+            if b == 0 {
+                a
+            } else {
+                (a as i32).wrapping_rem(b as i32) as u32
+            }
+        }
+        IOp::And => a & b,
+        IOp::Or => a | b,
+        IOp::Xor => a ^ b,
+        IOp::Sll => a << (b & 31),
+        IOp::Srl => a >> (b & 31),
+        IOp::Max => (a as i32).max(b as i32) as u32,
+        IOp::Min => (a as i32).min(b as i32) as u32,
+        IOp::Slt => u32::from((a as i32) < (b as i32)),
+        IOp::Eq => u32::from(a == b),
+        IOp::Ne => u32::from(a != b),
+    })
+}
+
 impl Role {
+    /// The op the role is about to run, if any.
+    fn current(&self) -> Option<Op> {
+        self.ops.get(self.pc).cloned()
+    }
+
     fn new(m: &Kernel, core: Core, reg_trips: u32) -> Self {
         let tagged: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
         let budget = stream_budget(&tagged);
@@ -150,88 +249,9 @@ impl Role {
         }
     }
 
-    /// The op the role is about to run, if any.
-    fn current(&self) -> Option<Op> {
-        self.ops.get(self.pc).cloned()
-    }
-
-    /// A register's value; `x0` is always zero.
-    fn reg(&self, reg: u8) -> Option<u32> {
-        if reg == 0 { Some(0) } else { self.regs[usize::from(reg)] }
-    }
-
-    /// Write a register; `x0` discards the write.
-    fn set_reg(&mut self, reg: u8, value: Option<u32>) {
-        if reg != 0 {
-            self.regs[usize::from(reg)] = value;
-        }
-    }
-
-    /// Target role-stream position of a symbolic branch, or the next op when
-    /// the target is somehow absent (verify refuses that before launch).
-    fn target(&self, target: OpId) -> usize {
-        self.targets.get(&target).copied().unwrap_or(self.pc + 1)
-    }
-
-    /// RISC-V byte-displacement branch/jump target: PC-relative bytes measured
-    /// from the branch instruction itself.
-    fn pc_offset(&self, imm: i32) -> usize {
-        (self.pc as isize + (imm as isize) / 4) as usize
-    }
-
-    /// The value of `d = a op b` in RISC-V, or `None` when either operand is
-    /// unknown. `Div`/`Rem`/`Max`/`Min`/`Slt` are signed, the shifts mask to
-    /// 31 bits, and division by zero follows the ISA (`-1`, remainder `a`)
-    /// rather than panicking.
-    fn iarith(&self, op: crate::kernel::IOp, a: u8, b: u8) -> Option<u32> {
-        use crate::kernel::IOp;
-        let a = self.reg(a)?;
-        let b = self.reg(b)?;
-        Some(match op {
-            IOp::Add => a.wrapping_add(b),
-            IOp::Sub => a.wrapping_sub(b),
-            IOp::Mul => a.wrapping_mul(b),
-            IOp::Mulh => ((a as i64 * b as i64) >> 32) as u32,
-            IOp::Mulhsu => (((a as i32 as i64) * b as i64) >> 32) as u32,
-            IOp::Mulhu => ((a as u64 * b as u64) >> 32) as u32,
-            IOp::Divu => a.checked_div(b).unwrap_or(u32::MAX),
-            IOp::Remu => {
-                if b == 0 {
-                    a
-                } else {
-                    a % b
-                }
-            }
-            IOp::Div => {
-                if b == 0 {
-                    u32::MAX
-                } else {
-                    (a as i32).wrapping_div(b as i32) as u32
-                }
-            }
-            IOp::Rem => {
-                if b == 0 {
-                    a
-                } else {
-                    (a as i32).wrapping_rem(b as i32) as u32
-                }
-            }
-            IOp::And => a & b,
-            IOp::Or => a | b,
-            IOp::Xor => a ^ b,
-            IOp::Sll => a << (b & 31),
-            IOp::Srl => a >> (b & 31),
-            IOp::Max => (a as i32).max(b as i32) as u32,
-            IOp::Min => (a as i32).min(b as i32) as u32,
-            IOp::Slt => u32::from((a as i32) < (b as i32)),
-            IOp::Eq => u32::from(a == b),
-            IOp::Ne => u32::from(a != b),
-        })
-    }
-
     /// One op. `false` means it is not runnable right now.
     fn step(&mut self, pace: &mut Pace) -> bool {
-        let Some(op) = self.current() else {
+        let Some(op) = self.ops.get(self.pc) else {
             self.done = true;
             return false;
         };
@@ -243,32 +263,32 @@ impl Role {
         let mut ntouched = 0usize;
         let modeled =
             matches!(op, Op::Li { .. } | Op::Addi { .. } | Op::LoadArg { .. } | Op::IArith { .. } | Op::Lui { .. } | Op::Jal { .. } | Op::VirtJal { .. });
-        if let Some(reg) = super::strength_reduce::reg_write(&op) {
+        if let Some(reg) = super::strength_reduce::reg_write(op) {
             if !modeled {
                 touched[ntouched] = reg;
                 ntouched += 1;
             }
         }
-        super::strength_reduce::each_hidden_write(&op, |r| {
+        super::strength_reduce::each_hidden_write(op, |r| {
             touched[ntouched] = r;
             ntouched += 1;
         });
         debug_assert!(ntouched <= touched.len(), "deadlock: more hidden register writes than expected");
         for &reg in &touched[..ntouched] {
-            self.set_reg(reg, None);
+            set_reg_of(&mut self.regs, reg, None);
         }
-        match op {
+        match *op {
             // A concrete branch runs on the values the model computed. A
             // guard it could not compute keeps the old law -- run the taken
             // path on the first reach so its pushes are visible, skip it
             // afterwards.
             Op::VirtBne { a, b, target } => {
-                let take = match (self.reg(a), self.reg(b)) {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
                     (Some(a), Some(b)) => a != b,
                     _ => self.taken.insert(self.pc),
                 };
                 if take {
-                    self.pc = self.target(target);
+                    self.pc = target_of(&self.targets, self.pc, target);
                 } else {
                     self.pc += 1;
                 }
@@ -276,7 +296,7 @@ impl Role {
             }
             Op::VirtBgeu { a, b, target } => {
                 let mut reset_trips = false;
-                let take = match (self.reg(a), self.reg(b)) {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
                     (Some(a), Some(b)) => a >= b,
                     _ => {
                         let n = self.unknown_loops.entry(self.pc).or_insert(0);
@@ -290,7 +310,7 @@ impl Role {
                     self.unknown_loops.remove(&self.pc);
                 }
                 if take {
-                    self.pc = self.target(target);
+                    self.pc = target_of(&self.targets, self.pc, target);
                 } else {
                     self.pc += 1;
                 }
@@ -298,52 +318,52 @@ impl Role {
             }
             Op::VirtJal { d, target } => {
                 if d != 0 {
-                    self.set_reg(d, Some((self.pc as u32 + 1).wrapping_mul(4)));
+                    set_reg_of(&mut self.regs, d, Some((self.pc as u32 + 1).wrapping_mul(4)));
                 }
-                self.pc = self.target(target);
+                self.pc = target_of(&self.targets, self.pc, target);
                 true
             }
             Op::Bne { a, b, imm } => {
-                let take = match (self.reg(a), self.reg(b)) {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
                     (Some(a), Some(b)) => a != b,
                     _ => self.taken.insert(self.pc),
                 };
-                self.pc = if take { self.pc_offset(imm) } else { self.pc + 1 };
+                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
                 true
             }
             Op::Beq { a, b, imm } => {
-                let take = match (self.reg(a), self.reg(b)) {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
                     (Some(a), Some(b)) => a == b,
                     _ => self.taken.insert(self.pc),
                 };
-                self.pc = if take { self.pc_offset(imm) } else { self.pc + 1 };
+                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
                 true
             }
             Op::Bltu { a, b, imm } => {
-                let take = match (self.reg(a), self.reg(b)) {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
                     (Some(a), Some(b)) => a < b,
                     _ => self.taken.insert(self.pc),
                 };
-                self.pc = if take { self.pc_offset(imm) } else { self.pc + 1 };
+                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
                 true
             }
             Op::Bgeu { a, b, imm } => {
-                let take = match (self.reg(a), self.reg(b)) {
+                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
                     (Some(a), Some(b)) => a >= b,
                     _ => self.taken.insert(self.pc),
                 };
-                self.pc = if take { self.pc_offset(imm) } else { self.pc + 1 };
+                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
                 true
             }
             Op::Jal { d, imm } => {
                 if d != 0 {
-                    self.set_reg(d, Some((self.pc as u32 + 1).wrapping_mul(4)));
+                    set_reg_of(&mut self.regs, d, Some((self.pc as u32 + 1).wrapping_mul(4)));
                 }
-                self.pc = self.pc_offset(imm);
+                self.pc = pc_offset_of(self.pc, imm);
                 true
             }
             Op::Lui { d, imm20 } => {
-                self.set_reg(d, Some(imm20 << 12));
+                set_reg_of(&mut self.regs, d, Some(imm20 << 12));
                 self.pc += 1;
                 true
             }
@@ -462,26 +482,26 @@ impl Role {
             // loop bound or a branch guard (`Li`, a launch argument, and
             // `IArith` over them). Without these a guard has no value.
             Op::Li { reg, value } => {
-                self.set_reg(reg, Some(value));
+                set_reg_of(&mut self.regs, reg, Some(value));
                 self.pc += 1;
                 true
             }
             // The peephole pass writes a 12-bit literal as `addi x, x0, imm`;
             // the guard/loop-bound model reads it like the literal it came from.
             Op::Addi { d, s, imm } => {
-                let value = self.reg(s).map(|v| v.wrapping_add(imm as u32));
-                self.set_reg(d, value);
+                let value = reg_of(&self.regs, s).map(|v| v.wrapping_add(imm as u32));
+                set_reg_of(&mut self.regs, d, value);
                 self.pc += 1;
                 true
             }
             Op::LoadArg { reg, .. } => {
-                self.set_reg(reg, Some(self.arg_value));
+                set_reg_of(&mut self.regs, reg, Some(self.arg_value));
                 self.pc += 1;
                 true
             }
             Op::IArith { op, d, a, b } => {
-                let value = self.iarith(op, a, b);
-                self.set_reg(d, value);
+                let value = iarith_of(&self.regs, op, a, b);
+                set_reg_of(&mut self.regs, d, value);
                 self.pc += 1;
                 true
             }

@@ -170,11 +170,11 @@ struct L1Selection {
 /// because the register's value is not known here; a runtime loop's *nesting*
 /// is tracked separately (`runtime_depth` in [`reg_sync`]), so two positions are
 /// only compared when they sit inside the same runtime-bound loops.
-fn exec_profile(ops: &[(Core, Op)], ids: &[OpId]) -> Result<BTreeMap<Core, Vec<u128>>, ttStatus> {
+fn exec_profile(ops: &[(Core, &Op)], ids: &[OpId]) -> Result<BTreeMap<Core, Vec<u128>>, ttStatus> {
     let mut profile: BTreeMap<Core, Vec<u128>> = BTreeMap::new();
     for role in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
         let stream: Vec<(usize, OpId, &Op)> =
-            ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
+            ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, *op)).collect();
         let mut index_of: HashMap<OpId, usize> = HashMap::new();
         for (i, (_, id, _)) in stream.iter().enumerate() {
             index_of.insert(*id, i);
@@ -369,7 +369,7 @@ struct DstModel {
     stalls: Vec<(usize, Op)>,
 }
 
-fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Result<DstModel, ttStatus> {
+fn collect_dsts(kernel: &Kernel, ops: &[(Core, &Op)], recorded: &[bool]) -> Result<DstModel, ttStatus> {
     // The unpacker's `DstId` target, the packer's, and per unit whether the
     // unpacker is configured for `Src`: an `UNPACR` writes `DstId` only when its
     // unit is on the `DstId` path. The two targets are separate state: an unpack
@@ -436,7 +436,7 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, Op)], recorded: &[bool]) -> Resul
         // `sum`/matmul that follows a loop read the loop's last tile;
         // o-9..16).
         let mut touched: Vec<(DstId, bool, usize, Option<MathUnit>)> = Vec::new();
-        match *op {
+        match **op {
             Op::Setdst { reg } => unpack_target = Some(reg),
             Op::UnpackConfig { unit, to_src: src, .. } => to_src[unit as usize] = src,
             Op::Unpacr { unit, .. } | Op::UnpacrWord { unit, .. } | Op::UnpacrFace { unit, .. } => {
@@ -597,7 +597,7 @@ struct LoopNest {
 }
 
 impl LoopNest {
-    fn new(ops: &[(Core, Op)], ids: &[OpId]) -> Result<Self, ttStatus> {
+    fn new(ops: &[(Core, &Op)], ids: &[OpId]) -> Result<Self, ttStatus> {
         let mut conditional_ends: Vec<(usize, usize, Core)> = Vec::new();
         let mut levels: Vec<(usize, usize)> = Vec::new();
         // Every compute role's own loop-head anchor per loop ordinal: the
@@ -608,7 +608,7 @@ impl LoopNest {
         let mut runtime_level: Vec<bool> = Vec::new();
         for role in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
             let stream: Vec<(usize, OpId, &Op)> =
-                ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
+                ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, *op)).collect();
             let mut index_of: HashMap<OpId, usize> = HashMap::new();
             for (i, (_, id, _)) in stream.iter().enumerate() {
                 index_of.insert(*id, i);
@@ -1045,7 +1045,9 @@ impl Kernel {
     pub fn reg_sync(&mut self) -> Result<(), ttStatus> {
         // Analyze the order as a vector, then insert the semaphores in place.
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
-        let ops: Vec<(Core, Op)> = self.snapshot();
+        // The analysis reads the live ops by reference; no mutation happens
+        // until the first insertion below, so no clone of the program is made.
+        let ops: Vec<(Core, &Op)> = self.positional().collect();
         // A synthetic fused-body repeat loop is the explicit counted loop
         // bracketed by `Setrwc` with `Incrwc(0,0,2)` at its close; its body is
         // one unit, so a semaphore whose end is an op inside it must sit
@@ -1055,7 +1057,7 @@ impl Kernel {
         let mut repeats: Vec<(usize, usize)> = Vec::new();
         for role in [Core::Unpack, Core::Math, Core::Pack] {
             let stream: Vec<(usize, OpId, &Op)> =
-                ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, op)).collect();
+                ops.iter().zip(ids.iter()).enumerate().filter(|(_, ((r, _), _))| *r == role).map(|(at, ((_, op), id))| (at, *id, *op)).collect();
             let mut index_of: HashMap<OpId, usize> = HashMap::new();
             for (i, (_, id, _)) in stream.iter().enumerate() {
                 index_of.insert(*id, i);
