@@ -1,5 +1,6 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
+#![allow(clippy::possible_missing_else, clippy::collapsible_if)]
 
 //! FPU/Src-page staging: operand pages, broadcasts, and unpack/pack row bodies.
 
@@ -11,6 +12,7 @@ use super::scalar::*;
 /// calling op reports when the value has neither.
 use super::*;
 
+#[rustfmt::skip]
 pub(super) fn fpu_page(
     m: &mut Kernel,
     k: &Kernel,
@@ -34,9 +36,7 @@ pub(super) fn fpu_page(
         })?);
         let (buffer, page, access) = match *k.at(id) {
             Op::Load { buffer, offset, shape, .. } => (buffer, offset, shape),
-            _ => {
-                return Err(crate::status::internal_bug("lower: a page offset was asked of a value that is not a load"));
-            }
+            _ => { return Err(crate::status::internal_bug("lower: a page offset was asked of a value that is not a load")); }
         };
         let (offset, extra) = page_offset(m, k, plan, param, loops, Core::Unpack, buffer, page, access, scratch)?;
         return Ok((cb, false, offset, extra));
@@ -62,6 +62,7 @@ pub(super) fn fpu_page(
 // between tiles is gone: every tile rewrites its destination absolutely,
 // tt-metal's `program_packer_destination` per tile. The walk raced the
 // packer's destination latch on silicon.)
+#[rustfmt::skip]
 pub(super) fn page_offset(
     m: &mut Kernel,
     k: &Kernel,
@@ -76,10 +77,7 @@ pub(super) fn page_offset(
 ) -> Result<(u32, Option<u8>), ttStatus> {
     let (dtype, page) = match *k.at(buffer) {
         Op::CbId { dtype, page, .. } => (dtype, page),
-        _ => {
-            eprintln!("libskamandros: {}: page offset of buffer {buffer}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
-            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
-        }
+        _ => { eprintln!("libskamandros: {}: page offset of buffer {buffer}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
     };
     let (page_unit, page_elems, page_bytes) = crate::dtype::unit_of(page, dtype)?;
     // A **row** unit's index is a row of the buffer, and a tile page holds
@@ -254,6 +252,7 @@ pub(super) fn page_offset(
 /// Both operands are unpacked from L1 pages: a `load`'s page, or the compiler's
 /// staged page for a computed value (or for an `acc`, which an FPU op never
 /// reads from `DstId`).
+#[rustfmt::skip]
 pub(super) fn fpu_broadcast(
     m: &mut Kernel,
     k: &Kernel,
@@ -309,24 +308,8 @@ pub(super) fn fpu_broadcast(
     // operand `cast ... to tf32` is a Tf32 register, not F32), so both count.
     let wide = |dt: crate::dtype::DType| matches!(dt, crate::dtype::DType::F32 | crate::dtype::DType::Tf32);
     let phases: u32 = match target {
-        Target::Blackhole => {
-            if !matches!(op, BOp::Mul) {
-                1
-            } else {
-                4
-            }
-        }
-        Target::Quasar => {
-            if !matches!(op, BOp::Mul) {
-                1
-            } else if wide(dt_a) && wide(dt_b) {
-                4
-            } else if wide(dt_a) || wide(dt_b) {
-                2
-            } else {
-                1
-            }
-        }
+        Target::Blackhole => { if !matches!(op, BOp::Mul) { 1 } else { 4 } }
+        Target::Quasar => { if !matches!(op, BOp::Mul) { 1 } else if wide(dt_a) && wide(dt_b) { 4 } else if wide(dt_a) || wide(dt_b) { 2 } else { 1 } }
     };
     // `math_fidelity_schedule`'s `phase_increment` (`cmath_common.h:72-74`): the
     // fidelity counter steps by 1 when SrcA is wide, by 2 when a narrow SrcA
@@ -372,9 +355,7 @@ pub(super) fn fpu_broadcast(
                         match bcast {
                             Bcast::Col => 8u16,
                             Bcast::Row | Bcast::Scalar => 0,
-                            Bcast::None => {
-                                return Err(crate::status::internal_bug("lower: the FPU broadcast has no broadcast mode"));
-                            }
+                            Bcast::None => { return Err(crate::status::internal_bug("lower: the FPU broadcast has no broadcast mode")); }
                         },
                     ),
                     (thread::ADDR_MOD_AB_SEC0_SrcBClear, 0),
@@ -595,9 +576,7 @@ pub(super) fn fpu_broadcast(
                                     BOp::Add => ElwOp::Add,
                                     BOp::Sub => ElwOp::Sub,
                                     BOp::Mul => ElwOp::Mul,
-                                    other => {
-                                        return Err(crate::status::internal_bug(format_args!("lower: an SFPU broadcast of {other:?}")));
-                                    }
+                                    other => { return Err(crate::status::internal_bug(format_args!("lower: an SFPU broadcast of {other:?}"))); }
                                 },
                                 bcast,
                                 addr_mod,
@@ -624,9 +603,7 @@ pub(super) fn fpu_broadcast(
                         match bcast {
                             Bcast::Col => 8u16,
                             Bcast::Row | Bcast::Scalar => 0,
-                            Bcast::None => {
-                                return Err(crate::status::internal_bug("lower: the FPU broadcast has no broadcast mode"));
-                            }
+                            Bcast::None => { return Err(crate::status::internal_bug("lower: the FPU broadcast has no broadcast mode")); }
                         },
                     ),
                     (thread::ADDR_MOD_AB_SEC0_SrcBClear, 0),
@@ -720,9 +697,7 @@ pub(super) fn fpu_broadcast(
                     Bcast::Row => face & 1,
                     Bcast::Col => face & !1,
                     Bcast::Scalar => 0,
-                    Bcast::None => {
-                        return Err(crate::status::internal_bug("lower: the FPU broadcast has no broadcast mode"));
-                    }
+                    Bcast::None => { return Err(crate::status::internal_bug("lower: the FPU broadcast has no broadcast mode")); }
                 };
                 m.push(Core::Unpack, Op::setadczw(false, true, Some(b_face), None, None, None));
                 m.push(Core::Unpack, Op::unpack_config(1, true, dt_b, false, false, 0));
@@ -766,9 +741,7 @@ pub(super) fn fpu_broadcast(
                                     BOp::Add => ElwOp::Add,
                                     BOp::Sub => ElwOp::Sub,
                                     BOp::Mul => ElwOp::Mul,
-                                    other => {
-                                        return Err(crate::status::internal_bug(format_args!("lower: an SFPU broadcast of {other:?}")));
-                                    }
+                                    other => { return Err(crate::status::internal_bug(format_args!("lower: an SFPU broadcast of {other:?}"))); }
                                 },
                                 bcast,
                                 addr_mod,
@@ -835,6 +808,7 @@ pub(super) const SFP_TILE_ROWS: [u32; 32] = [
 ];
 const SFP_ROW_ROWS: [u32; 2] = [0, 2];
 
+#[rustfmt::skip]
 pub(super) fn sfp_rows(shape: RegShape, at: OpId) -> Result<&'static [u32], ttStatus> {
     Ok(match shape {
         RegShape::Tile => &SFP_TILE_ROWS,
@@ -843,45 +817,20 @@ pub(super) fn sfp_rows(shape: RegShape, at: OpId) -> Result<&'static [u32], ttSt
         // columns at `row` and the odd columns at `row + 2`. A tile walks
         // all sixteen row pairs this way; a row walks its one pair.
         RegShape::Row => &SFP_ROW_ROWS,
-        RegShape::Column => {
-            let _ = at;
-            eprintln!(
-                "libskamandros: {}: lane body at {at} over {shape:?}: a column has no row walk (its 32 elements are one lane column)",
-                ttStatus::TT_TODO_ACCESS_SHAPE
-            );
-            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-        }
-        RegShape::Scalar => {
-            let _ = at;
-            eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a scalar has no DstId row", ttStatus::TT_ERROR_SCALAR_NO_ROWS);
-            return Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS);
-        }
-        RegShape::RowRun { .. } | RegShape::Block { .. } => {
-            let _ = at;
-            eprintln!(
-                "libskamandros: {}: lane body at {at} over {shape:?}: a block is one tile body per caller, a run one row pair per row",
-                ttStatus::TT_TODO_ACCESS_SHAPE
-            );
-            return Err(ttStatus::TT_TODO_ACCESS_SHAPE);
-        }
+        RegShape::Column => { let _ = at; eprintln!( "libskamandros: {}: lane body at {at} over {shape:?}: a column has no row walk (its 32 elements are one lane column)", ttStatus::TT_TODO_ACCESS_SHAPE ); return Err(ttStatus::TT_TODO_ACCESS_SHAPE); }
+        RegShape::Scalar => { let _ = at; eprintln!("libskamandros: {}: lane body at {at} over {shape:?}: a scalar has no DstId row", ttStatus::TT_ERROR_SCALAR_NO_ROWS); return Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS); }
+        RegShape::RowRun { .. } | RegShape::Block { .. } => { let _ = at; eprintln!( "libskamandros: {}: lane body at {at} over {shape:?}: a block is one tile body per caller, a run one row pair per row", ttStatus::TT_TODO_ACCESS_SHAPE ); return Err(ttStatus::TT_TODO_ACCESS_SHAPE); }
     })
 }
 
+#[rustfmt::skip]
 pub(super) fn rows_of(shape: RegShape, at: OpId) -> Result<u32, ttStatus> {
     match shape {
-        RegShape::Scalar => {
-            let _ = at;
-            eprintln!("libskamandros: {}: rows at {at} over {shape:?}: a scalar occupies no DstId row", ttStatus::TT_ERROR_SCALAR_NO_ROWS);
-            Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS)
-        }
+        RegShape::Scalar => { let _ = at; eprintln!("libskamandros: {}: rows at {at} over {shape:?}: a scalar occupies no DstId row", ttStatus::TT_ERROR_SCALAR_NO_ROWS); Err(ttStatus::TT_ERROR_SCALAR_NO_ROWS) }
         RegShape::Row | RegShape::Column => Ok(2),
         RegShape::Tile => Ok(DST_ROWS),
         // A run would walk `m` row pairs, but no datapath reads one yet.
-        RegShape::RowRun { .. } => {
-            let _ = at;
-            eprintln!("libskamandros: {}: rows at {at} over {shape:?}: a run has no DstId row walk", ttStatus::TT_TODO_ACCESS_SHAPE);
-            Err(ttStatus::TT_TODO_ACCESS_SHAPE)
-        }
+        RegShape::RowRun { .. } => { let _ = at; eprintln!("libskamandros: {}: rows at {at} over {shape:?}: a run has no DstId row walk", ttStatus::TT_TODO_ACCESS_SHAPE); Err(ttStatus::TT_TODO_ACCESS_SHAPE) }
         // A block's pages are tiles: one page per call.
         RegShape::Block { .. } => Ok(DST_ROWS),
     }
@@ -949,20 +898,15 @@ pub(super) fn cb_id(cb: CbId) -> CbId {
 /// of one element there: the page the `load` names, on a one-page cb. A deeper
 /// cb's pointer moves at run time, so its page is refused rather than read
 /// from one that only happens to be there.
+#[rustfmt::skip]
 pub(super) fn index_page(k: &Kernel, plan: &Plan, cbs: &crate::slab::Slab<CbId, crate::kernel::Cb>, value: OpId) -> Result<(u32, u32), ttStatus> {
     let (buffer, offset) = match *k.at(value) {
         Op::Load { buffer, offset, .. } => (buffer, offset),
-        _ => {
-            eprintln!("libskamandros: {}: lane base page of {value}: {:?} is not a load", ttStatus::TT_TODO_MULTI_LANE, k.at(value));
-            return Err(ttStatus::TT_TODO_MULTI_LANE);
-        }
+        _ => { eprintln!("libskamandros: {}: lane base page of {value}: {:?} is not a load", ttStatus::TT_TODO_MULTI_LANE, k.at(value)); return Err(ttStatus::TT_TODO_MULTI_LANE); }
     };
     let (dtype, len) = match *k.at(buffer) {
         Op::CbId { dtype, len, .. } => (dtype, len),
-        _ => {
-            eprintln!("libskamandros: {}: lane base page {value} loads from {buffer}, which is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
-            return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
-        }
+        _ => { eprintln!("libskamandros: {}: lane base page {value} loads from {buffer}, which is {:?}, not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
     };
     if len != 1 {
         let _ = (value, len);
@@ -2067,6 +2011,7 @@ pub(super) fn matmul_block_mop(
 /// math `MOP` (`matmul_tile_mop`) on Blackhole, or the same template expanded
 /// instruction by instruction on Quasar (`matmul_tile_quasar`), which has no
 /// MOP template programming on this path.
+#[rustfmt::skip]
 pub(super) fn matmul_tile(
     m: &mut Kernel,
     cb_a: CbId,
@@ -2085,12 +2030,8 @@ pub(super) fn matmul_tile(
     first: bool,
 ) -> Result<(), ttStatus> {
     match m.target {
-        Target::Blackhole => {
-            matmul_tile_mop(m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a, dt_b, b_transpose, finish, first)
-        }
-        Target::Quasar => {
-            matmul_tile_quasar(m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a, dt_b, b_transpose, finish, first)
-        }
+        Target::Blackhole => { matmul_tile_mop(m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a, dt_b, b_transpose, finish, first) }
+        Target::Quasar => { matmul_tile_quasar(m, cb_a, stage_a, page_a, extra_a, cb_b, stage_b, page_b, extra_b, acc_reg, dt_a, dt_b, b_transpose, finish, first) }
     }
 }
 
@@ -2109,6 +2050,7 @@ pub(super) fn matmul_finish(m: &mut Kernel, cb_a: CbId, stage_a: bool, cb_b: CbI
     m.push(Core::Math, Op::setrwc(0, 0, 0, false, false, false));
 }
 
+#[rustfmt::skip]
 pub(super) fn lower_one(
     k: &Kernel,
     m: &mut Kernel,
@@ -2138,12 +2080,7 @@ pub(super) fn lower_one(
     let m = &mut *m;
     let value = at;
     let reduce_dim = match *op {
-        Op::Sum { acc, .. } | Op::Max { acc, .. } => {
-            let Some(dim) = crate::dtype::ReduceDim::of(k.shape(acc)) else {
-                return Err(crate::status::internal_bug("lower: a reduce accumulator has no fold"));
-            };
-            Some(dim)
-        }
+        Op::Sum { acc, .. } | Op::Max { acc, .. } => { let Some(dim) = crate::dtype::ReduceDim::of(k.shape(acc)) else { return Err(crate::status::internal_bug("lower: a reduce accumulator has no fold")); }; Some(dim) }
         _ => None,
     };
     'arm: {
@@ -2191,18 +2128,13 @@ pub(super) fn lower_one(
                     // programs it to a face, which is why `UnpackConfig` here
                     // carries it to the `DstId` bank).
                     match m.target {
-                        Target::Quasar => {
                             // Quasar's 32-bit arm (`hw/inc/api/compute/transpose.h:76-87`):
                             // the unpacker writes the four faces straight into `DstId`
                             // (`transpose_of_faces=false`, `within_face_16x16_transpose=false`;
                             // `UNPACR_DEST` has no transpose), and the math thread's
                             // `_llk_math_transpose_dest_init_<true, true>` transposes the whole
                             // tile, faces included.
-                            m.push(Core::Unpack, Op::Setdst { reg: out });
-                            m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, false, 0));
-                            push_unpack_base(m, cb, 0, page, page_extra)?;
-                            m.push(Core::Unpack, Op::unpacr(0, TILE_ELEMENTS, false, 0));
-                        }
+                        Target::Quasar => { m.push(Core::Unpack, Op::Setdst { reg: out }); m.push(Core::Unpack, Op::unpack_config(0, false, dtype, false, false, 0)); push_unpack_base(m, cb, 0, page, page_extra)?; m.push(Core::Unpack, Op::unpacr(0, TILE_ELEMENTS, false, 0)); }
                         Target::Blackhole => {
                             let face_bytes = dtype.bytes() * 256;
                             m.push(Core::Unpack, Op::Setdst { reg: out });
@@ -2303,9 +2235,7 @@ pub(super) fn lower_one(
                 let (acc, a, b, b_transpose) = match *op {
                     Op::Matmul { acc, a, b, b_transpose } => (acc, a, b, b_transpose),
                     Op::Sum { acc, x, s } => (acc, x, s, false),
-                    _ => {
-                        return Err(crate::status::internal_bug("lower: the matmul/sum-row arm matched another op"));
-                    }
+                    _ => { return Err(crate::status::internal_bug("lower: the matmul/sum-row arm matched another op")); }
                 };
                 if !k.is_acc(acc) {
                     let _ = at;
@@ -2420,8 +2350,6 @@ pub(super) fn lower_one(
                 // `matmul_tile_mop`), so the Blackhole configurators — pure
                 // `Replay` recording against BH template words — never run.
                 match m.target {
-                    Target::Blackhole => {
-                        if !programmed {
                             // The two templates are programmed once, at the head of
                             // the program, and never inside a loop again: `MopCfg` is
                             // write-only state the expander samples during an
@@ -2430,15 +2358,7 @@ pub(super) fn lower_one(
                             // (`MOPExpander.md`, "Configuration"). tt-metal's own init
                             // is per block, before the k loop
                             // (`llk_unpack_AB_matmul.h:285`, `llk_math_matmul.h:866`).
-                            let lofi = dt_a.is_packed() && dt_b.is_packed();
-                            let phases = matmul_fidelity_phases(dt_a, dt_b);
-                            let mut cfg = Kernel { target: m.target, ..Default::default() };
-                            matmul_configure_mop(&mut cfg, b_transpose, lofi, phases)?;
-                            let tile_units = cb_page_bytes(m, cb_b)? / 16;
-                            matmul_configure_unpack_mop(&mut cfg, tile_units)?;
-                            matmul_prelude.extend(cfg.snapshot());
-                        }
-                    }
+                    Target::Blackhole => { if !programmed { let lofi = dt_a.is_packed() && dt_b.is_packed(); let phases = matmul_fidelity_phases(dt_a, dt_b); let mut cfg = Kernel { target: m.target, ..Default::default() }; matmul_configure_mop(&mut cfg, b_transpose, lofi, phases)?; let tile_units = cb_page_bytes(m, cb_b)? / 16; matmul_configure_unpack_mop(&mut cfg, tile_units)?; matmul_prelude.extend(cfg.snapshot()); } }
                     Target::Quasar => {}
                 }
                 let page_bytes_a = cb_page_bytes(m, cb_a)?;
@@ -2563,9 +2483,7 @@ pub(super) fn lower_one(
                 let (acc, x, scaler, max) = match *op {
                     Op::Sum { acc, x, s } => (acc, x, Some(s), false),
                     Op::Max { acc, x, s } => (acc, x, Some(s), true),
-                    _ => {
-                        return Err(crate::status::internal_bug("lower: the reduce arm matched another op"));
-                    }
+                    _ => { return Err(crate::status::internal_bug("lower: the reduce arm matched another op")); }
                 };
                 let Some(dim) = reduce_dim else {
                     return Err(crate::status::internal_bug("lower: a reduce has no fold"));
@@ -2591,24 +2509,11 @@ pub(super) fn lower_one(
                 let mut scratch = Pool::new(&SCRATCH);
                 let (cb_x, stage_x, page_x, extra_x) = fpu_page(m, k, plan, param, loops, x, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?;
                 let (cb_b, stage_b, page_b, extra_b, dt_b) = match scaler {
-                    Some(scaler) => {
-                        let dt_s = k.dtype(scaler);
-                        if dt_s != dt_x {
-                            let _ = (dt_s, dt_x);
-                            eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} scales by {scaler}:{dt_s:?}", ttStatus::TT_ERROR_REDUCE_DTYPE);
-                            return Err(ttStatus::TT_ERROR_REDUCE_DTYPE);
-                        }
-                        let (cb, staged, page, extra) = fpu_page(m, k, plan, param, loops, scaler, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?;
-                        (cb, staged, page, extra, dt_s)
-                    }
-                    None => {
+                    Some(scaler) => { let dt_s = k.dtype(scaler); if dt_s != dt_x { let _ = (dt_s, dt_x); eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} scales by {scaler}:{dt_s:?}", ttStatus::TT_ERROR_REDUCE_DTYPE); return Err(ttStatus::TT_ERROR_REDUCE_DTYPE); } let (cb, staged, page, extra) = fpu_page(m, k, plan, param, loops, scaler, at, ttStatus::TT_ERROR_REDUCE_OPERAND, &mut scratch)?; (cb, staged, page, extra, dt_s) }
                         // `max` names its page like `sum` does: the parser
                         // mints a 1.0 page and its `fill`, so there is no
                         // compiler-supplied one to fall back on.
-                        let _ = dt_x;
-                        eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} names no scaler, and the pool reads one in SrcB", ttStatus::TT_TODO_REDUCE);
-                        return Err(ttStatus::TT_TODO_REDUCE);
-                    }
+                    None => { let _ = dt_x; eprintln!("libskamandros: {}: reduce {acc} of {x}:{dt_x:?} names no scaler, and the pool reads one in SrcB", ttStatus::TT_TODO_REDUCE); return Err(ttStatus::TT_TODO_REDUCE); }
                 };
                 // A computed operand has no page: the compiler stages it, and
                 // the unpacker waits for that page before the first face.
@@ -2741,7 +2646,6 @@ pub(super) fn lower_one(
                         // survive the moves. The sequence never touches `SrcA`,
                         // so there is no format switch here either.
                         match target {
-                            Target::Quasar => {
                                 // tt-metal's `_llk_math_reduce_row_max_mop_config_`
                                 // (`llk_math_reduce.h:183-190`): the fold's row goes
                                 // into `SrcB` rows 32..47 transposed — Quasar has no
@@ -2753,11 +2657,7 @@ pub(super) fn lower_one(
                                 // in `DstId` itself, so only the transpose is needed.
                                 // qsr v1.18.0 models the transpose bit: the row-max
                                 // gate is bit-exact on the simulator.
-                                m.push(Core::Math, Op::movd2b(false, 32, 0, false, false, true, base, dst_off));
-                                for chunk in 0..2u32 {
-                                    m.push(Core::Math, Op::movb2d(false, 32 + 8 * chunk, 0, true, false, base, dst_off + 8 * chunk));
-                                }
-                            }
+                            Target::Quasar => { m.push(Core::Math, Op::movd2b(false, 32, 0, false, false, true, base, dst_off)); for chunk in 0..2u32 { m.push(Core::Math, Op::movb2d(false, 32 + 8 * chunk, 0, true, false, base, dst_off + 8 * chunk)); } }
                             Target::Blackhole => {
                                 if wide {
                                     m.push(Core::Math, Op::alu_acc_ctrl(true, true));
@@ -2901,25 +2801,13 @@ pub(super) fn lower_one(
                         // so its fold is one pool per face; a `sum` folds the
                         // `math_fidelity_schedule` phases above.
                         let phases: &[u32] = match target {
-                            Target::Blackhole => {
-                                if max {
-                                    &[0]
-                                } else {
-                                    &[3, 3, 3, 0]
-                                }
-                            }
-                            Target::Quasar => {
+                            Target::Blackhole => { if max { &[0] } else { &[3, 3, 3, 0] } }
                                 // `has_low_mantissa` (`cmath_common.h:53-54`): a
                                 // `Tf32`/`F32` `SrcA` carries low mantissa bits, so
                                 // a `sum` folds all four fidelity phases; a
                                 // `Float16_b`/bf16 `SrcA` carries none, so one phase
                                 // covers it. A `max` is LoFi whatever the operands.
-                                if max || !matches!(dt_x, crate::dtype::DType::F32 | crate::dtype::DType::Tf32) {
-                                    &[0]
-                                } else {
-                                    &[3, 3, 3, 0]
-                                }
-                            }
+                            Target::Quasar => { if max || !matches!(dt_x, crate::dtype::DType::F32 | crate::dtype::DType::Tf32) { &[0] } else { &[3, 3, 3, 0] } }
                         };
                         for &addr_mod in phases {
                             m.push(
@@ -2957,9 +2845,7 @@ pub(super) fn lower_one(
             }
             // Diagnostic dump op (parser `movb2d`): already a machine op,
             // emitted as-is into the math stream.
-            Op::Movb2d { .. } => {
-                m.push(Core::Math, op.clone());
-            }
+            Op::Movb2d { .. } => { m.push(Core::Math, op.clone()); }
             // The arms above cover every `Op`; the matmul/sum-row one is
             // guarded, so the compiler cannot see it does, and a new variant
             _ => {}
@@ -2970,6 +2856,7 @@ pub(super) fn lower_one(
 }
 
 /// One whole `SETC16` `ThreadConfig` word composed from `fields`.
+#[rustfmt::skip]
 pub(super) fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> Result<Op, ttStatus> {
     let Some(first) = fields.first() else {
         return Err(crate::status::internal_bug("lower: a thread config has no fields"));
@@ -2978,9 +2865,7 @@ pub(super) fn thread_word(fields: &[(tt_isa::cfg::ThreadConfigField, u16)]) -> R
     for &(field, value) in fields {
         entry = match entry.set(field, value) {
             Ok(entry) => entry,
-            Err(_) => {
-                return Err(crate::status::internal_bug(format_args!("lower: thread config value {value} does not fit {field:?}")));
-            }
+            Err(_) => { return Err(crate::status::internal_bug(format_args!("lower: thread config value {value} does not fit {field:?}"))); }
         };
     }
     Ok(Op::thread_word(entry.addr32(), entry.value()))
@@ -3117,21 +3002,12 @@ pub(super) fn unpack_config_cached(m: &mut Kernel, cache: &mut [Option<Op>; 2], 
 
 /// Point the unpacker at a cb page: the Blackhole instruction sequence, or
 /// Quasar's buffer-descriptor form.
+#[rustfmt::skip]
 pub(crate) fn push_unpack_base(m: &mut Kernel, cb: CbId, unit: u8, offset: u32, extra: Option<u8>) -> Result<(), ttStatus> {
     use tt_isa::cfg::blackhole::thcon;
     match m.target {
-        Target::Quasar => {
-            m.push(Core::Unpack, Op::quasar_unpack_base(cb, unit, offset, extra));
-            Ok(())
-        }
-        Target::Blackhole => {
-            let cfg = match unit {
-                0 => thcon::THCON_SEC0_REG3_Base_address.addr32(),
-                1 => thcon::THCON_SEC1_REG3_Base_address.addr32(),
-                _ => return Err(ttStatus::TT_ERROR_UNPACR),
-            };
-            emit_cb_base(m, Core::Unpack, cb, cfg, offset, extra, Some(unit), true)
-        }
+        Target::Quasar => { m.push(Core::Unpack, Op::quasar_unpack_base(cb, unit, offset, extra)); Ok(()) }
+        Target::Blackhole => { let cfg = match unit { 0 => thcon::THCON_SEC0_REG3_Base_address.addr32(), 1 => thcon::THCON_SEC1_REG3_Base_address.addr32(), _ => return Err(ttStatus::TT_ERROR_UNPACR), }; emit_cb_base(m, Core::Unpack, cb, cfg, offset, extra, Some(unit), true) }
     }
 }
 
@@ -3153,6 +3029,7 @@ pub(super) fn push_unpack_base_quiet(m: &mut Kernel, cb: CbId, unit: u8, offset:
 /// `llk_unpack_AB_matmul.h:379`): one drain, then `SrcB`'s base, then
 /// `SrcA`'s. The pair is written when *either* operand's page changes, so a
 /// tile never leaves one unit pointing at a stale context word.
+#[rustfmt::skip]
 pub(super) fn unpack_bases_together(
     m: &mut Kernel,
     cache: &mut [Option<(CbId, u32, Option<u8>)>; 2],
@@ -3163,20 +3040,9 @@ pub(super) fn unpack_bases_together(
         return Ok(());
     }
     match m.target {
-        Target::Quasar => {
             // Quasar names the page in a buffer descriptor; there is no base word
             // to pair.
-            if cache[1] != Some(a) {
-                push_unpack_base(m, a.0, 1, a.1, a.2)?;
-                cache[1] = Some(a);
-            }
-            if cache[0] != Some(b) {
-                push_unpack_base(m, b.0, 0, b.1, b.2)?;
-                cache[0] = Some(b);
-            }
-            Ok(())
-        }
-        Target::Blackhole => {
+        Target::Quasar => { if cache[1] != Some(a) { push_unpack_base(m, a.0, 1, a.1, a.2)?; cache[1] = Some(a); } if cache[0] != Some(b) { push_unpack_base(m, b.0, 0, b.1, b.2)?; cache[0] = Some(b); } Ok(()) }
             // No per-tile drain: the pair goes into the context the previous tile is
             // not unpacking from, which is tt-metal's `wait_for_next_context(2)` with
             // two contexts in flight (`llk_unpack_AB_matmul.h:389-427`).
@@ -3185,9 +3051,6 @@ pub(super) fn unpack_bases_together(
             // call site `llk_unpack_AB_matmul.h:379`); the silicon bf8 odd-page failure
             // survived every other element of the per-call sequence matching, so the
             // store order is aligned with the reference as the last stream delta.
-            push_unpack_base_quiet(m, b.0, 0, b.1, b.2)?;
-            push_unpack_base_quiet(m, a.0, 1, a.1, a.2)?;
-            use tt_isa::arch::blackhole::backend::block;
             // tt-metal's call order: both stores, then `semaphore_post`, then **one**
             // `TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG)` (B3, C10)
             // before the `UNPACR` (`_llk_unpack_AB_matmul_`,
@@ -3197,25 +3060,17 @@ pub(super) fn unpack_bases_together(
             // instruction (`ckernel.h:272-277`: `pc_buf_base[PC_BUF_SEMAPHORE_BASE +
             // index] = 0`, `PC_BUF_SEMAPHORE_BASE` = 8, `PC_BUF_BASE` = 0xffe80000);
             // the reference trisc0 stream carries no `SEMPOST` word for it.
-            m.push(Core::Unpack, Op::li(reg::T1, 0xffe8_0000 + 4 * (8 + u32::from(SEM_UNPACK_SYNC))));
-            m.push(Core::Unpack, Op::sw(reg::ZERO, reg::T1, 0));
-            m.push(Core::Unpack, Op::stallwait(block::UNPACKER, 1 << 10));
-            cache[1] = Some(a);
-            cache[0] = Some(b);
-            Ok(())
-        }
+        Target::Blackhole => { push_unpack_base_quiet(m, b.0, 0, b.1, b.2)?; push_unpack_base_quiet(m, a.0, 1, a.1, a.2)?; use tt_isa::arch::blackhole::backend::block; m.push(Core::Unpack, Op::li(reg::T1, 0xffe8_0000 + 4 * (8 + u32::from(SEM_UNPACK_SYNC)))); m.push(Core::Unpack, Op::sw(reg::ZERO, reg::T1, 0)); m.push(Core::Unpack, Op::stallwait(block::UNPACKER, 1 << 10)); cache[1] = Some(a); cache[0] = Some(b); Ok(()) }
     }
 }
 
 /// Point the packer at a cb page: the Blackhole instruction sequence, or
 /// Quasar's buffer-descriptor form.
+#[rustfmt::skip]
 pub(crate) fn push_pack_base(m: &mut Kernel, cb: CbId, offset: u32, extra: Option<u8>) -> Result<(), ttStatus> {
     use tt_isa::cfg::blackhole::thcon;
     match m.target {
-        Target::Quasar => {
-            m.push(Core::Pack, Op::QuasarPackBase { cb, offset, extra });
-            Ok(())
-        }
+        Target::Quasar => { m.push(Core::Pack, Op::QuasarPackBase { cb, offset, extra }); Ok(()) }
         Target::Blackhole => emit_cb_base(m, Core::Pack, cb, thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(), offset, extra, None, true),
     }
 }

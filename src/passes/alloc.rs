@@ -80,6 +80,7 @@ const VIRTUAL: u16 = 16;
 /// removes the circular-buffer operation it would have needed, and the semaphores are derived from
 /// the fused stream.
 impl Kernel {
+    #[rustfmt::skip]
     pub fn fuse_bodies(&mut self) -> Result<(), ttStatus> {
         let mut run = 0usize;
         let mut has_sweep = false;
@@ -105,11 +106,7 @@ impl Kernel {
             match *op {
                 Op::Sfpstore { reg, .. } => *stores.entry(reg).or_default() += 1,
                 Op::Sfpload { reg, .. } => *loads.entry(reg).or_default() += 1,
-                _ => {
-                    if let Some(reg) = named_dst(op) {
-                        other.insert(reg);
-                    }
-                }
+                _ => { if let Some(reg) = named_dst(op) { other.insert(reg); } }
             }
         }
         // Every loop depth a Math op sits at, from the concrete back edges of
@@ -308,15 +305,14 @@ fn row_at(row: &[Op]) -> Option<u32> {
 }
 
 /// Is `b` the row body `a` with its `DstId` rows `delta` further on?
+#[rustfmt::skip]
 fn rows_match(a: &[Op], b: &[Op], delta: u32) -> bool {
     if a.len() != b.len() {
         return false;
     }
     a.iter().zip(b).all(|(a, b)| match (a, b) {
         (Op::Sfpload { lreg: la, reg: ra, at: aa, dtype: da }, Op::Sfpload { lreg: lb, reg: rb, at: ab, dtype: db })
-        | (Op::Sfpstore { lreg: la, reg: ra, at: aa, dtype: da }, Op::Sfpstore { lreg: lb, reg: rb, at: ab, dtype: db }) => {
-            la == lb && ra == rb && da == db && *ab == *aa + delta
-        }
+        | (Op::Sfpstore { lreg: la, reg: ra, at: aa, dtype: da }, Op::Sfpstore { lreg: lb, reg: rb, at: ab, dtype: db }) => { la == lb && ra == rb && da == db && *ab == *aa + delta }
         _ => a == b,
     })
 }
@@ -371,6 +367,7 @@ fn fuse_section(
 
 /// Merge a group of sweeps into one row body in virtual lane space, then
 /// allocate it.
+#[rustfmt::skip]
 fn build_group(
     m: &mut Kernel,
     group: &[Sweep],
@@ -461,39 +458,15 @@ fn build_group(
         }
         for op in &sweep.rows[0] {
             match op.clone() {
-                Op::Sfpload { lreg, reg, dtype, .. } => {
-                    let lane = map[&lreg];
-                    match cross.get(&reg) {
-                        Some(&value) if !defined.contains(&reg) => {
-                            defined.insert(reg);
-                            body.push(Op::sfpload(lane, reg, 0, dtype));
-                            body.push(Op::SfpMov { a: lane, d: value });
-                        }
-                        Some(&value) => {
-                            body.push(Op::SfpMov { a: value, d: lane });
-                        }
-                        None => body.push(Op::sfpload(lane, reg, 0, dtype)),
-                    }
-                }
+                Op::Sfpload { lreg, reg, dtype, .. } => { let lane = map[&lreg]; match cross.get(&reg) { Some(&value) if !defined.contains(&reg) => { defined.insert(reg); body.push(Op::sfpload(lane, reg, 0, dtype)); body.push(Op::SfpMov { a: lane, d: value }); } Some(&value) => { body.push(Op::SfpMov { a: value, d: lane }); } None => body.push(Op::sfpload(lane, reg, 0, dtype)), } }
                 Op::Sfpstore { lreg, reg, dtype, .. } => {
                     let lane = map[&lreg];
                     match cross.get(&reg) {
-                        Some(&value) => {
-                            defined.insert(reg);
-                            if interior(reg) {
-                                body.push(Op::SfpMov { a: lane, d: value });
-                            } else {
-                                body.push(Op::sfpstore(lane, reg, 0, dtype));
-                                body.push(Op::SfpMov { a: lane, d: value });
-                            }
-                        }
+                        Some(&value) => { defined.insert(reg); if interior(reg) { body.push(Op::SfpMov { a: lane, d: value }); } else { body.push(Op::sfpstore(lane, reg, 0, dtype)); body.push(Op::SfpMov { a: lane, d: value }); } }
                         None => body.push(Op::sfpstore(lane, reg, 0, dtype)),
                     }
                 }
-                mut op => {
-                    rewrite_lregs(&mut op, &map);
-                    body.push(op);
-                }
+                mut op => { rewrite_lregs(&mut op, &map); body.push(op); }
             }
         }
     }
@@ -1039,6 +1012,7 @@ struct DstRef {
 ///
 /// Returns the segment ranges, and for every op the segment each `DstId` it names
 /// belongs to, in the order the ops name them.
+#[rustfmt::skip]
 fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec<Vec<DstRef>>) {
     let mut segments: BTreeMap<usize, Segment> = BTreeMap::new();
     let mut current: BTreeMap<DstId, usize> = BTreeMap::new();
@@ -1085,29 +1059,15 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (BTreeMap<usize, Segment>, Vec
         touches.clear();
         match *op {
             Op::ZeroaccSpecific { reg, .. } => touches.push((reg, true)),
-            Op::ZeroaccHalf { reg } => {
                 // The clear owns the whole section of its named slot, not only
                 // the first register the op names.
-                let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0);
-                if section != 0 {
-                    touches.extend(m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)));
-                } else {
-                    touches.push((reg, true));
-                }
-            }
-            Op::ZeroaccAll { reg } => {
+            Op::ZeroaccHalf { reg } => { let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0); if section != 0 { touches.extend(m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true))); } else { touches.push((reg, true)); } }
                 // `CLR_ALL` writes every bank slot; for liveness only the
                 // filled region's section matters — touching every sectioned
                 // register would stretch unrelated values' live ranges back
                 // to the clear and exhaust the bank (measured on the spill
                 // program: a second accumulator's slots occupied from op 0).
-                let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0);
-                if section != 0 {
-                    touches.extend(m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true)));
-                } else {
-                    touches.push((reg, true));
-                }
-            }
+            Op::ZeroaccAll { reg } => { let section = m.dsts.get(reg).map(|info| info.section).unwrap_or(0); if section != 0 { touches.extend(m.dsts.iter().filter(|(_, info)| info.section == section).map(|(reg, _)| (reg, true))); } else { touches.push((reg, true)); } }
             _ => dst_touches(op, &mut touches),
         }
         let mut at_refs = Vec::new();

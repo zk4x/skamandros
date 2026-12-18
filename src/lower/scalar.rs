@@ -159,6 +159,7 @@ pub(super) fn scalar_with(
 
 /// Emit the value `value` into `dest`; `scratch` supplies the temporaries a
 /// right-hand operand needs.
+#[rustfmt::skip]
 pub(super) fn eval(
     k: &Kernel,
     role: &mut Vec<Op>,
@@ -179,20 +180,9 @@ pub(super) fn eval(
     }
     let op = k.op(value).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
     match *op {
-        Op::Const { dtype: crate::dtype::DType::I32, bits, .. } => {
-            role.push(Op::li(dest, bits));
-            Ok(())
-        }
-        Op::Variable { .. } => {
-            let index = *param.get(&value).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
-            let arg = *plan.arg_block.get(index as usize).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
-            role.push(Op::LoadArg { reg: dest, arg });
-            Ok(())
-        }
-        Op::GridCoord { axis, .. } => {
-            role.push(Op::LoadCoord { reg: dest, axis });
-            Ok(())
-        }
+        Op::Const { dtype: crate::dtype::DType::I32, bits, .. } => { role.push(Op::li(dest, bits)); Ok(()) }
+        Op::Variable { .. } => { let index = *param.get(&value).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?; let arg = *plan.arg_block.get(index as usize).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?; role.push(Op::LoadArg { reg: dest, arg }); Ok(()) }
+        Op::GridCoord { axis, .. } => { role.push(Op::LoadCoord { reg: dest, axis }); Ok(()) }
         // A comparison is index arithmetic too: it produces a `bool` scalar,
         // which is `1`/`0` in a GPR (a datapath lane is `-1`/`0`), so the
         // cast to an index is a rename and the branch is a plain `beq`.
@@ -204,30 +194,15 @@ pub(super) fn eval(
                 BOp::Cmplt => role.push(Op::i_arith(IOp::Slt, dest, dest, right)),
                 BOp::Cmpgt => role.push(Op::i_arith(IOp::Slt, dest, right, dest)),
                 // `a >= b` is `!(a < b)`.
-                BOp::Cmpge => {
-                    role.push(Op::i_arith(IOp::Slt, dest, dest, right));
-                    role.push(Op::i_arith(IOp::Eq, dest, dest, reg::ZERO));
-                }
+                BOp::Cmpge => { role.push(Op::i_arith(IOp::Slt, dest, dest, right)); role.push(Op::i_arith(IOp::Eq, dest, dest, reg::ZERO)); }
                 BOp::Eq => role.push(Op::i_arith(IOp::Eq, dest, dest, right)),
                 BOp::NotEq => role.push(Op::i_arith(IOp::Ne, dest, dest, right)),
-                other => {
-                    let _ = other;
-                    eprintln!("libskamandros: {}: index expression {value}: comparison {other:?} has no RISC-V form", ttStatus::TT_TODO_LOOP_ADDRESS);
-                    return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
-                }
+                other => { let _ = other; eprintln!("libskamandros: {}: index expression {value}: comparison {other:?} has no RISC-V form", ttStatus::TT_TODO_LOOP_ADDRESS); return Err(ttStatus::TT_TODO_LOOP_ADDRESS); }
             }
             scratch.give(right);
             Ok(())
         }
-        Op::Binary { op, a, b, .. } => {
-            let op = int_op(op).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?;
-            eval(k, role, param, loops, a, dest, scratch, counters, plan, cbs)?;
-            let right = scratch.take()?;
-            eval(k, role, param, loops, b, right, scratch, counters, plan, cbs)?;
-            role.push(Op::i_arith(op, dest, dest, right));
-            scratch.give(right);
-            Ok(())
-        }
+        Op::Binary { op, a, b, .. } => { let op = int_op(op).ok_or(ttStatus::TT_TODO_LOOP_ADDRESS)?; eval(k, role, param, loops, a, dest, scratch, counters, plan, cbs)?; let right = scratch.take()?; eval(k, role, param, loops, b, right, scratch, counters, plan, cbs)?; role.push(Op::i_arith(op, dest, dest, right)); scratch.give(right); Ok(()) }
         Op::Cast { src, dtype } => {
             eval(k, role, param, loops, src, dest, scratch, counters, plan, cbs)?;
             match (k.dtype(src), dtype) {
@@ -236,28 +211,11 @@ pub(super) fn eval(
                 // `(bool)x` is `x != 0`, exactly the datapath's cast.
                 (DType::I32, DType::Bool) => role.push(Op::i_arith(IOp::Ne, dest, dest, reg::ZERO)),
                 (DType::I32, DType::I32) => {}
-                (from, to) => {
-                    let _ = (from, to);
-                    eprintln!("libskamandros: {}: index cast {src} from {from:?} to {to:?} has no RISC-V form", ttStatus::TT_TODO_LOOP_ADDRESS);
-                    return Err(ttStatus::TT_TODO_LOOP_ADDRESS);
-                }
+                (from, to) => { let _ = (from, to); eprintln!("libskamandros: {}: index cast {src} from {from:?} to {to:?} has no RISC-V form", ttStatus::TT_TODO_LOOP_ADDRESS); return Err(ttStatus::TT_TODO_LOOP_ADDRESS); }
             }
             Ok(())
         }
-        Op::Select { cond, if_true, if_false } => {
-            let c = scratch.take()?;
-            eval(k, role, param, loops, cond, c, scratch, counters, plan, cbs)?;
-            let f = scratch.take()?;
-            eval(k, role, param, loops, if_false, f, scratch, counters, plan, cbs)?;
-            eval(k, role, param, loops, if_true, dest, scratch, counters, plan, cbs)?;
-            role.push(Op::bne(c, reg::ZERO, 12));
-            role.push(Op::addi(dest, f, 0));
-            role.push(Op::jal(reg::ZERO, 8));
-            role.push(Op::addi(dest, dest, 0));
-            scratch.give(f);
-            scratch.give(c);
-            Ok(())
-        }
+        Op::Select { cond, if_true, if_false } => { let c = scratch.take()?; eval(k, role, param, loops, cond, c, scratch, counters, plan, cbs)?; let f = scratch.take()?; eval(k, role, param, loops, if_false, f, scratch, counters, plan, cbs)?; eval(k, role, param, loops, if_true, dest, scratch, counters, plan, cbs)?; role.push(Op::bne(c, reg::ZERO, 12)); role.push(Op::addi(dest, f, 0)); role.push(Op::jal(reg::ZERO, 8)); role.push(Op::addi(dest, dest, 0)); scratch.give(f); scratch.give(c); Ok(()) }
         // A value the program put in a page: the movers read it out of L1, one
         // word. The page's address is known because the cbs are placed before
         // the walk; a cb deeper than one page moves at run time, so its page
@@ -265,11 +223,7 @@ pub(super) fn eval(
         Op::Load { buffer, offset, .. } => {
             let (dtype, len) = match *k.at(buffer) {
                 Op::CbId { dtype, len, .. } => (dtype, len),
-                _ => {
-                    let _ = buffer;
-                    eprintln!("libskamandros: {}: index load of buffer {buffer}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer));
-                    return Err(ttStatus::TT_ERROR_NOT_A_BUFFER);
-                }
+                _ => { let _ = buffer; eprintln!("libskamandros: {}: index load of buffer {buffer}: {:?} is not a cb", ttStatus::TT_ERROR_NOT_A_BUFFER, k.at(buffer)); return Err(ttStatus::TT_ERROR_NOT_A_BUFFER); }
             };
             if len != 1 {
                 let _ = (at_len(len), buffer);
@@ -283,34 +237,17 @@ pub(super) fn eval(
             let cb = cbs.get(cb).ok_or(ttStatus::TT_ERROR_BUFFER_NOT_PLACED)?;
             let el = dtype.bytes();
             match k.const_i32(offset) {
-                Some(n) if n >= 0 => {
-                    let bytes = u32::try_from(n).ok().and_then(|n| n.checked_mul(el)).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?;
-                    role.push(Op::li(dest, cb.base.checked_add(bytes).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?));
-                }
-                _ => {
-                    let off = scratch.take()?;
-                    role.push(Op::li(dest, cb.base));
-                    eval(k, role, param, loops, offset, off, scratch, counters, plan, cbs)?;
-                    if el != 1 {
-                        let scale = scratch.take()?;
-                        role.push(Op::li(scale, el));
-                        role.push(Op::i_arith(IOp::Mul, off, off, scale));
-                        scratch.give(scale);
-                    }
-                    role.push(Op::i_arith(IOp::Add, dest, dest, off));
-                    scratch.give(off);
-                }
+                Some(n) if n >= 0 => { let bytes = u32::try_from(n).ok().and_then(|n| n.checked_mul(el)).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?; role.push(Op::li(dest, cb.base.checked_add(bytes).ok_or(ttStatus::TT_ERROR_PARAM_OFFSET_OVERFLOW)?)); }
+                _ => { let off = scratch.take()?; role.push(Op::li(dest, cb.base)); eval(k, role, param, loops, offset, off, scratch, counters, plan, cbs)?; if el != 1 { let scale = scratch.take()?; role.push(Op::li(scale, el)); role.push(Op::i_arith(IOp::Mul, off, off, scale)); scratch.give(scale); } role.push(Op::i_arith(IOp::Add, dest, dest, off)); scratch.give(off); }
             }
             role.push(Op::lw(dest, dest, 0));
             Ok(())
         }
-        _ => {
-            eprintln!("libskamandros: {}: index expression {value} is {:?}, which has no RISC-V value", ttStatus::TT_TODO_LOOP_ADDRESS, op);
-            Err(ttStatus::TT_TODO_LOOP_ADDRESS)
-        }
+        _ => { eprintln!("libskamandros: {}: index expression {value} is {:?}, which has no RISC-V value", ttStatus::TT_TODO_LOOP_ADDRESS, op); Err(ttStatus::TT_TODO_LOOP_ADDRESS) }
     }
 }
 
+#[rustfmt::skip]
 pub(super) fn lower_one(k: &Kernel, m: &mut Kernel, a: &Analysis, at: OpId, op: &Op, loops: &[OpId], mover: Option<Core>) -> Result<(), ttStatus> {
     let plan = &a.plan;
     let param = &a.param;
@@ -319,18 +256,10 @@ pub(super) fn lower_one(k: &Kernel, m: &mut Kernel, a: &Analysis, at: OpId, op: 
     let value = at;
     'arm: {
         match *op {
-            Op::Variable { .. } => {
-                lower_scalar_page(m, plan, param, alloc, value, mover, loops.len())?;
-            }
-            Op::Cast { .. } | Op::Bitcast { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Select { .. } if k.shape(value) == RegShape::Scalar => {
-                if let Some(cb) = plan.staged_scalar.get(&value).copied() {
+            Op::Variable { .. } => { lower_scalar_page(m, plan, param, alloc, value, mover, loops.len())?; }
                     // A scalar published per trip of a loop is emitted at that
                     // loop's head, not here; see the `VirtLoop` handling below.
-                    if plan.staged_publish_at.get(&value).copied().flatten().is_none() {
-                        stage_computed_scalar(m, k, plan, param, loops, alloc, value, cb)?;
-                    }
-                }
-            }
+            Op::Cast { .. } | Op::Bitcast { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Select { .. } if k.shape(value) == RegShape::Scalar => { if let Some(cb) = plan.staged_scalar.get(&value).copied() { if plan.staged_publish_at.get(&value).copied().flatten().is_none() { stage_computed_scalar(m, k, plan, param, loops, alloc, value, cb)?; } } }
 
             _ => {}
         }

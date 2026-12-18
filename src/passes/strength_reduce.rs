@@ -1,5 +1,6 @@
 // Copyright (C) 2026 zk4x
 // SPDX-License-Identifier: Apache-2.0
+#![allow(clippy::possible_missing_else, clippy::collapsible_if)]
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,17 +28,12 @@ pub(crate) fn reg_write(op: &Op) -> Option<u8> {
     }
 }
 
+#[rustfmt::skip]
 fn each_reg_read(op: &Op, mut f: impl FnMut(u8)) {
     match op {
         Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => f(*bound),
-        Op::Sw { value, base, .. } => {
-            f(*value);
-            f(*base);
-        }
-        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => {
-            f(*a);
-            f(*b);
-        }
+        Op::Sw { value, base, .. } => { f(*value); f(*base); }
+        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => { f(*a); f(*b); }
         Op::NiuReadsFlushed { issued, .. } => f(*issued),
         Op::NiuWritesFlushed { issued, .. } => f(*issued),
         Op::Increment { reg } => f(*reg),
@@ -45,53 +41,26 @@ fn each_reg_read(op: &Op, mut f: impl FnMut(u8)) {
         Op::Addi { s, .. } => f(*s),
         Op::CmdbufWrReg { value, .. } => f(*value),
         Op::L1PollNonZero { base, .. } => f(*base),
-        Op::L1PollBelow { base, bound, .. } => {
-            f(*base);
-            f(*bound);
-        }
+        Op::L1PollBelow { base, bound, .. } => { f(*base); f(*bound); }
         Op::Lw { base, .. } => f(*base),
-        Op::IArith { a, b, .. } => {
-            f(*a);
-            f(*b);
-        }
+        Op::IArith { a, b, .. } => { f(*a); f(*b); }
         Op::SetDmaReg { value, .. } => f(*value),
         Op::QuasarUnpackBase { extra: Some(r), .. } | Op::QuasarPackBase { extra: Some(r), .. } => f(*r),
         _ => {}
     }
 }
 
+#[rustfmt::skip]
 pub(crate) fn each_hidden_write(op: &Op, mut f: impl FnMut(u8)) {
     match op {
-        Op::CbWait { .. } | Op::CbPop { .. } | Op::CbReserve { .. } | Op::CbPush { .. } => {
-            f(reg::T0);
-            f(reg::T1);
-            f(reg::T2);
-            f(reg::T6);
-        }
+        Op::CbWait { .. } | Op::CbPop { .. } | Op::CbReserve { .. } | Op::CbPush { .. } => { f(reg::T0); f(reg::T1); f(reg::T2); f(reg::T6); }
         Op::NiuReadsFlushed { .. } | Op::NiuWritesFlushed { .. } => f(reg::T4),
-        Op::L1Post { .. } | Op::L1WaitFree { .. } | Op::L1Wait { .. } => {
-            f(reg::T0);
-            f(reg::T1);
-        }
-        Op::SemPollBelow { .. } => {
-            f(reg::T0);
-            f(reg::T1);
-            f(reg::T2);
-        }
+        Op::L1Post { .. } | Op::L1WaitFree { .. } | Op::L1Wait { .. } => { f(reg::T0); f(reg::T1); }
+        Op::SemPollBelow { .. } => { f(reg::T0); f(reg::T1); f(reg::T2); }
         Op::SemPostBare { .. } => f(reg::T0),
-        Op::SetDmaReg { .. } => {
-            f(reg::T1);
-            f(reg::T2);
-        }
-        Op::MopSync | Op::TensixSync => {
-            f(reg::T0);
-            f(reg::T1);
-        }
-        Op::QuasarUnpackBase { .. } | Op::QuasarPackBase { .. } => {
-            f(reg::T0);
-            f(reg::T1);
-            f(reg::T2);
-        }
+        Op::SetDmaReg { .. } => { f(reg::T1); f(reg::T2); }
+        Op::MopSync | Op::TensixSync => { f(reg::T0); f(reg::T1); }
+        Op::QuasarUnpackBase { .. } | Op::QuasarPackBase { .. } => { f(reg::T0); f(reg::T1); f(reg::T2); }
         _ => {}
     }
 }
@@ -234,6 +203,7 @@ fn control_succ(ops: &[ROp], i: usize, by_id: &HashMap<crate::kernel::OpId, usiz
     }
 }
 
+#[rustfmt::skip]
 fn liveness(ops: &[ROp], succs: &[Option<(Option<usize>, bool)>]) -> Live {
     let n = ops.len();
     let cells: Vec<Cell> = ops
@@ -249,19 +219,8 @@ fn liveness(ops: &[ROp], succs: &[Option<(Option<usize>, bool)>]) -> Live {
                 }
             };
             match succs[i] {
-                Some((target, fallthrough)) => {
-                    if let Some(t) = target {
-                        add(t);
-                    }
-                    if fallthrough && i + 1 < n {
-                        add(i + 1);
-                    }
-                }
-                None => {
-                    if i + 1 < n {
-                        add(i + 1);
-                    }
-                }
+                Some((target, fallthrough)) => { if let Some(t) = target { add(t); } if fallthrough && i + 1 < n { add(i + 1); } }
+                None => { if i + 1 < n { add(i + 1); } }
             }
             Cell { reads: ro.reads, writes: ro.writes, succ, nsucc: nsucc as u8, model: model_op(&ro.op) }
         })
@@ -302,13 +261,7 @@ fn liveness(ops: &[ROp], succs: &[Option<(Option<usize>, bool)>]) -> Live {
             }
             let inn = match cells[c].model {
                 ModelOp::Control => out | cells[c].reads,
-                ModelOp::Handled(dst) => {
-                    if (out & rbit(dst)) != 0 {
-                        (out & !rbit(dst)) | cells[c].reads
-                    } else {
-                        out
-                    }
-                }
+                ModelOp::Handled(dst) => { if (out & rbit(dst)) != 0 { (out & !rbit(dst)) | cells[c].reads } else { out } }
                 ModelOp::Unhandled => out,
             };
             if inn != sens_in[c] {
@@ -343,35 +296,14 @@ fn successors(ops: &[ROp], by_id: &HashMap<crate::kernel::OpId, usize>) -> Vec<O
     (0..ops.len()).map(|i| control_succ(ops, i, by_id)).collect()
 }
 
+#[rustfmt::skip]
 fn fold_add_sub(op: &Op, reg_val: u8, value: u32) -> Option<(u8, Op)> {
     let Op::IArith { op, d, a, b } = *op else {
         return None;
     };
     match op {
-        IOp::Add => {
-            let (other, imm) = if a == reg_val && b != reg_val {
-                (b, value as i32)
-            } else if b == reg_val && a != reg_val {
-                (a, value as i32)
-            } else {
-                return None;
-            };
-            if !(-2048..=2047).contains(&imm) {
-                return None;
-            }
-            Some((d, Op::Addi { d, s: other, imm }))
-        }
-        IOp::Sub => {
-            if b != reg_val || a == reg_val {
-                return None;
-            }
-            let c = value as i32;
-            let imm = c.checked_neg()?;
-            if !(-2048..=2047).contains(&imm) {
-                return None;
-            }
-            Some((d, Op::Addi { d, s: a, imm }))
-        }
+        IOp::Add => { let (other, imm) = if a == reg_val && b != reg_val { (b, value as i32) } else if b == reg_val && a != reg_val { (a, value as i32) } else { return None; }; if !(-2048..=2047).contains(&imm) { return None; } Some((d, Op::Addi { d, s: other, imm })) }
+        IOp::Sub => { if b != reg_val || a == reg_val { return None; } let c = value as i32; let imm = c.checked_neg()?; if !(-2048..=2047).contains(&imm) { return None; } Some((d, Op::Addi { d, s: a, imm })) }
         _ => None,
     }
 }
@@ -541,31 +473,20 @@ fn fold_addi_runs(ops: &mut Vec<ROp>, live: &Live, core: Core, max_loops: usize,
     }
 }
 
+#[rustfmt::skip]
 fn collect_addi_plans(ops: &[ROp], start: usize, end: usize, live: &Live, core: Core, max_loops: usize, plans: &mut Vec<(usize, usize, Vec<Op>)>) {
     let mut p = start;
     while p < end {
         let (r, imm) = match ops[p].op {
             Op::Addi { d, s, imm } if d == s && d != 0 => (d, imm),
-            _ => {
-                p += 1;
-                continue;
-            }
+            _ => { p += 1; continue; }
         };
         let mut q = p + 1;
         let mut total = imm;
         let mut overflow = false;
         while q < end {
             match ops[q].op {
-                Op::Addi { d, s, imm: next_imm } if d == r && s == r => {
-                    match total.checked_add(next_imm) {
-                        Some(v) => total = v,
-                        None => {
-                            overflow = true;
-                            break;
-                        }
-                    }
-                    q += 1;
-                }
+                Op::Addi { d, s, imm: next_imm } if d == r && s == r => { match total.checked_add(next_imm) { Some(v) => total = v, None => { overflow = true; break; } } q += 1; }
                 _ => break,
             }
         }
