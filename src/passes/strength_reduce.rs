@@ -27,58 +27,88 @@ pub(crate) fn reg_write(op: &Op) -> Option<u8> {
     }
 }
 
-pub(crate) fn reg_reads(op: &Op, out: &mut Vec<u8>) {
+fn each_reg_read(op: &Op, mut f: impl FnMut(u8)) {
     match op {
-        Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => out.push(*bound),
-        Op::Sw { value, base, .. } => out.extend([*value, *base]),
-        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => {
-            out.extend([*a, *b])
+        Op::SemPollBelow { bound, .. } | Op::SemWait { before: bound, .. } | Op::SemWaitNoGet { before: bound, .. } => f(*bound),
+        Op::Sw { value, base, .. } => {
+            f(*value);
+            f(*base);
         }
-        Op::NiuReadsFlushed { issued, .. } => out.push(*issued),
-        Op::NiuWritesFlushed { issued, .. } => out.push(*issued),
-        Op::Increment { reg } => out.push(*reg),
+        Op::Bne { a, b, .. } | Op::Beq { a, b, .. } | Op::Bltu { a, b, .. } | Op::Bgeu { a, b, .. } | Op::VirtBne { a, b, .. } | Op::VirtBgeu { a, b, .. } => {
+            f(*a);
+            f(*b);
+        }
+        Op::NiuReadsFlushed { issued, .. } => f(*issued),
+        Op::NiuWritesFlushed { issued, .. } => f(*issued),
+        Op::Increment { reg } => f(*reg),
         Op::RoccPoll { .. } => {}
-        Op::Addi { s, .. } => out.push(*s),
-        Op::CmdbufWrReg { value, .. } => out.push(*value),
-        Op::L1PollNonZero { base, .. } => out.push(*base),
-        Op::L1PollBelow { base, bound, .. } => out.extend([*base, *bound]),
-        Op::Lw { base, .. } => out.push(*base),
-        Op::IArith { a, b, .. } => out.extend([*a, *b]),
-        Op::SetDmaReg { value, .. } => out.push(*value),
-        Op::QuasarUnpackBase { extra: Some(r), .. } | Op::QuasarPackBase { extra: Some(r), .. } => out.push(*r),
+        Op::Addi { s, .. } => f(*s),
+        Op::CmdbufWrReg { value, .. } => f(*value),
+        Op::L1PollNonZero { base, .. } => f(*base),
+        Op::L1PollBelow { base, bound, .. } => {
+            f(*base);
+            f(*bound);
+        }
+        Op::Lw { base, .. } => f(*base),
+        Op::IArith { a, b, .. } => {
+            f(*a);
+            f(*b);
+        }
+        Op::SetDmaReg { value, .. } => f(*value),
+        Op::QuasarUnpackBase { extra: Some(r), .. } | Op::QuasarPackBase { extra: Some(r), .. } => f(*r),
+        _ => {}
+    }
+}
+
+fn each_hidden_write(op: &Op, mut f: impl FnMut(u8)) {
+    match op {
+        Op::CbWait { .. } | Op::CbPop { .. } | Op::CbReserve { .. } | Op::CbPush { .. } => {
+            f(reg::T0);
+            f(reg::T1);
+            f(reg::T2);
+            f(reg::T6);
+        }
+        Op::NiuReadsFlushed { .. } | Op::NiuWritesFlushed { .. } => f(reg::T4),
+        Op::L1Post { .. } | Op::L1WaitFree { .. } | Op::L1Wait { .. } => {
+            f(reg::T0);
+            f(reg::T1);
+        }
+        Op::SemPollBelow { .. } => {
+            f(reg::T0);
+            f(reg::T1);
+            f(reg::T2);
+        }
+        Op::SemPostBare { .. } => f(reg::T0),
+        Op::SetDmaReg { .. } => {
+            f(reg::T1);
+            f(reg::T2);
+        }
+        Op::MopSync | Op::TensixSync => {
+            f(reg::T0);
+            f(reg::T1);
+        }
+        Op::QuasarUnpackBase { .. } | Op::QuasarPackBase { .. } => {
+            f(reg::T0);
+            f(reg::T1);
+            f(reg::T2);
+        }
         _ => {}
     }
 }
 
 pub(crate) fn hidden_gpr_writes(op: &Op, out: &mut Vec<u8>) {
-    match op {
-        Op::CbWait { .. } | Op::CbPop { .. } | Op::CbReserve { .. } | Op::CbPush { .. } => {
-            out.extend([reg::T0, reg::T1, reg::T2, reg::T6]);
-        }
-        Op::NiuReadsFlushed { .. } | Op::NiuWritesFlushed { .. } => out.push(reg::T4),
-        Op::L1Post { .. } | Op::L1WaitFree { .. } | Op::L1Wait { .. } => out.extend([reg::T0, reg::T1]),
-        Op::SemPollBelow { .. } => out.extend([reg::T0, reg::T1, reg::T2]),
-        Op::SemPostBare { .. } => out.push(reg::T0),
-        Op::SetDmaReg { .. } => out.extend([reg::T1, reg::T2]),
-        Op::MopSync | Op::TensixSync => out.extend([reg::T0, reg::T1]),
-        Op::QuasarUnpackBase { .. } | Op::QuasarPackBase { .. } => out.extend([reg::T0, reg::T1, reg::T2]),
-        _ => {}
-    }
+    each_hidden_write(op, |r| out.push(r));
 }
 
 pub(crate) fn reads_mask(op: &Op) -> u32 {
-    let mut rs = Vec::new();
-    reg_reads(op, &mut rs);
-    rs.into_iter().fold(0, |m, r| m | rbit(r))
+    let mut m = 0u32;
+    each_reg_read(op, |r| m |= rbit(r));
+    m
 }
 
 pub(crate) fn writes_mask(op: &Op) -> u32 {
     let mut m = reg_write(op).map_or(0, rbit);
-    let mut hs = Vec::new();
-    hidden_gpr_writes(op, &mut hs);
-    for r in hs {
-        m |= rbit(r);
-    }
+    each_hidden_write(op, |r| m |= rbit(r));
     m
 }
 
@@ -86,6 +116,8 @@ struct ROp {
     pos: usize,
     id: crate::kernel::OpId,
     op: Op,
+    reads: u32,
+    writes: u32,
 }
 
 fn remove_dead_branches(ops: &mut Vec<ROp>) {
@@ -95,7 +127,8 @@ fn remove_dead_branches(ops: &mut Vec<ROp>) {
 struct Cell {
     reads: u32,
     writes: u32,
-    succ: Vec<usize>,
+    succ: [usize; 2],
+    nsucc: u8,
     model: ModelOp,
 }
 
@@ -215,25 +248,30 @@ fn liveness(ops: &[ROp]) -> Live {
         .iter()
         .enumerate()
         .map(|(i, ro)| {
-            let mut succ = Vec::new();
+            let mut succ = [0usize; 2];
+            let mut nsucc = 0usize;
+            let mut add = |s: usize| {
+                if !succ[..nsucc].contains(&s) {
+                    succ[nsucc] = s;
+                    nsucc += 1;
+                }
+            };
             match control_succ(ops, i, &by_id) {
                 Some((target, fallthrough)) => {
                     if let Some(t) = target {
-                        if !succ.contains(&t) {
-                            succ.push(t);
-                        }
+                        add(t);
                     }
                     if fallthrough && i + 1 < n {
-                        succ.push(i + 1);
+                        add(i + 1);
                     }
                 }
                 None => {
                     if i + 1 < n {
-                        succ.push(i + 1);
+                        add(i + 1);
                     }
                 }
             }
-            Cell { reads: reads_mask(&ro.op), writes: writes_mask(&ro.op), succ, model: model_op(&ro.op) }
+            Cell { reads: ro.reads, writes: ro.writes, succ, nsucc: nsucc as u8, model: model_op(&ro.op) }
         })
         .collect();
     let mut live_in = vec![0u32; n];
@@ -241,8 +279,8 @@ fn liveness(ops: &[ROp]) -> Live {
         let mut changed = false;
         for c in (0..n).rev() {
             let mut out = 0u32;
-            for &s in &cells[c].succ {
-                out |= live_in[s];
+            for k in 0..usize::from(cells[c].nsucc) {
+                out |= live_in[cells[c].succ[k]];
             }
             let inn = cells[c].reads | (out & !cells[c].writes);
             if inn != live_in[c] {
@@ -257,8 +295,8 @@ fn liveness(ops: &[ROp]) -> Live {
     let mut live_out = vec![0u32; n];
     for c in 0..n {
         let mut out = 0u32;
-        for &s in &cells[c].succ {
-            out |= live_in[s];
+        for k in 0..usize::from(cells[c].nsucc) {
+            out |= live_in[cells[c].succ[k]];
         }
         live_out[c] = out;
     }
@@ -267,8 +305,8 @@ fn liveness(ops: &[ROp]) -> Live {
         let mut changed = false;
         for c in (0..n).rev() {
             let mut out = 0u32;
-            for &s in &cells[c].succ {
-                out |= sens_in[s];
+            for k in 0..usize::from(cells[c].nsucc) {
+                out |= sens_in[cells[c].succ[k]];
             }
             let inn = match cells[c].model {
                 ModelOp::Control => out | cells[c].reads,
@@ -293,8 +331,8 @@ fn liveness(ops: &[ROp]) -> Live {
     let mut sens_out_cell = vec![0u32; n];
     for c in 0..n {
         let mut out = 0u32;
-        for &s in &cells[c].succ {
-            out |= sens_in[s];
+        for k in 0..usize::from(cells[c].nsucc) {
+            out |= sens_in[cells[c].succ[k]];
         }
         sens_out_cell[c] = out;
     }
@@ -376,11 +414,13 @@ fn blocks(ops: &[ROp]) -> Vec<(usize, usize)> {
 
 fn fold_runs(ops: &mut Vec<ROp>, live: &Live, runs: &[(usize, usize)]) {
     let mut removes: Vec<usize> = Vec::new();
+    let mut plans: Vec<(usize, usize, Op)> = Vec::new();
+    let mut used_targets: HashSet<usize> = HashSet::new();
     // Runs are processed in reverse so an earlier run's removals do not shift
     // the indices of a later one.
     for &(start, end) in runs.iter().rev() {
-        let mut plans: Vec<(usize, usize, Op)> = Vec::new();
-        let mut used_targets: HashSet<usize> = HashSet::new();
+        plans.clear();
+        used_targets.clear();
         for li in start..end {
             let (reg_val, value) = match ops[li].op {
                 Op::Li { reg, value } => (reg, value),
@@ -390,8 +430,8 @@ fn fold_runs(ops: &mut Vec<ROp>, live: &Live, runs: &[(usize, usize)]) {
                 continue;
             }
             for (j, ro) in ops.iter().enumerate().take(end).skip(li + 1) {
-                let rm = reads_mask(&ro.op);
-                let wm = writes_mask(&ro.op);
+                let rm = ro.reads;
+                let wm = ro.writes;
                 if (rm & rbit(reg_val)) != 0 {
                     if used_targets.contains(&j) {
                         break;
@@ -413,14 +453,21 @@ fn fold_runs(ops: &mut Vec<ROp>, live: &Live, runs: &[(usize, usize)]) {
         }
         for (_, target, new_op) in &plans {
             ops[*target].op = new_op.clone();
+            ops[*target].reads = reads_mask(new_op);
+            ops[*target].writes = writes_mask(new_op);
         }
         removes.extend(plans.iter().map(|(li, _, _)| *li));
     }
-    removes.sort_unstable();
-    removes.dedup();
-    for at in removes.into_iter().rev() {
-        ops.remove(at);
+    let mut keep = vec![true; ops.len()];
+    for at in removes {
+        keep[at] = false;
     }
+    let mut i = 0usize;
+    ops.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
 }
 
 fn max_open_loops(ops: &[ROp]) -> usize {
@@ -433,10 +480,16 @@ fn max_open_loops(ops: &[ROp]) -> usize {
             }
         }
     }
+    let mut diff = vec![0i32; ops.len() + 1];
+    for (a, b) in loops {
+        diff[a] += 1;
+        diff[b + 1] -= 1;
+    }
+    let mut cur = 0i32;
     let mut best = 0usize;
-    for i in 0..ops.len() {
-        let n = loops.iter().filter(|(a, b)| *a <= i && i <= *b).count();
-        best = best.max(n);
+    for d in diff {
+        cur += d;
+        best = best.max(cur.max(0) as usize);
     }
     best
 }
@@ -572,16 +625,15 @@ impl Kernel {
         let mut present: HashMap<usize, Op> = HashMap::new();
         let mut changed = false;
         for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
-            let seq: Vec<(usize, Op)> = original
+            let mut ops: Vec<ROp> = original
                 .iter()
                 .enumerate()
                 .filter(|(_, (c, op))| *c == core && !matches!(op, Op::Semset { .. }))
-                .map(|(at, (_, op))| (at, op.clone()))
+                .map(|(pos, (_, op))| ROp { pos, id: ids[pos], op: op.clone(), reads: reads_mask(op), writes: writes_mask(op) })
                 .collect();
-            if seq.is_empty() {
+            if ops.is_empty() {
                 continue;
             }
-            let mut ops: Vec<ROp> = seq.iter().map(|(pos, op)| ROp { pos: *pos, id: ids[*pos], op: op.clone() }).collect();
             remove_dead_branches(&mut ops);
             let live = liveness(&ops);
             let runs = blocks(&ops);

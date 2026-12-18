@@ -129,12 +129,12 @@ fn stream_budget(stream: &[(OpId, Op)]) -> u64 {
 impl Role {
     fn new(m: &Kernel, core: Core, reg_trips: u32) -> Self {
         let tagged: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
-        let ops: Vec<Op> = tagged.iter().map(|(_, op)| op.clone()).collect();
+        let budget = stream_budget(&tagged);
         let mut targets = BTreeMap::new();
         for (i, (id, _)) in tagged.iter().enumerate() {
             targets.insert(*id, i);
         }
-        let budget = stream_budget(&tagged);
+        let ops: Vec<Op> = tagged.into_iter().map(|(_, op)| op).collect();
         Self {
             core,
             ops,
@@ -622,11 +622,11 @@ fn waits(op: &Op) -> Option<Waits> {
 
 /// Would `op` give the blocked role what `waits` names?
 fn provides(waits: Waits, op: &Op) -> bool {
-    match (waits, op.clone()) {
+    match (waits, op) {
         (Waits::Push(cb), Op::CbPush { cb: at, .. }) => cb == at.0,
         (Waits::Pop(cb), Op::CbPop { cb: at, .. }) => cb == at.0,
-        (Waits::Post(sem), Op::SemPost { sem: at }) => sem == at,
-        (Waits::Take(sem), Op::SemWait { sem: at, .. } | Op::SemGet { sem: at }) => sem == at,
+        (Waits::Post(sem), Op::SemPost { sem: at }) => sem == *at,
+        (Waits::Take(sem), Op::SemWait { sem: at, .. } | Op::SemGet { sem: at }) => sem == *at,
         _ => false,
     }
 }

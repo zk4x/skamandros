@@ -528,11 +528,11 @@ impl Kernel {
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
         let original = self.snapshot();
         let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
-        let reader: Vec<(usize, Op)> = original
+        let reader: Vec<(usize, &Op)> = original
             .iter()
             .enumerate()
             .filter(|(_, (core, op))| *core == Core::Reader && !matches!(op, Op::Semset { .. }))
-            .map(|(at, (_, op))| (at, op.clone()))
+            .map(|(at, (_, op))| (at, op))
             .collect();
         if reader.is_empty() {
             return Ok(());
@@ -569,7 +569,7 @@ impl Kernel {
                             reader[i].0
                         )));
                     }
-                    let n = op_words(&reader[next].1, fence)?;
+                    let n = op_words(reader[next].1, fence)?;
                     prefix.push(*prefix.last().unwrap() + n);
                 }
                 let off = start_off + prefix[start_off..].partition_point(|&s| s < target_sum);
@@ -612,14 +612,14 @@ impl Kernel {
         let mut optimized: Vec<(usize, Op)> = Vec::with_capacity(reader.len());
         let mut run: Vec<(usize, Op)> = Vec::new();
         for (pos, op) in reader {
-            if is_barrier(&op) || targeted.contains(&pos) {
+            if is_barrier(op) || targeted.contains(&pos) {
                 if !run.is_empty() {
                     optimize_run(&mut run);
                     optimized.append(&mut run);
                 }
-                optimized.push((pos, op));
+                optimized.push((pos, op.clone()));
             } else {
-                run.push((pos, op));
+                run.push((pos, op.clone()));
             }
         }
         if !run.is_empty() {

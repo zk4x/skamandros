@@ -523,7 +523,6 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
     };
     for (name, core) in [("unpack", Core::Unpack), ("math", Core::Math), ("pack", Core::Pack)] {
         let tagged: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
-        let ops: Vec<Op> = tagged.iter().map(|(_, op)| op.clone()).collect();
         // Every symbolic branch names an op of this role's stream, and a
         // back-edge `VirtJal` closes a loop whose nesting may not exceed the
         // role's counter-pair table.
@@ -561,18 +560,18 @@ pub fn verify(m: &Kernel) -> Result<(), ttStatus> {
         // The `DstId` row the last `SetPackOffset` named, so `PackRows` can check
         // that the run it moves stays inside one register.
         let mut pack_at: Option<u32> = None;
-        while at < ops.len() {
+        while at < tagged.len() {
             // Every lane operand, from the one table on `Op`: a read may be
             // one of the hardware's constant lanes (8 upwards), a write must be
             // a work lane.
-            for (lreg, use_) in ops[at].lreg_params() {
+            for (lreg, use_) in tagged[at].1.lreg_params() {
                 let limit = if use_.writes() { usize::from(crate::passes::alloc::LREGS) } else { 16 };
                 if usize::from(lreg.0) >= limit {
                     eprintln!("libskamandros: {name} {at}: lane {lreg:?} >= {limit}");
                     return Err(ttStatus::TT_ERROR_LANE_REGISTER);
                 }
             }
-            match ops[at] {
+            match tagged[at].1 {
                 Op::Sfpload { reg, .. } => check_dst(name, at, reg)?,
                 Op::Sfpstore { reg, at: row, .. } => {
                     check_dst_row(name, at, reg, row)?;

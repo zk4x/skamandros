@@ -310,10 +310,10 @@ impl Kernel {
                 Core::Reader | Core::Writer => &crate::lower::MOVER_PAIRS,
                 Core::Unpack | Core::Math | Core::Pack => &crate::lower::COMPUTE_PAIRS,
             };
-            let mut stream: Vec<(OpId, Op)> = Vec::new();
+            let mut stream: Vec<(OpId, &Op)> = Vec::new();
             for (at, (c, op)) in original.iter().enumerate() {
                 if *c == core && !matches!(op, Op::Semset { .. }) {
-                    stream.push((ids[at], op.clone()));
+                    stream.push((ids[at], op));
                 }
             }
             if stream.is_empty() {
@@ -325,7 +325,7 @@ impl Kernel {
             }
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for (i, (_, op)) in stream.iter().enumerate() {
-                if let Op::VirtJal { target, .. } = *op {
+                if let Op::VirtJal { target, .. } = **op {
                     if let Some(&top) = index_of.get(&target) {
                         if top < i {
                             spans.push((top, i));
@@ -338,25 +338,24 @@ impl Kernel {
             let mut ordered = spans.clone();
             ordered.sort_unstable_by_key(|(top, _)| std::cmp::Reverse(*top));
             for &(top, back) in &ordered {
-                if back >= 3 && matches!(stream[back - 3].1, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }) {
+                if back >= 3 && matches!(*stream[back - 3].1, Op::Incrwc { src_a: 0, src_b: 0, dst: 2 }) {
                     continue;
                 }
                 let v = top.saturating_sub(2);
-                if v >= stream.len() || !matches!(stream[v].1, Op::VirtBne { .. }) || back < 2 {
+                if v >= stream.len() || !matches!(*stream[v].1, Op::VirtBne { .. }) || back < 2 {
                     continue;
                 }
                 let depth = spans.iter().filter(|(t, b)| *t < top && top <= *b).count();
                 let Some(&(index, limit)) = pairs.get(depth) else {
                     continue;
                 };
-                let is_const = v >= 2
-                    && matches!(&stream[v - 2].1, Op::Li { reg, .. } if *reg == index)
-                    && matches!(&stream[v - 1].1, Op::Li { reg, .. } if *reg == limit);
+                let is_const =
+                    v >= 2 && matches!(stream[v - 2].1, Op::Li { reg, .. } if *reg == index) && matches!(stream[v - 1].1, Op::Li { reg, .. } if *reg == limit);
                 if !is_const {
                     continue;
                 }
-                let count = match &stream[v - 1].1 {
-                    Op::Li { value, .. } => *value,
+                let count = match *stream[v - 1].1 {
+                    Op::Li { value, .. } => value,
                     _ => 0,
                 };
                 if count == 0 {
@@ -387,7 +386,7 @@ impl Kernel {
                 }) {
                     continue;
                 }
-                let mut body: Vec<Item> = body_slice.iter().enumerate().map(|(k, (_, op))| Item { at: top + 1 + k, op }).collect();
+                let mut body: Vec<Item> = body_slice.iter().enumerate().map(|(k, (_, op))| Item { at: top + 1 + k, op: *op }).collect();
                 let hoisted = take_prefix(&mut body, Some((index, limit)));
                 if hoisted.is_empty() {
                     continue;

@@ -81,6 +81,22 @@ const VIRTUAL: u16 = 16;
 /// the fused stream.
 impl Kernel {
     pub fn fuse_bodies(&mut self) -> Result<(), ttStatus> {
+        let mut run = 0usize;
+        let mut has_sweep = false;
+        for (_, kind, op) in self.ops_with_kind() {
+            if kind == OpKind::Math && is_row_op(op) {
+                run += 1;
+                if run >= 32 {
+                    has_sweep = true;
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        if !has_sweep {
+            return Ok(());
+        }
         let entries: Vec<(OpId, OpKind, Op)> = self.ops_with_kind().map(|(id, kind, op)| (id, kind, op.clone())).collect();
         let mut stores: BTreeMap<DstId, usize> = BTreeMap::new();
         let mut loads: BTreeMap<DstId, usize> = BTreeMap::new();
