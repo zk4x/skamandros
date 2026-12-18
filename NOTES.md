@@ -15367,3 +15367,12 @@ sweeps and fpu broadcast zero-fill sweeps.
   `refs` with per-op offsets instead of per-op `Vec<DstRef>` allocations and
   `BTreeMap`/`BTreeSet` lookups.
 - fmt/clippy clean; focused fused e2e 1.20s.
+
+### strength_reduce direct linked-list rewrite (2026-12-18)
+
+- `strength_reduce` drops the per-core position/present/writeback layer: it
+  walks the live linked list to build each core's `ROp` stream by id, then
+  writes surviving ops with `at_mut(id)` and unlinks removed ids directly.
+- `strength_reduce_pow2` walks adjacent linked-list ops in place instead of
+  collecting an id vector.
+- fmt/clippy clean; focused fused e2e 1.20s.

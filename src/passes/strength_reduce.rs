@@ -109,7 +109,6 @@ pub(crate) fn writes_mask(op: &Op) -> u32 {
 }
 
 struct ROp {
-    pos: usize,
     id: crate::kernel::OpId,
     op: Op,
     reads: u32,
@@ -606,44 +605,54 @@ fn collect_addi_plans(ops: &[ROp], start: usize, end: usize, live: &Live, core: 
 /// when the literal dies at that use.
 impl Kernel {
     fn strength_reduce_pow2(&mut self) {
-        let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
-        for i in 1..ids.len() {
-            let Op::Li { reg, value } = *self.at(ids[i - 1]) else {
-                continue;
-            };
-            let Op::IArith { op, d, a, b } = *self.at(ids[i]) else {
-                continue;
-            };
-            if b != reg {
-                continue;
+        let mut at = self.head;
+        while !at.is_null() {
+            let next = self.ops[at].next;
+            if next.is_null() {
+                break;
             }
+            let (reg, value) = match *self.at(at) {
+                Op::Li { reg, value } => (reg, value),
+                _ => {
+                    at = next;
+                    continue;
+                }
+            };
+            let Op::IArith { op, d, a, b } = *self.at(next) else {
+                at = next;
+                continue;
+            };
             let (new_op, new_value) = match op {
                 IOp::Mul => (IOp::Sll, value.trailing_zeros()),
                 IOp::Div => (IOp::Srl, value.trailing_zeros()),
                 IOp::Rem => (IOp::And, value.wrapping_sub(1)),
-                _ => continue,
+                _ => {
+                    at = next;
+                    continue;
+                }
             };
-            if !value.is_power_of_two() {
-                continue;
+            if b == reg && value.is_power_of_two() {
+                *self.at_mut(at) = Op::li(reg, new_value);
+                *self.at_mut(next) = Op::i_arith(new_op, d, a, b);
             }
-            *self.at_mut(ids[i - 1]) = Op::li(reg, new_value);
-            *self.at_mut(ids[i]) = Op::i_arith(new_op, d, a, b);
+            at = next;
         }
     }
 
     pub fn strength_reduce(&mut self) {
         self.strength_reduce_pow2();
-        let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
-        let semset: Vec<bool> = self.ops().map(|(_, op)| matches!(op, Op::Semset { .. })).collect();
-        let mut present: Vec<Option<Op>> = vec![None; ids.len()];
-        let mut changed = false;
         for core in [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer] {
-            let mut ops: Vec<ROp> = self
-                .positional()
-                .enumerate()
-                .filter(|(_, (c, op))| *c == core && !matches!(op, Op::Semset { .. }))
-                .map(|(pos, (_, op))| ROp { pos, id: ids[pos], op: op.clone(), reads: reads_mask(op), writes: writes_mask(op) })
-                .collect();
+            let mut ids: Vec<crate::kernel::OpId> = Vec::new();
+            let mut ops: Vec<ROp> = Vec::new();
+            let mut at = self.head;
+            while !at.is_null() {
+                if self.ops[at].kind.core() == Some(core) && !matches!(self.at(at), Op::Semset { .. }) {
+                    let op = self.at(at);
+                    ops.push(ROp { id: at, op: op.clone(), reads: reads_mask(op), writes: writes_mask(op) });
+                    ids.push(at);
+                }
+                at = self.ops[at].next;
+            }
             if ops.is_empty() {
                 continue;
             }
@@ -659,22 +668,13 @@ impl Kernel {
             let runs = blocks(&ops, &succs);
             let max_loops = max_open_loops(&ops, &succs);
             fold_addi_runs(&mut ops, &live, core, max_loops, &runs);
-            for ro in ops {
-                present[ro.pos] = Some(ro.op);
-            }
-            changed = true;
-        }
-        if !changed {
-            return;
-        }
-        for (at, &is_semset) in semset.iter().enumerate() {
-            if is_semset {
-                continue;
-            }
-            if let Some(new_op) = present[at].take() {
-                *self.at_mut(ids[at]) = new_op;
-            } else {
-                self.unlink_op(ids[at]);
+            let mut survivors = ops.into_iter().peekable();
+            for id in ids {
+                if survivors.peek().is_some_and(|ro| ro.id == id) {
+                    *self.at_mut(id) = survivors.next().unwrap().op;
+                } else {
+                    self.unlink_op(id);
+                }
             }
         }
     }
