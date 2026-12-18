@@ -15584,4 +15584,7 @@ global counter exclusion, Li+Sw pair protection, literal preservation, and
 non-candidacy of control/store/config/barrier ops. `algebraics::fold_pow2`
 adjacency loss is only a missed optimization, not a correctness hazard.
 `BASE_GPR = 24` is a Tensix GPR-file index used by `SETDMAREG`/`WRCFG`, not
-RISC-V `s8`; LICM's scalar register pool cannot clobber it.
+RISC-V `s8`; LICM's scalar register pool cannot clobber it. A follow-up
+implicit-register audit found no other out-of-mask GPR reachable by the S-only
+pool: encoder scaffolding touches ZERO/T0-T6/A0/A6 (and known S5), `T3` is
+outside S0-S11, and all other pool S-registers are IR-op-visible.
