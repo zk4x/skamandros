@@ -78,11 +78,17 @@ pub struct Stream {
     /// program that uses any of them saves and restores them around its body,
     /// exactly as a compiled callee would.
     pub(crate) saved: Vec<u8>,
+    /// Which role this stream is, for the `SKAM_TIMELINE` probe's source
+    /// (`0` = no probes). Sites are numbered in emission order, so a dump's
+    /// site number is read back against the compiler's legend line.
+    probe_role: u8,
+    /// Timeline sites emitted so far in this stream.
+    probe_sites: u32,
 }
 
 impl Default for Stream {
     fn default() -> Self {
-        Stream { elems: Vec::new(), tags: Vec::new(), cur_tag: u32::MAX, listing: false, op_text: Vec::new(), saved: Vec::new() }
+        Stream { elems: Vec::new(), tags: Vec::new(), cur_tag: u32::MAX, listing: false, op_text: Vec::new(), saved: Vec::new(), probe_role: 0, probe_sites: 0 }
     }
 }
 
@@ -298,11 +304,111 @@ impl ControlTargets {
     }
 }
 
+/// The loop-body nesting depth the `SKAM_TIMELINE` probe marks, if the
+/// debugger asked for one. Unset means no probes; a value is the depth (0 is
+/// the outermost loop of each role's program).
+///
+/// Probes are silicon-only: a store to the timestamper's command register is
+/// an address `ttsim` does not model, and an unmodelled store is fatal there,
+/// so [`Kernel::encode_both`] emits them only in the card variant. Each probe
+/// is a timestamper event carrying its source (the role) and a site number (a
+/// loop of the program), so a dump reads as a per-iteration timeline: the
+/// deltas say which role is late and by how much, and the role spans alone
+/// cannot (they say only that every role ran the whole kernel).
+fn timeline_depth() -> Option<u32> {
+    static ON: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SKAM_TIMELINE").ok().map(|v| v.trim().parse().unwrap_or(0)))
+}
+
+/// The timestamper's command register (`DebugTimestamper.md`): a store of
+/// `token << 3` appends one 128-bit event stamped with the tile clock.
+const TIMESTAMP_CMD: u32 = 0xFFB1_21FC;
+/// The event number a timeline probe writes. Distinct from the firmware's
+/// START/PUSHED/RETIRED (1..3), WOKE/ACKED (4..5), the mover's list events
+/// (16..22) and the dispatcher's phase marks (source 5, 1..8).
+pub(crate) const TIMELINE_EVENT: u32 = 32;
+/// The synthetic source field a timeline probe carries, one per role. They sit
+/// above the firmware's sources (threads 0..3, mover 3, dispatcher 5) so a dump
+/// reads them apart from the launch's own events.
+const TIMELINE_ROLE_READER: u8 = 6;
+const TIMELINE_ROLE_UNPACK: u8 = 7;
+const TIMELINE_ROLE_MATH: u8 = 8;
+const TIMELINE_ROLE_PACK: u8 = 9;
+const TIMELINE_ROLE_WRITER: u8 = 10;
+
+/// Number of concrete loop spans (back-edge `VirtJal` to an earlier anchor)
+/// containing op position `pos`.
+fn loop_nesting_at(ops: &[(OpId, Op)], pos: usize) -> usize {
+    let mut index_of: HashMap<OpId, usize> = HashMap::new();
+    for (i, (id, _)) in ops.iter().enumerate() {
+        index_of.insert(*id, i);
+    }
+    let mut nesting = 0usize;
+    for (i, (_, op)) in ops.iter().enumerate() {
+        if let Op::VirtJal { target, .. } = *op {
+            if let Some(&top) = index_of.get(&target) {
+                if top < i && top <= pos && pos <= i {
+                    nesting += 1;
+                }
+            }
+        }
+    }
+    nesting
+}
+
+/// Emit one timeline probe at the tail of the loop body that is closing: the
+/// event names `role` and the site, the timestamper stamps the cycle. The two
+/// registers it uses are saved and restored on the stack, so the probe holds
+/// whatever the body left live (a debug tool never trades correctness for a
+/// register guess).
+fn timeline_probe(out: &mut Stream, ops: &[(OpId, Op)], pos: usize) {
+    let Some(depth) = timeline_depth() else {
+        return;
+    };
+    if out.probe_role == 0 || loop_nesting_at(ops, pos) != depth as usize + 1 {
+        return;
+    }
+    let role = out.probe_role;
+    let site = out.probe_sites;
+    out.probe_sites += 1;
+    let token = tt_isa::arch::blackhole::mailbox::trace::token_with(u32::from(role), TIMELINE_EVENT, site);
+    // The legend: a dump prints site numbers, and this line is what names one.
+    eprintln!("[timeline] site {site}: {} loop at depth {depth} (token {token:#x})", timeline_role_name(role));
+    out.rv(rv::addi(reg::SP, reg::SP, -16));
+    out.rv(rv::sw(reg::A1, reg::SP, 0));
+    out.rv(rv::sw(reg::A2, reg::SP, 4));
+    out.li(reg::A1, TIMESTAMP_CMD);
+    out.li(reg::A2, token << 3);
+    out.rv(rv::sw(reg::A2, reg::A1, 0));
+    out.rv(rv::lw(reg::A1, reg::SP, 0));
+    out.rv(rv::lw(reg::A2, reg::SP, 4));
+    out.rv(rv::addi(reg::SP, reg::SP, 16));
+}
+
+fn timeline_role_name(role: u8) -> &'static str {
+    match role {
+        6 => "reader",
+        7 => "unpack",
+        8 => "math",
+        9 => "pack",
+        10 => "writer",
+        other => {
+            let _ = other;
+            "unknown"
+        }
+    }
+}
+
 /// Record the op being emitted: its listing tag, its text and its control targets.
-fn begin_op(out: &mut Stream, targets: &mut ControlTargets, index: usize, id: OpId, op: &Op) {
+fn begin_op(out: &mut Stream, targets: &mut ControlTargets, index: usize, id: OpId, op: &Op, ops: &[(OpId, Op)]) {
     out.cur_tag = index as u32;
     out.note(index, op);
     targets.record(id, out);
+    if let Op::VirtJal { target, .. } = *op
+        && targets.at.contains_key(&target)
+    {
+        timeline_probe(out, ops, index);
+    }
 }
 
 /// Report a refusal the way every encoder does: the status's name and the
@@ -557,6 +663,11 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     if ops.is_empty() {
         return Ok(());
     }
+    out.probe_role = if matches!(core, Core::Reader) {
+        TIMELINE_ROLE_READER
+    } else {
+        TIMELINE_ROLE_WRITER
+    };
     // The mover's request temporaries come from the callee-saved bank too (a
     // request that resolves its page through the launch's channel table needs
     // more registers than the caller-saved set has), so its run is bracketed.
@@ -606,7 +717,7 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     let mut targets = ControlTargets::for_ops(&ops);
     out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
-        begin_op(out, &mut targets, index, *id, op);
+        begin_op(out, &mut targets, index, *id, op, &ops);
         if encode_int(op, out, &mut targets, m.core_info())? {
             continue;
         }
@@ -1009,6 +1120,7 @@ fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core
     if ops.is_empty() {
         return Ok(());
     }
+    out.probe_role = TIMELINE_ROLE_UNPACK;
     // The kernel startup zeroes both `Src` banks before the first unpack:
     // tt-metal's decoded trisc0 begins with `ttzerosrc 0,0,1,3`
     // (`compute_kernel_hw_startup`/`tile_regs_acquire`). It is the unpack
@@ -1063,6 +1175,11 @@ fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core
         if targets.loop_head(*id) || targets.loop_ends.contains(id) {
             state.cfg = [None, None];
             state.override_set = None;
+        }
+        if let Op::VirtJal { target, .. } = *op {
+            if targets.at.contains_key(&target) {
+                timeline_probe(out, ops, index);
+            }
         }
         if encode_int(op, out, &mut targets, core_info)? {
             continue;
@@ -1865,11 +1982,12 @@ fn encode_math(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
     if ops.is_empty() {
         return Ok(());
     }
+    out.probe_role = TIMELINE_ROLE_MATH;
     alu_acc_ctrl(out, dst_is_16_bit)?;
     let mut targets = ControlTargets::for_ops(ops);
     out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
-        begin_op(out, &mut targets, index, *id, op);
+        begin_op(out, &mut targets, index, *id, op, ops);
         if encode_int(op, out, &mut targets, core_info)? {
             continue;
         }
@@ -2302,6 +2420,7 @@ fn encode_pack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
     if ops.is_empty() {
         return Ok(());
     }
+    out.probe_role = TIMELINE_ROLE_PACK;
     // The `ThreadConfig` entries come first, as at the start of every tt-metal
     // kernel: `CFG_STATE_ID` decides which `Config` bank later writes land in, so
     // no config store may race with them.
@@ -2338,6 +2457,11 @@ fn encode_pack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
         if targets.loop_head(*id) {
             last_acc = None;
             last_offset = None;
+        }
+        if let Op::VirtJal { target, .. } = *op {
+            if targets.at.contains_key(&target) {
+                timeline_probe(out, ops, index);
+            }
         }
         if encode_int(op, out, &mut targets, core_info)? {
             continue;
