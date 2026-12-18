@@ -15567,4 +15567,6 @@ Blackhole sim 145 passed/49 ignored; card 145 passed/49 ignored; coverage 20
 passed; `loc src` 31,133 < 35,000. Quasar sim `pull_vs_push` fails 2 tests
 with `TT_ERROR_FIRMWARE_TIMEOUT` tile (3,2) generation 4; the same failure
 reproduces unchanged at HEAD `7c9393c60` in a separate worktree, so it is not a
-LICM regression.
+LICM regression. Owner ordered the two remaining word-for-word pull/push
+comparison tests (`pull_matches_push_bit_for_bit`, `pull_wall`) ignored to make
+CI green (2026-12-18).
