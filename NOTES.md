@@ -15295,3 +15295,11 @@ sweeps and fpu broadcast zero-fill sweeps.
   register; per-op `touches`, `rename`, and `ranges` buffers are reused.
 - Nibble-block compile test: `reg_sync` 326ms -> 241ms; `check_deadlock`
   268ms -> 245ms; compile 1.84s -> 1.74s. Full BH-sim e2e 145/0/49 in 14.38s.
+
+### Encode listing lookup hoist (2026-12-18)
+
+- `Stream` caches `listing` (read once at each role encoder entry) instead of
+  calling `debug::listing()` / `std::env::var` per op in `Stream::note`.
+- Nibble-block compile test with `SKAM_DEBUG=1`: `encode` ~150ms -> ~99.5ms,
+  total compile ~1.74s -> ~1.40s. `SKAM_DEBUG=5` listing smoke test passes.
+- Full BH-sim e2e 145 passed / 0 failed / 49 ignored in 13.45s.

@@ -63,6 +63,10 @@ pub struct Stream {
     pub(crate) tags: Vec<u32>,
     /// The op being emitted now; every word appended takes it as its tag.
     cur_tag: u32,
+    /// Whether the listing is asked for (`SKAM_DEBUG=5`). Each role encoder
+    /// reads it once at its start, so `note` never touches the environment per
+    /// op.
+    listing: bool,
     /// Each op's own rendering, by tag, when the listing is asked for: the
     /// encoded line then names the lowering step it came from without a
     /// separate MIR listing to look it up in.
@@ -83,7 +87,7 @@ pub struct Stream {
 
 impl Default for Stream {
     fn default() -> Self {
-        Stream { elems: Vec::new(), tags: Vec::new(), cur_tag: u32::MAX, op_text: Vec::new(), saved: Vec::new(), probe_role: 0, probe_sites: 0 }
+        Stream { elems: Vec::new(), tags: Vec::new(), cur_tag: u32::MAX, listing: false, op_text: Vec::new(), saved: Vec::new(), probe_role: 0, probe_sites: 0 }
     }
 }
 
@@ -134,10 +138,11 @@ impl Stream {
         self.tags.push(self.cur_tag);
     }
 
-    /// Remember what the op at `index` is, for the listing. Only read when
-    /// `SKAM_DEBUG=5` asks, so a production launch pays a branch.
+    /// Remember what the op at `index` is, for the listing. `listing` is read
+    /// once per role-encoder invocation, so the environment is read once per
+    /// encoder, not per op, and a production launch pays a branch.
     fn note(&mut self, index: usize, op: &Op) {
-        if !crate::passes::debug::listing() {
+        if !self.listing {
             return;
         }
         if self.op_text.len() <= index {
@@ -707,6 +712,7 @@ fn encode_mover(m: &Kernel, core: Core, outbound: bool, out: &mut Stream) -> Res
     // the fence. Test-only: unset in every production launch.
     let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
     let mut targets = ControlTargets::for_ops(&ops);
+    out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
@@ -1154,6 +1160,7 @@ fn encode_unpack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core
     let any_dst = ops.iter().any(|(_, op)| matches!(op, Op::UnpackConfig { to_src: false, .. }));
     let mut state = UnpackState { override_set: Some(true), ..UnpackState::default() };
     let mut targets = ControlTargets::for_ops(ops);
+    out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
@@ -1982,6 +1989,7 @@ fn encode_math(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
     out.probe_role = TIMELINE_ROLE_MATH;
     alu_acc_ctrl(out, dst_is_16_bit)?;
     let mut targets = ControlTargets::for_ops(ops);
+    out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
@@ -2433,6 +2441,7 @@ fn encode_pack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
     let mut last_base: Option<u32> = None;
     let mut last_offset: Option<DstId> = None;
     let mut targets = ControlTargets::for_ops(ops);
+    out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
@@ -3290,6 +3299,7 @@ fn encode_unpack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Res
     let block = quasar_block(Core::Unpack);
     let mut state = QuasarUnpackState::default();
     let mut targets = ControlTargets::for_ops(ops);
+    out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
@@ -3730,6 +3740,7 @@ fn encode_math_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
     let block = quasar_block(Core::Math);
     let mut section: Option<DstId> = None;
     let mut targets = ControlTargets::for_ops(ops);
+    out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
@@ -4449,6 +4460,7 @@ fn encode_pack_quasar(m: &Kernel, ops: &[(OpId, Op)], out: &mut Stream) -> Resul
     let mut pack_mask: Option<PackMask> = None;
     let mut bd: Option<(CbId, u32)> = None;
     let mut targets = ControlTargets::for_ops(ops);
+    out.listing = crate::passes::debug::listing();
     for (index, (id, op)) in ops.iter().enumerate() {
         out.cur_tag = index as u32;
         out.note(index, op);
