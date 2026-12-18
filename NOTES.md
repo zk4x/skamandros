@@ -15383,3 +15383,12 @@ sweeps and fpu broadcast zero-fill sweeps.
   arrays: it scans `ops_with_kind`, tracks symbolic targets and raw forward
   branches by `OpId`, keeps runs keyed by `OpId`, and writes/unlinks directly.
 - fmt/clippy clean; full BH-sim e2e 145/0/49 in 13.41s.
+
+### alloc: remove obsolete sweep-fusion machinery (2026-12-18)
+
+- `fuse_bodies` has been a structural no-op since `lower` began emitting counted
+  row loops directly; its legacy snapshot/sweep/linear-scan/spill helpers are
+  deleted. The pass entry point remains in pass order for signature/order
+  stability.
+- `src/passes/alloc.rs`: 1,019 -> 504 Rust code lines; `loc src`: 31,801 ->
+  31,286. Full BH-sim e2e 145/0/49 in 12.47s; fmt/clippy clean.
