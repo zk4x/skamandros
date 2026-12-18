@@ -15577,3 +15577,11 @@ mover encoder emits `lw s5, t5, seeded` outside the IR before each op, so the
 `used` mask cannot see S5; a mover program with no IR S5 use could assign a
 hoisted `Li` to S5 and rebase the NoC completion counter. Removed S5 from the
 fresh pool; pool and destination exclusion now match.
+
+Post-LICM pattern audit (2026-12-18): `unpack_context`, `reg_sync`, `deadlock`,
+and `cse` adjacency/literal recognizers are protected by anchor-only insertion,
+global counter exclusion, Li+Sw pair protection, literal preservation, and
+non-candidacy of control/store/config/barrier ops. `algebraics::fold_pow2`
+adjacency loss is only a missed optimization, not a correctness hazard.
+`BASE_GPR = 24` is a Tensix GPR-file index used by `SETDMAREG`/`WRCFG`, not
+RISC-V `s8`; LICM's scalar register pool cannot clobber it.
