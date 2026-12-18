@@ -15332,3 +15332,10 @@ sweeps and fpu broadcast zero-fill sweeps.
 - `peephole`: `copy_prop_run` reuses per-register scratch vectors across
   `optimize_run` iterations and skips the call when no deletable move exists.
 - fmt/clippy clean; full BH-sim e2e 145 passed / 0 failed / 49 ignored in 13.95s.
+
+### machine_peephole Reader-only clones (2026-12-18)
+
+- `machine_peephole` no longer snapshots all five cores: it borrows the kernel
+  once to mark symbolic targets, clones only Reader ops for optimization, and
+  keeps Reader `(position, OpId)` candidates for writeback.
+- fmt/clippy clean; focused fused e2e 1.35s; full BH-sim e2e 145/0/49 in 14.32s.

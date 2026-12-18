@@ -530,14 +530,30 @@ impl Kernel {
     /// Reader-only local peepholes, called from the strength-reduce stage.
     pub fn machine_peephole(&mut self) -> Result<(), ttStatus> {
         let ids: Vec<crate::kernel::OpId> = self.ops().map(|(id, _)| id).collect();
-        let original = self.snapshot();
         let fence = std::env::var_os("SKAM_NO_FENCE").is_none();
-        let reader: Vec<(usize, &Op)> = original
-            .iter()
-            .enumerate()
-            .filter(|(_, (core, op))| *core == Core::Reader && !matches!(op, Op::Semset { .. }))
-            .map(|(at, (_, op))| (at, op))
-            .collect();
+        let mut targeted: Vec<bool> = vec![false; ids.len()];
+        let max_id = ids.iter().map(|id| usize::from(*id)).max().unwrap_or(0);
+        let mut pos_of: Vec<usize> = vec![usize::MAX; max_id + 1];
+        for (at, id) in ids.iter().enumerate() {
+            pos_of[usize::from(*id)] = at;
+        }
+        let mut reader: Vec<(usize, Op)> = Vec::new();
+        let mut candidates: Vec<(usize, crate::kernel::OpId)> = Vec::new();
+        for (at, (core, op)) in self.positional().enumerate() {
+            match op {
+                Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } | Op::VirtJal { target, .. } => {
+                    let at = pos_of.get(usize::from(*target)).copied().unwrap_or(usize::MAX);
+                    if at != usize::MAX {
+                        targeted[at] = true;
+                    }
+                }
+                _ => {}
+            }
+            if core == Core::Reader && !matches!(op, Op::Semset { .. }) {
+                reader.push((at, op.clone()));
+                candidates.push((at, ids[at]));
+            }
+        }
         if reader.is_empty() {
             return Ok(());
         }
@@ -573,7 +589,7 @@ impl Kernel {
                             reader[i].0
                         )));
                     }
-                    let n = op_words(reader[next].1, fence)?;
+                    let n = op_words(&reader[next].1, fence)?;
                     prefix.push(*prefix.last().unwrap() + n);
                 }
                 let off = start_off + prefix[start_off..].partition_point(|&s| s < target_sum);
@@ -596,36 +612,20 @@ impl Kernel {
         // `addi x0,x0,0` and would otherwise look removable). Raw forward
         // branches are tracked by position and recomputed below, so their
         // targets may still be rewritten or dropped as dead code.
-        let mut targeted: Vec<bool> = vec![false; ids.len()];
-        let max_id = ids.iter().map(|id| usize::from(*id)).max().unwrap_or(0);
-        let mut pos_of: Vec<usize> = vec![usize::MAX; max_id + 1];
-        for (at, id) in ids.iter().enumerate() {
-            pos_of[usize::from(*id)] = at;
-        }
-        for (_, op) in original.iter() {
-            match op {
-                Op::VirtBne { target, .. } | Op::VirtBgeu { target, .. } | Op::VirtJal { target, .. } => {
-                    let at = pos_of.get(usize::from(*target)).copied().unwrap_or(usize::MAX);
-                    if at != usize::MAX {
-                        targeted[at] = true;
-                    }
-                }
-                _ => {}
-            }
-        }
+        //
         // Split into straight runs and optimize each; control markers and
         // symbolic targets stay put.
         let mut optimized: Vec<(usize, Op)> = Vec::with_capacity(reader.len());
         let mut run: Vec<(usize, Op)> = Vec::new();
         for (pos, op) in reader {
-            if is_barrier(op) || targeted[pos] {
+            if is_barrier(&op) || targeted[pos] {
                 if !run.is_empty() {
                     optimize_run(&mut run);
                     optimized.append(&mut run);
                 }
-                optimized.push((pos, op.clone()));
+                optimized.push((pos, op));
             } else {
-                run.push((pos, op.clone()));
+                run.push((pos, op));
             }
         }
         if !run.is_empty() {
@@ -683,14 +683,11 @@ impl Kernel {
         for (pos, op) in optimized {
             by_pos[pos] = Some(op);
         }
-        for (at, (core, op)) in original.into_iter().enumerate() {
-            if !(core == Core::Reader && !matches!(op, Op::Semset { .. })) {
-                continue;
-            }
+        for (at, id) in candidates {
             if let Some(new_op) = by_pos[at].take() {
-                *self.at_mut(ids[at]) = new_op;
+                *self.at_mut(id) = new_op;
             } else {
-                self.unlink_op(ids[at]);
+                self.unlink_op(id);
             }
         }
         if let Some(pos) = by_pos.iter().position(|op| op.is_some()) {
