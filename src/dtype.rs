@@ -179,14 +179,6 @@ impl Span {
         self.0.1
     }
 
-    pub fn x_mut(&mut self) -> &mut Extent {
-        &mut self.0.0
-    }
-
-    pub fn y_mut(&mut self) -> &mut Extent {
-        &mut self.0.1
-    }
-
     /// Every core on both axes: `[.., ..]`.
     pub fn whole() -> Span {
         Span::new(Extent::Whole, Extent::Whole)

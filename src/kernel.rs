@@ -427,17 +427,6 @@ impl Kernel {
         self.head.is_null()
     }
 
-    /// The `i`-th op in program order.
-    fn nth_id(&self, i: usize) -> OpId {
-        let mut id = self.head;
-        for _ in 0..i {
-            assert!(!id.is_null(), "position {i} is past the end of the program");
-            id = self.ops[id].next;
-        }
-        assert!(!id.is_null(), "position {i} is past the end of the program");
-        id
-    }
-
     /// Append `op` to the list and return its id.
     pub fn push(&mut self, kind: impl Into<OpKind>, op: Op) {
         self.push_id(kind, op);
@@ -474,36 +463,6 @@ impl Kernel {
     /// pass code has always read (`for (core, op) in m.iter()`).
     pub fn iter(&self) -> impl Iterator<Item = (Core, &Op)> + '_ {
         self.positional()
-    }
-
-    /// Append `ops`, in order.
-    pub fn push_many(&mut self, ops: Vec<(Core, Op)>) {
-        for (core, op) in ops {
-            self.push(core, op);
-        }
-    }
-
-    /// Insert `ops` at program position `i`, in order.
-    pub fn splice_at(&mut self, i: usize, ops: Vec<(Core, Op)>) {
-        if i == self.len() {
-            for (core, op) in ops {
-                self.push(core, op);
-            }
-            return;
-        }
-        let next = self.nth_id(i);
-        let mut prev = self.ops[next].prev;
-        for (core, op) in ops {
-            let id = self.ops.push(OpLinked { prev, next: OpId::NULL, kind: core.into(), op });
-            if prev.is_null() {
-                self.head = id;
-            } else {
-                self.ops[prev].next = id;
-            }
-            self.ops[id].next = next;
-            self.ops[next].prev = id;
-            prev = id;
-        }
     }
 
     /// The core that runs the op `id`.
@@ -564,29 +523,6 @@ impl Kernel {
         } else {
             self.ops[next].prev = prev;
         }
-    }
-
-    /// Every op from program position `i` on, removed, in order.
-    pub fn drain_from(&mut self, i: usize) -> Vec<(Core, Op)> {
-        if i == self.len() {
-            return Vec::new();
-        }
-        let first = self.nth_id(i);
-        let tail = self.ops[first].prev;
-        self.tail = tail;
-        if tail.is_null() {
-            self.head = OpId::NULL;
-        } else {
-            self.ops[tail].next = OpId::NULL;
-        }
-        let mut out = Vec::new();
-        let mut id = first;
-        while !id.is_null() {
-            let next = self.ops[id].next;
-            out.push((self.core_of(id), self.ops[id].op.clone()));
-            id = next;
-        }
-        out
     }
 
     /// Move an existing op after `at`, preserving its id and slab entry.

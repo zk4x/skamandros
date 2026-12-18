@@ -39,14 +39,6 @@ impl Kernel {
     }
 }
 
-/// Lowering now emits counted row loops directly, so the old 32-row sweep
-/// fusion pass has no work left; the entry point stays in the pass order.
-impl Kernel {
-    pub fn fuse_bodies(&mut self) -> Result<(), ttStatus> {
-        Ok(())
-    }
-}
-
 /// One register's live range over the machine order: the first op that writes
 /// it and the last op that touches it.
 fn ranges<Id: Copy + Ord + std::hash::Hash>(m: &Kernel, mut touched: impl FnMut(&Op, &mut Vec<(Id, bool)>)) -> BTreeMap<Id, (usize, usize)> {

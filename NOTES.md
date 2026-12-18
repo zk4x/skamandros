@@ -15392,3 +15392,13 @@ sweeps and fpu broadcast zero-fill sweeps.
   stability.
 - `src/passes/alloc.rs`: 1,019 -> 504 Rust code lines; `loc src`: 31,801 ->
   31,286. Full BH-sim e2e 145/0/49 in 12.47s; fmt/clippy clean.
+
+### deadlock borrow refactor + dead-code removal (2026-12-18)
+
+- `deadlock::Role` now borrows `&Kernel` and stores only role op ids; the role
+  programs are not cloned per check, and the PC-relative branches share one
+  dispatch arm. `stream_budget` borrows the role stream directly.
+- Deleted verified-dead `Kernel::push_many`/`splice_at`/`drain_from`/`nth_id`,
+  `Span::x_mut`/`y_mut`, and the no-op `alloc::fuse_bodies` pass entry.
+- `loc src`: 31,286 -> 31,194 code lines. Full BH-sim e2e 145/0/49 in 13.53s;
+  fmt/clippy clean.

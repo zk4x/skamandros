@@ -39,9 +39,10 @@ struct CbCounters {
 
 /// One role's program counter and the integer registers its scalar and
 /// control ops have written.
-struct Role {
+struct Role<'a> {
+    kernel: &'a Kernel,
     core: Core,
-    ops: Vec<Op>,
+    ids: Vec<OpId>,
     /// Stable `OpId` of each op's branch target to its role-stream position.
     targets: HashMap<OpId, usize>,
     pc: usize,
@@ -78,14 +79,13 @@ const ARG_SCALE: u32 = 4;
 /// counts enclosing each op. Counts come from the concrete counted-loop open
 /// `li index,0; li limit,count`; a runtime bound (a scalar-computed limit)
 /// counts one trip, matching the model's old runtime-bound budget.
-fn stream_budget(stream: &[(OpId, Op)]) -> u64 {
-    let mut index_of: HashMap<OpId, usize> = HashMap::new();
-    for (i, (id, _)) in stream.iter().enumerate() {
-        index_of.insert(*id, i);
-    }
+fn stream_budget(k: &Kernel, core: Core) -> (u64, Vec<OpId>) {
+    let stream: Vec<(OpId, &Op)> =
+        k.ops_with_kind().filter(|(_, kind, op)| *kind == core.into() && !matches!(op, Op::Semset { .. })).map(|(id, _, op)| (id, op)).collect();
+    let index_of: HashMap<OpId, usize> = stream.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
     let mut spans: Vec<(usize, usize, u64)> = Vec::new();
     for (i, (_, op)) in stream.iter().enumerate() {
-        let Op::VirtJal { target, .. } = *op else {
+        let Op::VirtJal { target, .. } = **op else {
             continue;
         };
         let Some(&top) = index_of.get(&target) else {
@@ -95,24 +95,25 @@ fn stream_budget(stream: &[(OpId, Op)]) -> u64 {
             continue;
         }
         let v = top.saturating_sub(2);
-        let (start, count) = if v >= 2 && matches!(&stream[v - 2].1, Op::Li { value: 0, .. }) && matches!(&stream[v - 1].1, Op::Li { .. }) {
-            let count = match &stream[v - 1].1 {
-                Op::Li { value, .. } => u64::from(*value).max(1),
+        let (start, count) = if v >= 2 && matches!(*stream[v - 2].1, Op::Li { value: 0, .. }) && matches!(*stream[v - 1].1, Op::Li { .. }) {
+            let count = match *stream[v - 1].1 {
+                Op::Li { value, .. } => u64::from(value).max(1),
                 _ => 1,
             };
             (v - 2, count)
-        } else if v >= 1 && matches!(&stream[v - 1].1, Op::Li { value: 0, .. }) {
+        } else if v >= 1 && matches!(*stream[v - 1].1, Op::Li { value: 0, .. }) {
             (v - 1, 1)
         } else {
             (v, 1)
         };
-        let end = if i + 1 < stream.len() && matches!(&stream[i + 1].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
+        let end = if i + 1 < stream.len() && matches!(*stream[i + 1].1, Op::Addi { d: 0, s: 0, imm: 0 }) {
             i + 1
         } else {
             i
         };
         spans.push((start, end, count));
     }
+    let len = stream.len();
     let mut events: Vec<(usize, bool, u64)> = Vec::new();
     for &(start, end, count) in &spans {
         events.push((start, true, count));
@@ -142,10 +143,10 @@ fn stream_budget(stream: &[(OpId, Op)]) -> u64 {
         }
         product = active.iter().fold(1u64, |n, &count| n.saturating_mul(count));
     }
-    if prev < stream.len() {
-        budget = budget.saturating_add(product.saturating_mul((stream.len() - prev) as u64));
+    if prev < len {
+        budget = budget.saturating_add(product.saturating_mul((len - prev) as u64));
     }
-    budget
+    (budget, stream.into_iter().map(|(id, _)| id).collect())
 }
 
 /// A register's value; `x0` is always zero.
@@ -220,23 +221,23 @@ fn iarith_of(regs: &[Option<u32>; 32], op: crate::kernel::IOp, a: u8, b: u8) -> 
     })
 }
 
-impl Role {
+impl<'a> Role<'a> {
     /// The op the role is about to run, if any.
     fn current(&self) -> Option<Op> {
-        self.ops.get(self.pc).cloned()
+        self.ids.get(self.pc).map(|id| self.kernel.at(*id).clone())
     }
 
-    fn new(m: &Kernel, core: Core, reg_trips: u32) -> Self {
-        let tagged: Vec<(OpId, Op)> = m.stream_with_ids(core).collect();
-        let budget = stream_budget(&tagged);
-        let mut targets = HashMap::new();
-        for (i, (id, _)) in tagged.iter().enumerate() {
-            targets.insert(*id, i);
-        }
-        let ops: Vec<Op> = tagged.into_iter().map(|(_, op)| op).collect();
+    fn op(&self, at: usize) -> &'a Op {
+        self.kernel.at(self.ids[at])
+    }
+
+    fn new(m: &'a Kernel, core: Core, reg_trips: u32) -> Self {
+        let (budget, ids) = stream_budget(m, core);
+        let targets: HashMap<OpId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         Self {
+            kernel: m,
             core,
-            ops,
+            ids,
             targets,
             pc: 0,
             reg_trips,
@@ -251,10 +252,11 @@ impl Role {
 
     /// One op. `false` means it is not runnable right now.
     fn step(&mut self, pace: &mut Pace) -> bool {
-        let Some(op) = self.ops.get(self.pc) else {
+        let Some(&id) = self.ids.get(self.pc) else {
             self.done = true;
             return false;
         };
+        let op = self.kernel.at(id);
         // Any register the op writes is unknown again until the modeled arms
         // below compute it: a `Lw` or a CB macro's scratch sits between a
         // literal and a branch, and keeping the old value made a spin on that
@@ -323,33 +325,14 @@ impl Role {
                 self.pc = target_of(&self.targets, self.pc, target);
                 true
             }
-            Op::Bne { a, b, imm } => {
+            Op::Bne { a, b, imm } | Op::Beq { a, b, imm } | Op::Bltu { a, b, imm } | Op::Bgeu { a, b, imm } => {
                 let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => self.taken.insert(self.pc),
-                };
-                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
-                true
-            }
-            Op::Beq { a, b, imm } => {
-                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => self.taken.insert(self.pc),
-                };
-                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
-                true
-            }
-            Op::Bltu { a, b, imm } => {
-                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
-                    (Some(a), Some(b)) => a < b,
-                    _ => self.taken.insert(self.pc),
-                };
-                self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
-                true
-            }
-            Op::Bgeu { a, b, imm } => {
-                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
-                    (Some(a), Some(b)) => a >= b,
+                    (Some(a), Some(b)) => match op {
+                        Op::Bne { .. } => a != b,
+                        Op::Beq { .. } => a == b,
+                        Op::Bltu { .. } => a < b,
+                        _ => a >= b,
+                    },
                     _ => self.taken.insert(self.pc),
                 };
                 self.pc = if take { pc_offset_of(self.pc, imm) } else { self.pc + 1 };
@@ -664,12 +647,9 @@ fn provides(waits: Waits, op: &Op) -> bool {
 /// The next op in `role`'s stream that provides `waits`, wrapping through the
 /// role's loops: `(index, wrapped)`.
 fn next_provider(role: &Role, from: usize, waits: Waits) -> Option<(usize, bool)> {
-    if role.ops.is_empty() {
-        return None;
-    }
-    for step in 0..role.ops.len() {
-        let at = (from + step) % role.ops.len();
-        if provides(waits, &role.ops[at]) {
+    for step in 0..role.ids.len() {
+        let at = (from + step) % role.ids.len();
+        if provides(waits, role.op(at)) {
             return Some((at, at < from));
         }
     }
@@ -743,7 +723,7 @@ fn report_waits(roles: &[Role]) {
                 op = op,
                 provcore = roles[provider].core,
                 at = at,
-                prov = roles[provider].ops[at],
+                prov = roles[provider].op(at),
                 want = want.name(),
                 wrapped = if wrapped { " (next iteration)" } else { "" },
             );
@@ -779,7 +759,7 @@ fn report_waits(roles: &[Role]) {
                 want = want.name(),
                 pcore = roles[provider].core,
                 at = at,
-                prov = roles[provider].ops[at],
+                prov = roles[provider].op(at),
                 wrapped = if wrapped { " (next iteration)" } else { "" },
             );
         }
@@ -811,14 +791,14 @@ fn stalled_of(m: &Kernel) -> Result<(), Vec<(Core, Option<Op>)>> {
 /// What one role simulation run ended in: whether every role ran to its end,
 /// each unfinished role's current op, and the stalled role programs (the pc every role stopped at, which is what [`report_waits`]
 /// must read — a fresh [`Role::new`] sits at pc 0 and names the wrong ops).
-struct Drive {
+struct Drive<'a> {
     finished: bool,
     blocked: Vec<(Core, Option<Op>)>,
-    roles: Vec<Role>,
+    roles: Vec<Role<'a>>,
 }
 
 /// Step the roles to completion or to a no-progress pass.
-fn drive(m: &Kernel, reg_trips: u32) -> Drive {
+fn drive(m: &Kernel, reg_trips: u32) -> Drive<'_> {
     let cores = [Core::Reader, Core::Unpack, Core::Math, Core::Pack, Core::Writer];
     let mut roles: Vec<Role> = cores.iter().map(|&c| Role::new(m, c, reg_trips)).collect();
     let mut pace = Pace::new(m);
@@ -832,7 +812,7 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive {
             if role.done {
                 continue;
             }
-            if role.pc >= role.ops.len() {
+            if role.pc >= role.ids.len() {
                 role.done = true;
                 continue;
             }
@@ -848,11 +828,11 @@ fn drive(m: &Kernel, reg_trips: u32) -> Drive {
             if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
                 eprintln!("pace: {pace:?}");
                 for role in &roles {
-                    eprintln!("pace: {:?} at op {} of {}", role.core, role.pc, role.ops.len());
+                    eprintln!("pace: {:?} at op {} of {}", role.core, role.pc, role.ids.len());
                     let from = role.pc.saturating_sub(4);
-                    let to = (role.pc + 6).min(role.ops.len());
+                    let to = (role.pc + 6).min(role.ids.len());
                     for at in from..to {
-                        eprintln!("pace:   {} {} {:?}", at, if at == role.pc { "->" } else { "  " }, role.ops[at]);
+                        eprintln!("pace:   {} {} {:?}", at, if at == role.pc { "->" } else { "  " }, role.op(at));
                     }
                 }
             }

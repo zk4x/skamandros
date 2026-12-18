@@ -91,10 +91,6 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     if dst_dump {
         print_sfp_dsts("after lower", &machine);
     }
-    timed!("fuse_bodies", machine.len(), machine.fuse_bodies()?);
-    if dst_dump {
-        print_sfp_dsts("after fuse_bodies", &machine);
-    }
     timed!("licm", machine.len(), machine.licm()?);
     timed!("unpack_context", machine.len(), machine.unpack_context());
     timed!("strength_reduce", machine.len(), machine.strength_reduce());
