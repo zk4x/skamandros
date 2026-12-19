@@ -15617,3 +15617,27 @@ handshake/edge/init dumps, and the deadlock wait-graph/cycle report
 `SKAM_LOG_FOLD` stays omitted: it belonged to the pre-rewrite unfold tracing
 and was the least critical diagnostic. Host `words_bf8` compile exercises the
 restored switches; full `run_ci.sh` green, `loc src` 31,575 (< 35,000).
+
+### Block-MOP matmul waits for staged operands before its first unpack (2026-12-19)
+
+`lower/fpu.rs::matmul_block_mop` now receives `stage_a`/`stage_b` and calls
+`wait_staged(m, cb_a, stage_a, cb_b, stage_b)` before unpacking. The block-MOP
+matmul path bypassed the staged-wait that the non-MOP matmul path already
+emitted, so a data-ready flag could be consumed before the staging copy had
+completed. Gate `gates_bcast_f2_pages2_heads48`: values 0 over tolerance, worst
+within peak; hot average **41.40 us** against the **48.7403 us** bound (card).
+The fix is in the lowering at the first unpack: MVMUL uses staged operands
+exactly like the other matmul path, so the wait belongs before both unpack
+configurations.
+
+### Verify: seed runtime loops by minimum prefix deficit (2026-12-19)
+
+`passes/verify.rs::walk` previously credited a loop body's carried page count
+as the maximum `Wait` on each cb, independent of pushes. That over-seeded a
+body whose `Push` precedes its `Wait`, so `%bsm`'s push/wait body accumulated
+a phantom page per enclosing trip and legal programs with runtime-bound loops
+were refused. The body is now scanned in program order with a running
+push-minus-wait balance per cb; only the most negative prefix (the minimum
+prefix deficit) seeds pages, and only when positive. `AttentionRows` compiles.
+The cb-end imbalance diagnostic also names the buffer declaration and depth so
+the failing ring is readable directly.

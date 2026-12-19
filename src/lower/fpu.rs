@@ -1858,9 +1858,11 @@ pub(super) fn matmul_tile_quasar(
 pub(super) fn matmul_block_mop(
     m: &mut Kernel,
     cb_a: CbId,
+    stage_a: bool,
     page_a: u32,
     extra_a: Option<u8>,
     cb_b: CbId,
+    stage_b: bool,
     page_b: u32,
     extra_b: Option<u8>,
     acc_regs: &[DstId],
@@ -1884,6 +1886,7 @@ pub(super) fn matmul_block_mop(
     // loop both repeats the work per product and lands config writes between a
     // streaming `MOP` and the next step's base pair.
     let mut cfg_cache: [Option<Op>; 2] = [None, None];
+    wait_staged(m, cb_a, stage_a, cb_b, stage_b);
     for (unit, dtype, haloize) in [(1u8, dt_a, false), (0u8, dt_b, b_transpose)] {
         // `configure_unpack_AB` (`cunpack_common.h:799-812`): the ch1
         // destination counter is enabled for unpacker 0 only, and the face
@@ -2419,9 +2422,11 @@ pub(super) fn lower_one(
                     matmul_block_mop(
                         m,
                         cb_a,
+                        stage_a,
                         page_a,
                         extra_a,
                         cb_b,
+                        stage_b,
                         page_b,
                         extra_b,
                         &acc_regs,
