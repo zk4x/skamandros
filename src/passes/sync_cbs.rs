@@ -1990,6 +1990,28 @@ impl Kernel {
         self.insert_accesses(&mut p)?;
         self.coalesce_bodies(&mut p)?;
         self.apply_edits(p)?;
+        if std::env::var_os("SKAM_LOG_SYNC").is_some() {
+            // The circular-buffer operations as they stand after coalescing: one line per cb
+            // access and per wait/reserve/push/pop, in program order.
+            for (id, op) in self.ops() {
+                match *op {
+                    Op::Wait { .. } | Op::Reserve { .. } | Op::Push { .. } | Op::Pop { .. } => {
+                        eprintln!("sync_cbs: {id} {op:?} ({:?})", None::<&String>);
+                    }
+                    Op::VirtLoop { bound, .. } => {
+                        eprintln!("sync_cbs: {id} LOOP bound {:?}", self.const_i32(bound))
+                    }
+                    Op::VirtEndLoop => eprintln!("sync_cbs: {id} ENDLOOP"),
+                    Op::Load { .. } | Op::Store { .. } => {
+                        eprintln!("sync_cbs: {id} {op:?} ({:?})", None::<&String>);
+                    }
+                    Op::Copy { .. } => {
+                        eprintln!("sync_cbs: {id} {op:?} ({:?} -> {:?})", None::<&String>, None::<&String>);
+                    }
+                    _ => {}
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -2396,6 +2418,37 @@ fn check_cbs_balanced(k: &Kernel) -> Result<(), ttStatus> {
             };
             if !holds {
                 eprintln!("libskamandros: cb {cb} imbalance {left} pages monomial {monomial:?} depth {depth}");
+                // Deep diagnostic for the next rule: with SKAM_DEBUG=4 the
+                // refusal lists every circular-buffer operation of the cb with the monomial it
+                // counts in, so a miscount names its op instead of just a sum.
+                if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
+                    let mut labels2: Vec<(u32, Option<i32>)> = Vec::new();
+                    for (id, op) in k.ops() {
+                        match *op {
+                            Op::VirtLoop { bound, .. } => labels2.push((bounds.key(k, bound).unwrap_or(9999), k.const_i32(bound))),
+                            Op::VirtEndLoop => {
+                                labels2.pop();
+                            }
+                            Op::Wait { cb: c, .. } | Op::Reserve { cb: c, .. } | Op::Push { cb: c, .. } | Op::Pop { cb: c, .. } if c == cb => {
+                                let (m, f) = weighted(&labels2);
+                                eprintln!("sync_cbs:   {op:?} {id} monomial={m:?} x{f}");
+                            }
+                            Op::Load { buffer, .. } | Op::Store { buffer, .. } if buffer == cb => {
+                                eprintln!("sync_cbs:   access {op:?} {id}");
+                            }
+                            Op::Copy { dst, src, .. } if dst == cb || src == cb => {
+                                eprintln!("sync_cbs:   access {op:?} {id}");
+                            }
+                            Op::Expand { src, .. } | Op::ExpandPull { src, .. } if src == cb => {
+                                eprintln!("sync_cbs:   access {op:?} {id}");
+                            }
+                            Op::CbId { .. } if id == cb => {
+                                eprintln!("sync_cbs:   decl {id} ({:?}) {op:?}", None::<&String>);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 return Err(ttStatus::TT_ERROR_CB_UNBALANCED);
             }
         }
@@ -2424,6 +2477,18 @@ fn weighted_in_branch(labels: &[(u32, Option<i32>)], branch_at: &[Option<usize>]
         if enclosing.contains(&i) {
             continue;
         }
+        match *bound {
+            Some(n) if n > 0 => factor *= i64::from(n),
+            _ => symbolic.push(*key),
+        }
+    }
+    (monomial(&symbolic), factor)
+}
+
+fn weighted(labels: &[(u32, Option<i32>)]) -> (Vec<u32>, i64) {
+    let mut symbolic = Vec::new();
+    let mut factor: i64 = 1;
+    for (key, bound) in labels {
         match *bound {
             Some(n) if n > 0 => factor *= i64::from(n),
             _ => symbolic.push(*key),

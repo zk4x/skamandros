@@ -45,6 +45,7 @@ struct Access {
     at: usize,
     role: Core,
     write: bool,
+    unit: Option<MathUnit>,
 }
 
 /// An ordered `(producer, consumer)` role edge: one Sync Unit semaphore carries
@@ -536,7 +537,7 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, &Op)], recorded: &[bool]) -> Resu
         }
         for (reg, write, at, unit) in touched {
             let section = *section_of.get(&reg).ok_or_else(|| crate::status::internal_bug(format_args!("reg_sync: `DstId` {reg:?} is in no section")))?;
-            touches[section].push(Access { at, role: *role, write });
+            touches[section].push(Access { at, role: *role, write, unit });
             if let Some(unit) = unit
                 && *role == Core::Math
             {
@@ -576,6 +577,29 @@ fn collect_dsts(kernel: &Kernel, ops: &[(Core, &Op)], recorded: &[bool]) -> Resu
     }
     for accesses in &mut touches {
         accesses.sort_by_key(|a| a.at);
+    }
+    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
+        // One line per `DstId` section: a semaphore and a physical slot are per
+        // section, so a section with a read and no write, or one whose
+        // producer is a different role than its consumer, is the seam. This is
+        // the check that names a hoisted `SetPackOffset` sharing the unpacker's
+        // target: section N read by math, written by nobody.
+        for (section, accesses) in touches.iter().enumerate() {
+            if accesses.is_empty() {
+                continue;
+            }
+            eprint!("reg_sync section {section} {:?}:", sections[section]);
+            for a in accesses {
+                let unit = match a.unit {
+                    Some(MathUnit::Sfpu) => "sfpu",
+                    Some(MathUnit::Matrix) => "matrix",
+                    None => "",
+                };
+                eprint!(" {:?}[{}]{}{}", a.role, a.at, if a.write { "w" } else { "r" }, if unit.is_empty() { String::new() } else { format!("/{unit}") });
+            }
+            eprintln!();
+        }
+        eprintln!("reg_sync targets: unpack {unpack_target:?}, pack {pack_target:?}, math {math_target:?}");
     }
     Ok(DstModel { touches, stalls })
 }
@@ -960,6 +984,45 @@ fn derive_handshakes(
     // the previous section has read it, and the semaphore between those two sections
     // is what paces the reuse. A body with more live sections than `DstId`
     // slots is refused in allocation instead.
+    // The handshake table at `SKAM_DEBUG=3`: one line per entry with its post
+    // and take positions, how often each runs, the loop bodies each sits in,
+    // and any conditional guard on the consumer's role still enclosing the
+    // take. A deadlock cycle naming a semaphore can be checked against this
+    // table alone — unequal counts or a guarded take are visible here, without
+    // a pace dump.
+    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_KERNEL) {
+        let count = |role: Core, at: usize| exec.get(&role).and_then(|v| v.get(at)).copied().unwrap_or(0);
+        let loops_of = |at: usize| -> Vec<(usize, usize)> { levels.iter().filter(|(start, end)| *start < at && at <= *end).copied().collect() };
+        let guarded = |role: Core, at: usize| -> Vec<usize> {
+            nest.conditional_ends.iter().filter(|(start, end, r)| *r == role && *start < at && at <= *end).map(|(start, _, _)| *start).collect()
+        };
+        for entry in &data {
+            eprintln!(
+                "reg_sync handshake data {:?} post@{} x{} take@{} x{} take_guards={:?} post_loops={:?} take_loops={:?}",
+                entry.edge,
+                entry.post,
+                count(entry.edge.producer, entry.post),
+                entry.take,
+                count(entry.edge.consumer, entry.take),
+                guarded(entry.edge.consumer, entry.take),
+                loops_of(entry.post),
+                loops_of(entry.take),
+            );
+        }
+        for entry in &semaphores {
+            eprintln!(
+                "reg_sync handshake {:?} post@{} x{} take@{} x{} take_guards={:?} post_loops={:?} take_loops={:?}",
+                entry.edge,
+                entry.post,
+                count(entry.edge.producer, post_at(entry.post)),
+                entry.take,
+                count(entry.edge.consumer, entry.take),
+                guarded(entry.edge.consumer, entry.take),
+                loops_of(entry.post),
+                loops_of(entry.take),
+            );
+        }
+    }
     Ok((data, semaphores))
 }
 impl Kernel {
@@ -1070,6 +1133,20 @@ impl Kernel {
                 if l1_edges.contains(&entry.edge) {
                     data_word[i] = Some(at_word(entry.edge, post_at(entry.post), take_at(entry.take)));
                 }
+            }
+        }
+        if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_KERNEL) {
+            for (i, e) in sync_edges.iter().enumerate() {
+                eprintln!("reg_sync edge sem{} = {e:?}", free[i]);
+            }
+            for (i, entry) in carries.iter().enumerate() {
+                eprintln!("reg_sync l1 edge {i} at {:#x} = {:?}", l1_at(i as u8), entry.edge);
+            }
+            for entry in &semaphores {
+                eprintln!("reg_sync semaphore {:?} post@{} take@{}", entry.edge, entry.post, entry.take);
+            }
+            for entry in &data {
+                eprintln!("reg_sync data {:?} post@{} take@{} epoch@{}", entry.edge, entry.post, entry.take, entry.epoch);
             }
         }
         let sem = |edge: Edge| -> Result<u8, ttStatus> {
@@ -1313,6 +1390,9 @@ impl Kernel {
                 )));
             }
             let sem = free[index];
+            if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_KERNEL) {
+                eprintln!("reg_sync init sem{sem} = {value} {edge:?}");
+            }
             inits.push((Core::Unpack, Op::semset(sem, value as u8)));
         }
         self.sems = inits

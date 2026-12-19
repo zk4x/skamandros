@@ -15605,3 +15605,15 @@ important debugging utility and may not be removed without explicit owner
 approval (standing rule recorded in `AGENTS.md`, 2026-12-18). Host-only
 `words_bf8` compile with `SKAM_TIMELINE=0` emits the timeline site legend.
 The traced sim `TTSIM_PERF` remains the only internal stall ledger.
+
+### Restore removed debugging diagnostics (2026-12-19)
+
+Owner corrected `e2a0d63be`'s removal of diagnostic utilities: restored
+`SKAM_TIMELINE` first (`6797a0b36`), then `SKAM_LOG_PROGRAM`,
+`SKAM_LOG_MODULE_INPUTS`, `SKAM_LOG_WRITE_READ`, `SKAM_COUNT`, `SKAM_LOG_SYNC`,
+`DEBUG_SYNC` Dst-section and cb-imbalance dumps, `DEBUG_KERNEL` reg_sync
+handshake/edge/init dumps, and the deadlock wait-graph/cycle report
+(`report_waits`). `Access.unit` is restored for the Dst-section dump.
+`SKAM_LOG_FOLD` stays omitted: it belonged to the pre-rewrite unfold tracing
+and was the least critical diagnostic. Host `words_bf8` compile exercises the
+restored switches; full `run_ci.sh` green, `loc src` 31,575 (< 35,000).

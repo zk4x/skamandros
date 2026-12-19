@@ -2463,7 +2463,13 @@ fn encode_pack(ops: &[(OpId, Op)], out: &mut Stream, dst_is_16_bit: bool, core_i
                 timeline_probe(out, ops, index);
             }
         }
+        let before = if std::env::var_os("SKAM_COUNT").is_some() { Some(out.len()) } else { None };
         if encode_int(op, out, &mut targets, core_info)? {
+            if let Some(before) = before {
+                let name = format!("{op:?}");
+                let name = name.split([' ', '{']).next().unwrap_or("?");
+                eprintln!("PACKOP {name} {}", out.len() - before);
+            }
             continue;
         }
         if encode_sem(op, out)? || encode_ctrl(op, out)? {
