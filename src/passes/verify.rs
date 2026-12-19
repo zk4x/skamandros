@@ -103,8 +103,12 @@ impl Kernel {
                 Err(what) => return Err(internal_bug(format_args!("verify: {what}"))),
             };
             let outstanding = pages.received - pages.acked;
+            let declaration = match *self.at(*cb) {
+                Op::CbId { dtype, page, len, .. } => format!("{} buffer {},{} (depth {len})", dtype.name(), page[0], page[1]),
+                _ => "not a buffer".to_string(),
+            };
             if outstanding < 0 || outstanding > depth {
-                return Err(internal_bug(format_args!("verify: cb {cb} ends holding {outstanding} page(s), depth {depth}")));
+                return Err(internal_bug(format_args!("verify: op {} {declaration} ends holding {outstanding} page(s), depth {depth}", cb.0)));
             }
         }
         Ok(())
@@ -396,28 +400,39 @@ fn walk(k: &Kernel, ids: &[OpId], from: usize, to: usize, ends: &[usize], state:
                     // A page the body waits for before it publishes (tt-metal's
                     // `intermed0` reload, which reads the previous block's
                     // pack) has one page set in flight at the loop's entry: the
-                    // ring's steady state. Credit it, or the body's first wait
-                    // looks at an empty fifo.
-                    // A zero-or-one-trip body is walked inside its parent's
-                    // walk, where the pages it waits for were credited by the
-                    // parent's seed: seeding it again overshoots the ring.
-                    let mut carried: BTreeMap<OpId, i64> = BTreeMap::new();
-                    for &id in &ids[if branch { body_end } else { i + 1 }..body_end] {
-                        match *k.at(id) {
-                            Op::Wait { cb, n } => {
-                                let e = carried.entry(cb).or_insert(0);
-                                *e = (*e).max(i64::from(n));
+                    // ring's steady state. Credit only the minimum prefix
+                    // deficit of the body's push/wait traffic for each cb, so
+                    // a push before a wait needs no seed and `%bsm`'s
+                    // push/wait body does not accumulate a phantom page per
+                    // enclosing trip. A zero-or-one-trip body is walked inside
+                    // its parent's walk, where the pages it waits for were
+                    // credited by the parent's seed: seeding it again
+                    // overshoots the ring.
+                    let mut traffic: BTreeMap<OpId, i64> = BTreeMap::new();
+                    let mut deficit: BTreeMap<OpId, i64> = BTreeMap::new();
+                    if !branch {
+                        for &id in &ids[i + 1..body_end] {
+                            match *k.at(id) {
+                                Op::Push { cb, n } => {
+                                    *traffic.entry(cb).or_insert(0) += i64::from(n);
+                                }
+                                Op::Wait { cb, n } => {
+                                    let net = traffic.entry(cb).or_insert(0);
+                                    *net -= i64::from(n);
+                                    let low = deficit.entry(cb).or_insert(0);
+                                    *low = (*low).min(*net);
+                                }
+                                _ => {}
                             }
-                            Op::Push { cb, .. } => {
-                                carried.entry(cb).or_insert(0);
-                            }
-                            _ => {}
                         }
                     }
-                    for (cb, n) in carried {
-                        let pages = state.at_mut(cb);
-                        if pages.available() < n {
-                            pages.received += n - pages.available();
+                    for (cb, low) in deficit {
+                        let need = -low;
+                        if need > 0 {
+                            let pages = state.at_mut(cb);
+                            if pages.available() < need {
+                                pages.received += need - pages.available();
+                            }
                         }
                     }
                     // A count this build cannot read as a literal — a symbolic
