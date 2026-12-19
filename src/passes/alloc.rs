@@ -440,7 +440,12 @@ fn dst_segments(m: &Kernel, recorded: &[bool]) -> (Vec<Segment>, Vec<DstRef>, Ve
         // exactly that split inside a loop body (transpose reads `dst0`, writes
         // `dst1`): the tile's left half stayed exact and its right faces came
         // back as another stage's value (`NOTES.md` (29o-44)).
-        let in_place = matches!(op, Op::Mvmul { .. } | Op::Gapool { .. } | Op::Gmpool { .. } | Op::Movb2d { .. } | Op::Mova2d { .. });
+        // `SetDstTarget` only names the register the following MOP/MVMUL
+        // accumulates into; it continues that accumulator's segment rather than
+        // opening a new one after the zero fill was read, or the loop's
+        // accumulation lands in a different slot that a temporary then reuses
+        // (NormFactorsPartials read one trip of the fold).
+        let in_place = matches!(op, Op::Mvmul { .. } | Op::Gapool { .. } | Op::Gmpool { .. } | Op::Movb2d { .. } | Op::Mova2d { .. } | Op::SetDstTarget { .. });
         touches.clear();
         match *op {
             Op::ZeroaccSpecific { reg, .. } => touches.push((reg, true)),

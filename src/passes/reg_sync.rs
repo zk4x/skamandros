@@ -1206,11 +1206,19 @@ impl Kernel {
         let data_takes = data_order.iter().map(|&di| {
             let entry = data[di];
             let at = nest.scope(entry.take);
-            let hops = entry.post == entry.epoch + 1 && nest.scope(entry.epoch) == at;
-            let need = if hops {
-                rank_by_epoch_scope.get(&(entry.epoch, at)).copied().unwrap_or(1)
+            let need = if nest.scope(entry.post) == at {
+                // The rank counts distinct posting positions in this scope,
+                // matching the collapsed posts below: four data entries whose
+                // posts all sit at one position are one publish (block matmul),
+                // while a post hoisted past a loop from inside it still ranks
+                // after the earlier straight-line posts of this scope (norm
+                // partials' post-loop pack of the accumulator).
+                Some(rank_by_epoch_scope.get(&(entry.epoch, at)).copied().unwrap_or(1))
             } else {
-                1
+                // A post from another scope is one more token on the shared
+                // edge; consume one beyond the tokens earlier takes in this
+                // consumer scope already took.
+                None
             };
             (false, entry.edge, entry.take, data_word[di], need)
         });
@@ -1241,7 +1249,7 @@ impl Kernel {
         take_order.sort_by_key(|i| semaphores[*i].take);
         let sem_takes = take_order.iter().map(|&i| {
             let entry = semaphores[i];
-            (true, entry.edge, entry.take, semaphore_word[i], post_rank[i])
+            (true, entry.edge, entry.take, semaphore_word[i], Some(post_rank[i]))
         });
         // A carried semaphore owns its word: one wait on the word of the take's
         // own post. Posts on the edge run in the producer's stream order and
@@ -1255,10 +1263,11 @@ impl Kernel {
             }
             let at = nest.scope(take);
             let seen = taken.entry((kind, edge, at)).or_insert(0);
-            for _ in *seen..need {
+            let target = need.unwrap_or(*seen + 1);
+            for _ in *seen..target {
                 inserts.push((take_at(take), (edge.consumer, Op::sem_wait(sem(edge)?, 0))));
             }
-            *seen = (*seen).max(need);
+            *seen = (*seen).max(target);
         }
         for (i, entry) in semaphores.iter().enumerate() {
             let (edge, at) = (entry.edge, entry.post);

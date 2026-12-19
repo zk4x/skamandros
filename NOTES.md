@@ -15629,3 +15629,59 @@ within peak; hot average **41.40 us** against the **48.7403 us** bound (card).
 The fix is in the lowering at the first unpack: MVMUL uses staged operands
 exactly like the other matmul path, so the wait belongs before both unpack
 configurations.
+
+### Verify: seed runtime loops by minimum prefix deficit (2026-12-19)
+
+`passes/verify.rs::walk` previously credited a loop body's carried page count
+as the maximum `Wait` on each cb, independent of pushes. That over-seeded a
+body whose `Push` precedes its `Wait`, so `%bsm`'s push/wait body accumulated
+a phantom page per enclosing trip and legal programs with runtime-bound loops
+were refused. The body is now scanned in program order with a running
+push-minus-wait balance per cb; only the most negative prefix (the minimum
+prefix deficit) seeds pages, and only when positive. `AttentionRows` compiles.
+The cb-end imbalance diagnostic also names the buffer declaration and depth so
+the failing ring is readable directly.
+
+### Norm partials: loop accumulator keeps one sequential segment and one post-loop take (2026-12-19)
+
+Two independent compiler faults made `NormFactorsPartials` (`tiles=160`,
+`parts=16`, two-trip fold) publish only one trip's sum; the same wiring is
+shared by the six norm gates (partials/reduce, chunk rows partials/reduce,
+row scale f32/bf16).
+
+1. `passes/alloc.rs::dst_segments`: `SetDstTarget` after the zero fill had been
+   read by the packer opened a new accumulator segment, so the two-trip loop's
+   MOP/MVMUL accumulated into another register (`dst3`) that a loop-local
+   temporary also received (ttsim `watch dst:96:0` showed `%97` overwriting
+   `dst3` each trip; tick 1 wrote 1.45932e8, trip 2 overwritten to 1.46046e8
+   from one five-page trip). Treating `SetDstTarget` as in-place continues the
+   accumulator's segment through the loop; the listing now accumulates
+   `dst0` to 2.91928e8 across both trips.
+2. `passes/reg_sync.rs` data take placement: the post-loop pack take of `dst0`
+   had its post hoisted out of the loop (`post@1585`, `take@1604`, scope
+   `None`), while the shared `Math->Pack` edge already had two straight-line
+   takes in scope `None` (`seen=2`, from the zero-tile pack at 1136 and the
+   loop-head take at 1189). The old `hops == false -> need = 1` was swallowed
+   by `taken`'s `seen..need` range, so no `semwait` was emitted and the packer
+   read trip 1 while trip 2 was still accumulating. The target now uses
+   `rank_by_epoch_scope` whenever the post and take share a scope, which ranks
+   distinct posting positions (the pack take gets rank 3 and one wait) and
+   keeps collapsed posts at one publish.
+
+Rejected variant: counting one token per cross-scope data entry (`seen + 1`)
+deadlocked `e2e::a_block_matmul_is_the_same_product` because four data entries
+all hoist to the single post position 2100 (`x1`); rank 1 on all four is the
+correct token count.
+
+**Datum, ttsim Blackhole sim (values; hot timing not meaningful in sim):**
+all six gates 0 over tolerance:
+`gates_normfactors_160_partials` partials worst `1.657120e5` of peak
+`2.921332e8` at 64 (tol `2.921332e6`), row-0 `2.128072e-7` of peak
+`1.148611e-3`, zero rows `6.103516e-5` of peak `1e3`;
+`gates_normfactors_160_reduce` row-0 `2.128072e-7`, zero rows same;
+chunk partials worst `6.958750e2` of peak `6.466370e5`; chunk factors
+`6.409362e-6` of peak `2.467013e-2`; row scale f32 `3.223419e-3` of peak
+`8.230444`; row scale bf16 `3.125e-2` of peak `8.187500` (tol `8.1875e-2`),
+all 0 over, 0 nonfinite. Full `./run_ci.sh` green on this tree (Blackhole sim,
+Quasar sim, card, examples, `loc src` 31,592 < 35,000). Card timing for the six
+norm gates is the next check.
