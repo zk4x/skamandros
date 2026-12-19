@@ -77,109 +77,126 @@ pub fn compile(k: &Kernel, target: crate::kernel::Target) -> Result<Module, ttSt
     if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
         eprintln!("--- virtual kernel ---\n{k}");
     }
-    // One fixed program block for every module: the arena starts at its top
-    // and the programs are staged densely inside it. The size is a constant,
-    // never measured by lowering once and lowering again: every pass runs once,
-    // in order. A program that does not fit is refused by name.
+    // The kernel config block is the reserved minimum unless this module's
+    // programs, arguments and fan-out lists need more; the arena starts at its
+    // top, and the programs' ring addresses move with that top, so the machine
+    // lowering is repeated until the block it was lowered above equals what its
+    // rendered programs need. The virtual passes run once, above this loop.
     let base = tt_isa::arch::blackhole::l1::KERNEL_CONFIG.base;
-    const PROGRAM_BLOCK: u32 = 512 * 1024;
-    let block = PROGRAM_BLOCK;
-    let data_base = u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
-    let mut machine = timed!("clone_machine", k.len(), k);
-    let dst_dump = crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC);
-    timed!("lower", machine.len(), machine.lower_at_for(data_base, target)?);
-    if dst_dump {
-        print_sfp_dsts("after lower", &machine);
-    }
-    timed!("licm", machine.len(), machine.licm()?);
-    timed!("unpack_context", machine.len(), machine.unpack_context());
-    timed!("algebraics", machine.len(), machine.algebraics()?);
-    timed!("cse", machine.len(), machine.cse()?);
-    timed!("machine_dce", machine.len(), machine.machine_dce()?);
-    timed!("alloc", machine.len(), machine.alloc()?);
-    if dst_dump {
-        print_sfp_dsts("after alloc", &machine);
-    }
-    timed!("reg_sync", machine.len(), machine.reg_sync()?);
-    if dst_dump {
-        print_sfp_dsts("after reg_sync", &machine);
-    }
-    machine.sems.extend(crate::lower::FIXED_SEMS);
-    timed!("fuse", machine.len(), machine.fuse()?);
-    if dst_dump {
-        print_sfp_dsts("after fuse", &machine);
-    }
-    timed!("check_deadlock", machine.len(), machine.check_deadlock()?);
-    timed!("verify_machine", machine.len(), machine.verify_machine()?);
-    if dst_dump {
-        print_sfp_dsts("after passes", &machine);
-    }
-    if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_RAW) {
-        for core in [
-            crate::kernel::Core::Reader,
-            crate::kernel::Core::Unpack,
-            crate::kernel::Core::Math,
-            crate::kernel::Core::Pack,
-            crate::kernel::Core::Writer,
-        ] {
-            eprintln!("=== {core:?} ===");
-            for (i, op) in machine.stream(core).enumerate() {
-                eprintln!("{i:4}: {op:?}");
+    let mut block = u32::try_from(tt_isa::arch::blackhole::l1::KERNEL_CONFIG_MIN).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
+    for _ in 0..16 {
+        let data_base = u32::try_from(base + u64::from(block)).map_err(|_| ttStatus::TT_ERROR_L1_ARENA)?;
+        let mut machine = timed!("clone_machine", k.len(), k.clone());
+        let dst_dump = crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC);
+        timed!("lower", machine.len(), machine.lower_at_for(data_base, target)?);
+        if dst_dump {
+            print_sfp_dsts("after lower", &machine);
+        }
+        timed!("licm", machine.len(), machine.licm()?);
+        timed!("unpack_context", machine.len(), machine.unpack_context());
+        timed!("algebraics", machine.len(), machine.algebraics()?);
+        timed!("cse", machine.len(), machine.cse()?);
+        timed!("machine_dce", machine.len(), machine.machine_dce()?);
+        timed!("alloc", machine.len(), machine.alloc()?);
+        if dst_dump {
+            print_sfp_dsts("after alloc", &machine);
+        }
+        timed!("reg_sync", machine.len(), machine.reg_sync()?);
+        if dst_dump {
+            print_sfp_dsts("after reg_sync", &machine);
+        }
+        machine.sems.extend(crate::lower::FIXED_SEMS);
+        timed!("fuse", machine.len(), machine.fuse()?);
+        if dst_dump {
+            print_sfp_dsts("after fuse", &machine);
+        }
+        if std::env::var_os("SKAM_MIR").is_some() {
+            for core in [
+                crate::kernel::Core::Reader,
+                crate::kernel::Core::Unpack,
+                crate::kernel::Core::Math,
+                crate::kernel::Core::Pack,
+                crate::kernel::Core::Writer,
+            ] {
+                eprintln!("=== {core:?} ===");
+                for (i, op) in machine.stream(core).enumerate() {
+                    eprintln!("{i:4}: {op:?}");
+                }
             }
         }
+        timed!("check_deadlock", machine.len(), machine.check_deadlock()?);
+        timed!("verify_machine", machine.len(), machine.verify_machine()?);
+        if dst_dump {
+            print_sfp_dsts("after passes", &machine);
+        }
+        if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_RAW) {
+            for core in [
+                crate::kernel::Core::Reader,
+                crate::kernel::Core::Unpack,
+                crate::kernel::Core::Math,
+                crate::kernel::Core::Pack,
+                crate::kernel::Core::Writer,
+            ] {
+                eprintln!("=== {core:?} ===");
+                for (i, op) in machine.stream(core).enumerate() {
+                    eprintln!("{i:4}: {op:?}");
+                }
+            }
+        }
+        let mut module = timed!("render", machine.len(), machine.render(data_base, grid.clone(), &launch_params)?);
+        module.written = written.clone();
+        module.param_bytes = param_bytes.clone();
+        if module.param_bytes.len() != module.params.len() {
+            let status = ttStatus::TT_ERROR_ARGUMENT;
+            eprintln!(
+                "libskamandros: {status}: the module declares {} parameters but {} parameter sizes; a launch's arguments cannot be checked against the declaration",
+                module.params.len(),
+                module.param_bytes.len()
+            );
+            return Err(status);
+        }
+        if module.args_words > crate::device::RING_MAX_ARGS_WORDS {
+            let status = ttStatus::TT_ERROR_TOO_MANY_PARAMETERS;
+            eprintln!(
+                "libskamandros: {status}: the launch declares {} argument words, more than the {} a ring slot carries",
+                module.args_words,
+                crate::device::RING_MAX_ARGS_WORDS,
+            );
+            return Err(status);
+        }
+        let lengths = match &module.programs {
+            ModulePrograms::Blackhole(p) => [
+                p.reader.len(),
+                p.writer.len(),
+                p.setup.len(),
+                p.cores[0].len().max(p.silicon_cores[0].len()),
+                p.cores[1].len().max(p.silicon_cores[1].len()),
+                p.cores[2].len().max(p.silicon_cores[2].len()),
+            ],
+            ModulePrograms::Quasar(q) => [q.reader.len(), q.writer.len(), q.unpack.len(), q.math.len(), q.pack.len(), 0],
+        };
+        let needed = crate::device::program_block_bytes(&lengths, module.args_words)?.next_multiple_of(64);
+        if needed <= block {
+            if std::env::var_os("SKAM_WORDS").is_some() {
+                let end = tt_isa::arch::blackhole::l1::DATA.end;
+                eprintln!(
+                    "program block: {} bytes ({:#x}), data arena: {} bytes ({:#x})",
+                    block,
+                    u64::from(block),
+                    end - u64::from(data_base),
+                    end - u64::from(data_base)
+                );
+            }
+            // `module.hash` is the one `render` computed: nothing above mutates a field
+            // the hash folds (`written` and `param_bytes` are not among them).
+            log_program(&module);
+            return Ok(module);
+        }
+        block = needed;
     }
-    let mut module = timed!("render", machine.len(), machine.render(data_base, grid.clone(), &launch_params)?);
-    module.written = written.clone();
-    module.param_bytes = param_bytes.clone();
-    if module.param_bytes.len() != module.params.len() {
-        let status = ttStatus::TT_ERROR_ARGUMENT;
-        eprintln!(
-            "libskamandros: {status}: the module declares {} parameters but {} parameter sizes; a launch's arguments cannot be checked against the declaration",
-            module.params.len(),
-            module.param_bytes.len()
-        );
-        return Err(status);
-    }
-    if module.args_words > crate::device::RING_MAX_ARGS_WORDS {
-        let status = ttStatus::TT_ERROR_TOO_MANY_PARAMETERS;
-        eprintln!(
-            "libskamandros: {status}: the launch declares {} argument words, more than the {} a ring slot carries",
-            module.args_words,
-            crate::device::RING_MAX_ARGS_WORDS,
-        );
-        return Err(status);
-    }
-    let lengths = match &module.programs {
-        ModulePrograms::Blackhole(p) => [
-            p.reader.len(),
-            p.writer.len(),
-            p.setup.len(),
-            p.cores[0].len().max(p.silicon_cores[0].len()),
-            p.cores[1].len().max(p.silicon_cores[1].len()),
-            p.cores[2].len().max(p.silicon_cores[2].len()),
-        ],
-        ModulePrograms::Quasar(q) => [q.reader.len(), q.writer.len(), q.unpack.len(), q.math.len(), q.pack.len(), 0],
-    };
-    let needed = crate::device::program_block_bytes(&lengths, module.args_words)?.next_multiple_of(64);
-    if needed > block {
-        let status = ttStatus::TT_ERROR_L1_ARENA;
-        eprintln!("libskamandros: {status}: the dense program block needs {needed} bytes, more than the {} byte kernel config reserve", block);
-        return Err(status);
-    }
-    if std::env::var_os("SKAM_WORDS").is_some() {
-        let end = tt_isa::arch::blackhole::l1::DATA.end;
-        eprintln!(
-            "program block: {} bytes ({:#x}), data arena: {} bytes ({:#x})",
-            block,
-            u64::from(block),
-            end - u64::from(data_base),
-            end - u64::from(data_base)
-        );
-    }
-    // `module.hash` is the one `render` computed: nothing above mutates a field
-    // the hash folds (`written` and `param_bytes` are not among them).
-    log_program(&module);
-    Ok(module)
+    let status = ttStatus::TT_ERROR_L1_ARENA;
+    eprintln!("libskamandros: {status}: the dense program block did not settle after 16 lowerings");
+    Err(status)
 }
 
 /// Render one machine kernel: the five programs as words, the setup program

@@ -785,8 +785,23 @@ fn derive_handshakes(
                     // stream and needs no semaphore.
                     continue;
                 }
-                let take = hoist_conds(reader, hoist_begin(*write_at, first));
+                let natural = hoist_begin(*write_at, first);
+                let mut take = hoist_conds(reader, natural);
                 if let Some(post) = place_post(*write_at, first, take, *writer, reader) {
+                    // A post that stays inside a conditional body of the producer
+                    // publishes only on the trips that body is taken; a take
+                    // hoisted ahead of every guard waits on every trip and
+                    // starves on the others. Keep the take with its post: hoist
+                    // only when the post lands outside the producer's guards.
+                    // Datum: `L2Norm { pages: 320 }` — the head branch's data
+                    // posts sit inside the producer's branch, and the hoisted
+                    // packer wait ran on tail trips too, deadlocking every tail
+                    // trip (`TT_ERROR_CB_DEADLOCK`, Unpack cb2 ← Pack sem1 ←
+                    // Math sem0 ← Unpack post behind its own cb2 wait).
+                    let guarded = nest.conditional_ends.iter().any(|(start, end, role)| *role == *writer && *start < post && post <= *end);
+                    if guarded {
+                        take = natural;
+                    }
                     data.push(DataEntry { edge: Edge { producer: *writer, consumer: reader, kind: EdgeKind::Semaphore }, post, take, epoch: *write_at });
                 }
             }

@@ -295,10 +295,28 @@ impl<'a> Role<'a> {
             // path on the first reach so its pushes are visible, skip it
             // afterwards.
             Op::VirtBne { a, b, target } => {
-                let take = match (reg_of(&self.regs, a), reg_of(&self.regs, b)) {
+                let (va, vb) = (reg_of(&self.regs, a), reg_of(&self.regs, b));
+                let take = match (va, vb) {
                     (Some(a), Some(b)) => a != b,
                     _ => self.taken.insert(self.pc),
                 };
+                if crate::passes::debug::debug_at(crate::passes::debug::DEBUG_SYNC) {
+                    eprintln!(
+                        "deadlock: {:?} guard pc {} a{}={:?} b{}={:?} take {}{}",
+                        self.core,
+                        self.pc,
+                        a,
+                        va,
+                        b,
+                        vb,
+                        take,
+                        if va.is_none() || vb.is_none() {
+                            " (unknown: taken on the first reach, skipped after)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
                 if take {
                     self.pc = target_of(&self.targets, self.pc, target);
                 } else {
